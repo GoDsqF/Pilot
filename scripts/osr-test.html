@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>OSR test</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; margin: 24px; }
+  input, select { font-size: 18px; padding: 6px; margin: 0 12px 12px 0; }
+  .wide { display: flex; justify-content: space-between; background: #eef; padding: 8px; }
+</style>
+<input id="text" placeholder="click and type here" size="30">
+<select id="choice"><option>first</option><option>second</option><option>third</option><option>fourth</option></select>
+<a href="https://example.com/" target="_blank">example.com in a new tab</a>
+<div class="wide"><span>left edge</span><b>centered</b><span>right edge</span></div>
+<script>
+  for (let i = 1; i <= 200; i++) {
+    const p = document.createElement('p');
+    p.textContent = 'Line ' + i + ': the quick brown fox jumps over the lazy dog, again and again.';
+    document.body.appendChild(p);
+  }
+</script>

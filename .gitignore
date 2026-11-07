@@ -1,0 +1,24 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# CEF binaries (большие, подтягиваются отдельно через download-cef)
+/cef/
+/third_party/cef/
+**/cef_binary*/
+
+# Прошлая задача: локальный артефакт, не версионируем
+/original/
+
+# OS/editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# smoke-test clone of cef-rs (external, throwaway)
+/.smoke/
+
+# Артефакты тестовых прогонов (скриншоты, журналы кадров и сборки)
+scripts/*.png
+scripts/*.log

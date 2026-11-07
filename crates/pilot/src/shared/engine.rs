@@ -1,0 +1,1023 @@
+//! Сторона CEF: вкладки, их состояние и команды к ним.
+//! Все обработчики выполняются на UI-потоке внутри `do_message_loop_work`.
+
+use super::keys;
+use super::osr::{self, Osr};
+use super::session::{Pin, SavedTab, Session};
+use cef::*;
+use std::ffi::c_int;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
+use winit::event_loop::EventLoopProxy;
+
+const HOME_URL: &str = "https://duckduckgo.com/";
+const CLOSED_HISTORY: usize = 20;
+const FAVICON_SIZE: u32 = 64;
+
+const EVENTFLAG_SHIFT_DOWN: u32 = 2;
+const EVENTFLAG_CONTROL_DOWN: u32 = 4;
+const EVENTFLAG_ALT_DOWN: u32 = 8;
+
+pub type TabId = u64;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    /// В активной вкладке; без вкладок открывает новую.
+    Go(String),
+    Open {
+        url: String,
+        background: bool,
+        opener: Option<TabId>,
+    },
+    /// Адресная строка в режиме новой вкладки: вкладка появится после ввода.
+    NewTab,
+    Select(TabId),
+    /// `usize::MAX` — последняя.
+    SelectIndex(usize),
+    SelectOffset(isize),
+    /// В секцию закреплённых или обычных, на место `index` в ней.
+    Move {
+        id: TabId,
+        pinned: bool,
+        index: usize,
+    },
+    Pin(TabId, bool),
+    TogglePin,
+    ToggleSidebar,
+    /// `None` — активная.
+    Close(Option<TabId>),
+    ReopenClosed,
+    Back,
+    Forward,
+    Reload,
+    Stop,
+    FocusAddress,
+}
+
+pub enum AppEvent {
+    Pump(i64),
+    Repaint(Duration),
+    ContextReady,
+    TabsChanged,
+    TabClosed,
+    /// OSR: новый кадр страницы.
+    PageFrame,
+    /// OSR: курсор над страницей вкладки.
+    Cursor(TabId, egui::CursorIcon),
+    DestroyPage(TabId),
+    Favicon(TabId, Option<egui::ColorImage>),
+    Command(Command),
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct PageState {
+    pub url: String,
+    pub title: String,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct TabInfo {
+    pub id: TabId,
+    pub page: PageState,
+    pub pinned: bool,
+    /// Без страницы: восстановлена из сессии или выгружена. Проснётся при выборе.
+    pub sleeping: bool,
+}
+
+#[derive(Default)]
+pub struct TabsView {
+    pub tabs: Vec<TabInfo>,
+    pub active: Option<TabId>,
+}
+
+impl TabsView {
+    pub fn active_page(&self) -> Option<&PageState> {
+        let active = self.active?;
+        self.tabs.iter().find(|tab| tab.id == active).map(|tab| &tab.page)
+    }
+}
+
+struct Tab {
+    id: TabId,
+    page: PageState,
+    browser: Option<Browser>,
+    creating: bool,
+    close_requested: bool,
+    pin: Option<Pin>,
+}
+
+impl Tab {
+    fn new(id: TabId, url: &str, title: &str, pin: Option<Pin>) -> Self {
+        Self {
+            id,
+            page: PageState {
+                url: url.to_owned(),
+                title: title.to_owned(),
+                ..Default::default()
+            },
+            browser: None,
+            creating: false,
+            close_requested: false,
+            pin,
+        }
+    }
+
+    fn sleeping(&self) -> bool {
+        self.browser.is_none() && !self.creating
+    }
+}
+
+#[derive(Default)]
+struct Tabs {
+    /// Закреплённые всегда идут первыми.
+    list: Vec<Tab>,
+    active: Option<TabId>,
+    next_id: TabId,
+    closed: Vec<String>,
+    exiting: bool,
+}
+
+impl Tabs {
+    fn get_mut(&mut self, id: TabId) -> Option<&mut Tab> {
+        self.list.iter_mut().find(|tab| tab.id == id)
+    }
+
+    fn position(&self, id: TabId) -> Option<usize> {
+        self.list.iter().position(|tab| tab.id == id)
+    }
+
+    fn pinned_count(&self) -> usize {
+        self.list.iter().take_while(|tab| tab.pin.is_some()).count()
+    }
+
+    fn active_browser(&self) -> Option<Browser> {
+        let active = self.active?;
+        self.list.iter().find(|tab| tab.id == active)?.browser.clone()
+    }
+
+    fn insert(&mut self, tab: Tab, opener: Option<TabId>) -> TabId {
+        let id = tab.id;
+        let pinned = self.pinned_count();
+        let index = if tab.pin.is_some() {
+            pinned
+        } else {
+            opener
+                .and_then(|opener| self.position(opener))
+                .map_or(self.list.len(), |index| (index + 1).max(pinned))
+        };
+        self.list.insert(index, tab);
+        id
+    }
+
+    fn allocate_id(&mut self) -> TabId {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    /// Как в вертикальных списках: активной становится следующая ниже, иначе выше.
+    fn select_neighbor(&mut self, index: usize) {
+        let next = self.list.get(index + 1).or_else(|| index.checked_sub(1).and_then(|i| self.list.get(i)));
+        self.active = next.map(|tab| tab.id);
+    }
+
+    fn remove(&mut self, id: TabId) {
+        let Some(index) = self.position(id) else {
+            return;
+        };
+        if self.active == Some(id) {
+            self.select_neighbor(index);
+        }
+        let tab = self.list.remove(index);
+        if !self.exiting && tab.pin.is_none() && !tab.page.url.is_empty() {
+            if self.closed.len() == CLOSED_HISTORY {
+                self.closed.remove(0);
+            }
+            self.closed.push(tab.page.url);
+        }
+    }
+}
+
+/// Куда встанет вкладка из `from`, если положить её в секцию `pinned` на место `index`
+/// (индекс в секции до перемещения). Закреплённые остаются в начале списка.
+fn move_target(pins: &[bool], from: usize, pinned: bool, index: usize) -> usize {
+    let pinned_before = pins.iter().take_while(|&&pin| pin).count();
+    let mut target = if pinned { index } else { pinned_before + index };
+    if from < target {
+        target -= 1;
+    }
+    let pinned_after = pinned_before - usize::from(pins[from]);
+    let len_after = pins.len() - 1;
+    if pinned {
+        target.min(pinned_after)
+    } else {
+        target.clamp(pinned_after, len_after)
+    }
+}
+
+pub struct Engine {
+    proxy: EventLoopProxy<AppEvent>,
+    tabs: Mutex<Tabs>,
+    /// Задан — страницы рисуем сами (OSR), иначе это дочерние окна.
+    osr: OnceLock<Arc<Osr>>,
+}
+
+impl Engine {
+    pub fn new(proxy: EventLoopProxy<AppEvent>) -> Arc<Self> {
+        Arc::new(Self {
+            proxy,
+            tabs: Mutex::default(),
+            osr: OnceLock::new(),
+        })
+    }
+
+    /// До первой вкладки: режим не меняется на ходу.
+    pub fn attach_osr(&self, osr: Arc<Osr>) {
+        let _ = self.osr.set(osr);
+    }
+
+    pub fn osr(&self) -> Option<&Arc<Osr>> {
+        self.osr.get()
+    }
+
+    pub fn send(&self, command: Command) {
+        self.notify(AppEvent::Command(command));
+    }
+
+    fn notify(&self, event: AppEvent) {
+        // Ошибка только одна: цикл событий уже завершён.
+        let _ = self.proxy.send_event(event);
+    }
+
+    fn tabs(&self) -> MutexGuard<'_, Tabs> {
+        self.tabs.lock().unwrap()
+    }
+
+    fn update(&self, id: TabId, change: impl FnOnce(&mut PageState)) {
+        if let Some(tab) = self.tabs().get_mut(id) {
+            change(&mut tab.page);
+        }
+        self.notify(AppEvent::TabsChanged);
+    }
+
+    pub fn view(&self) -> TabsView {
+        let tabs = self.tabs();
+        TabsView {
+            tabs: tabs
+                .list
+                .iter()
+                .map(|tab| TabInfo {
+                    id: tab.id,
+                    page: tab.page.clone(),
+                    pinned: tab.pin.is_some(),
+                    sleeping: tab.sleeping(),
+                })
+                .collect(),
+            active: tabs.active,
+        }
+    }
+
+    pub fn active(&self) -> Option<TabId> {
+        self.tabs().active
+    }
+
+    pub fn active_browser(&self) -> Option<Browser> {
+        self.tabs().active_browser()
+    }
+
+    pub fn browsers(&self) -> Vec<(TabId, Browser)> {
+        let tabs = self.tabs();
+        tabs.list
+            .iter()
+            .filter_map(|tab| Some((tab.id, tab.browser.clone()?)))
+            .collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tabs().list.is_empty()
+    }
+
+    pub fn is_exiting(&self) -> bool {
+        self.tabs().exiting
+    }
+
+    pub fn home_url() -> &'static str {
+        HOME_URL
+    }
+
+    /// `--url=…` из командной строки.
+    pub fn url_switch() -> Option<String> {
+        command_line_get_global()
+            .map(|line| {
+                let value = line.switch_value(Some(&CefString::from("url")));
+                CefString::from(&value).to_string()
+            })
+            .filter(|url| !url.is_empty())
+    }
+
+    pub fn session(&self) -> Session {
+        let tabs = self.tabs();
+        let saved = tabs
+            .list
+            .iter()
+            .map(|tab| SavedTab {
+                url: tab.page.url.clone(),
+                title: tab.page.title.clone(),
+                pin: tab.pin.clone(),
+            })
+            .collect();
+        let active = tabs.active.and_then(|id| tabs.position(id));
+        Session::new(saved, active)
+    }
+
+    /// Вкладки сессии восстанавливаются спящими: страницу создаст только выбор вкладки.
+    pub fn restore(&self, session: Session, allowed: impl Fn(&str) -> bool) {
+        let mut tabs = self.tabs();
+        let mut active = None;
+        for (index, saved) in session.tabs.into_iter().enumerate() {
+            if !allowed(&saved.url) {
+                continue;
+            }
+            let id = tabs.allocate_id();
+            let pin = saved.pin.filter(|pin| allowed(&pin.url));
+            tabs.insert(Tab::new(id, &saved.url, &saved.title, pin), None);
+            if session.active == Some(index) {
+                active = Some(id);
+            }
+        }
+        tabs.active = active.or_else(|| tabs.list.first().map(|tab| tab.id));
+        drop(tabs);
+        self.notify(AppEvent::TabsChanged);
+    }
+
+    /// Новая вкладка встаёт под `opener` (ссылки) или в конец списка. Страницы ещё нет: см. `wake`.
+    pub fn add(&self, url: &str, background: bool, opener: Option<TabId>) -> TabId {
+        let mut tabs = self.tabs();
+        tabs.exiting = false;
+        let id = tabs.allocate_id();
+        tabs.insert(Tab::new(id, url, "", None), opener);
+        if !background || tabs.active.is_none() {
+            tabs.active = Some(id);
+        }
+        id
+    }
+
+    pub fn sleeping_active(&self) -> Option<TabId> {
+        let tabs = self.tabs();
+        let active = tabs.active?;
+        tabs.list
+            .iter()
+            .find(|tab| tab.id == active && tab.sleeping())
+            .map(|tab| tab.id)
+    }
+
+    /// Создаёт страницу спящей вкладки.
+    pub fn wake(self: &Arc<Self>, id: TabId, parent: sys::cef_window_handle_t, bounds: &Rect) {
+        let url = {
+            let mut tabs = self.tabs();
+            let Some(tab) = tabs.get_mut(id).filter(|tab| tab.sleeping()) else {
+                return;
+            };
+            tab.creating = true;
+            tab.page.loading = true;
+            tab.page.url.clone()
+        };
+
+        let mut settings = BrowserSettings::default();
+        let window_info = match self.osr() {
+            Some(osr) => {
+                settings.windowless_frame_rate = osr.frame_rate;
+                // Без этого OSR рисует прозрачно: страницы без своего фона станут цвета интерфейса.
+                settings.background_color = 0xFFFF_FFFF;
+                WindowInfo {
+                    shared_texture_enabled: 1,
+                    ..Default::default()
+                }
+                .set_as_windowless(parent)
+            }
+            None => WindowInfo {
+                runtime_style: RuntimeStyle::ALLOY,
+                ..Default::default()
+            }
+            .set_as_child(parent, bounds),
+        };
+        let mut client = PilotClient::new(self.clone(), id);
+        let created = browser_host_create_browser(
+            Some(&window_info),
+            Some(&mut client),
+            Some(&CefString::from(url.as_str())),
+            Some(&settings),
+            None,
+            None,
+        );
+        if created == 0 {
+            if let Some(tab) = self.tabs().get_mut(id) {
+                tab.creating = false;
+                tab.page.loading = false;
+            }
+        }
+        self.notify(AppEvent::TabsChanged);
+    }
+
+    pub fn select(&self, id: TabId) {
+        let mut tabs = self.tabs();
+        if tabs.position(id).is_some() {
+            tabs.active = Some(id);
+        }
+        drop(tabs);
+        self.notify(AppEvent::TabsChanged);
+    }
+
+    pub fn select_index(&self, index: usize) {
+        let id = {
+            let tabs = self.tabs();
+            let index = index.min(tabs.list.len().saturating_sub(1));
+            tabs.list.get(index).map(|tab| tab.id)
+        };
+        if let Some(id) = id {
+            self.select(id);
+        }
+    }
+
+    pub fn select_offset(&self, offset: isize) {
+        let id = {
+            let tabs = self.tabs();
+            let count = tabs.list.len() as isize;
+            let current = tabs.active.and_then(|id| tabs.position(id));
+            current.map(|current| {
+                let index = (current as isize + offset).rem_euclid(count) as usize;
+                tabs.list[index].id
+            })
+        };
+        if let Some(id) = id {
+            self.select(id);
+        }
+    }
+
+    /// Перемещение в секцию закреплённых или обычных; `index` — место в секции.
+    pub fn move_tab(&self, id: TabId, pinned: bool, index: usize) {
+        let mut tabs = self.tabs();
+        let Some(from) = tabs.position(id) else {
+            return;
+        };
+        let pins: Vec<bool> = tabs.list.iter().map(|tab| tab.pin.is_some()).collect();
+        let target = move_target(&pins, from, pinned, index);
+        let mut tab = tabs.list.remove(from);
+        tab.pin = match (pinned, tab.pin.take()) {
+            (true, Some(pin)) => Some(pin),
+            (true, None) => Some(Pin {
+                url: tab.page.url.clone(),
+                title: tab.page.title.clone(),
+            }),
+            (false, _) => None,
+        };
+        tabs.list.insert(target, tab);
+        drop(tabs);
+        self.notify(AppEvent::TabsChanged);
+    }
+
+    pub fn toggle_pin(&self) {
+        let active = {
+            let tabs = self.tabs();
+            tabs.active
+                .and_then(|id| tabs.list.iter().find(|tab| tab.id == id))
+                .map(|tab| (tab.id, tab.pin.is_none()))
+        };
+        if let Some((id, pin)) = active {
+            self.set_pinned(id, pin);
+        }
+    }
+
+    pub fn set_pinned(&self, id: TabId, pinned: bool) {
+        let index = if pinned { self.tabs().pinned_count() } else { 0 };
+        self.move_tab(id, pinned, index);
+    }
+
+    /// Закрытие идёт через CEF: страница может спросить `onbeforeunload`.
+    /// Обычная вкладка уходит из списка, закреплённая засыпает (`on_closed`).
+    pub fn close(&self, id: Option<TabId>) {
+        let mut tabs = self.tabs();
+        let exiting = tabs.exiting;
+        let Some(id) = id.or(tabs.active) else {
+            return;
+        };
+        let Some(tab) = tabs.get_mut(id) else {
+            return;
+        };
+        if tab.sleeping() {
+            if tab.pin.is_none() || exiting {
+                tabs.remove(id);
+                drop(tabs);
+                self.notify(AppEvent::TabClosed);
+            }
+            return;
+        }
+        tab.close_requested = true;
+        let browser = tab.browser.clone();
+        drop(tabs);
+        if let Some(host) = browser.and_then(|browser| browser.host()) {
+            host.close_browser(0);
+        }
+    }
+
+    /// Возвращает `false`, если закрывать нечего и можно выходить сразу.
+    pub fn close_all(&self) -> bool {
+        let ids: Vec<TabId> = {
+            let mut tabs = self.tabs();
+            tabs.exiting = true;
+            tabs.list.iter().map(|tab| tab.id).collect()
+        };
+        for &id in &ids {
+            self.close(Some(id));
+        }
+        !self.is_empty()
+    }
+
+    pub fn reopen_url(&self) -> Option<String> {
+        self.tabs().closed.pop()
+    }
+
+    fn on_closed(&self, id: TabId) {
+        if let Some(osr) = self.osr() {
+            osr.remove(id);
+        }
+        let mut tabs = self.tabs();
+        let exiting = tabs.exiting;
+        let Some(index) = tabs.position(id) else {
+            return;
+        };
+        let tab = &mut tabs.list[index];
+        tab.browser = None;
+        tab.creating = false;
+        tab.close_requested = false;
+        match tab.pin.clone() {
+            Some(pin) if !exiting => {
+                tab.page = PageState {
+                    url: pin.url,
+                    title: pin.title,
+                    ..Default::default()
+                };
+                if tabs.active == Some(id) {
+                    tabs.select_neighbor(index);
+                }
+            }
+            _ => tabs.remove(id),
+        }
+        drop(tabs);
+        self.notify(AppEvent::TabClosed);
+    }
+
+    pub fn run(&self, command: Command) {
+        let Some(browser) = self.active_browser() else {
+            return;
+        };
+        match command {
+            Command::Go(url) => {
+                if let Some(frame) = browser.main_frame() {
+                    frame.load_url(Some(&CefString::from(url.as_str())));
+                }
+                if let Some(host) = browser.host() {
+                    host.set_focus(1);
+                }
+            }
+            Command::Back => browser.go_back(),
+            Command::Forward => browser.go_forward(),
+            Command::Reload => browser.reload(),
+            Command::Stop => browser.stop_load(),
+            _ => {}
+        }
+    }
+
+    fn on_after_created(&self, id: TabId, browser: &Browser) {
+        let (close, active) = {
+            let mut tabs = self.tabs();
+            let active = tabs.active == Some(id);
+            let Some(tab) = tabs.get_mut(id) else {
+                return;
+            };
+            tab.browser = Some(browser.clone());
+            tab.creating = false;
+            (tab.close_requested, active)
+        };
+        if close {
+            self.close(Some(id));
+        } else if active {
+            if let Some(host) = browser.host() {
+                host.set_focus(1);
+            }
+        }
+        self.notify(AppEvent::TabsChanged);
+    }
+
+    fn open_from_page(&self, opener: TabId, url: &str, background: bool) {
+        self.notify(AppEvent::Command(Command::Open {
+            url: url.to_owned(),
+            background,
+            opener: Some(opener),
+        }));
+    }
+}
+
+/// `load_url` привилегирован: цели от страницы пускаем только в http(s), иначе она
+/// получит `file://` и другие схемы, закрытые для обычной навигации из рендерера.
+fn is_web_url(url: &str) -> bool {
+    let url = url.to_ascii_lowercase();
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+fn site(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    rest.split(['/', '?', '#']).next().unwrap_or_default()
+}
+
+fn is_background(disposition: WindowOpenDisposition) -> bool {
+    sys::cef_window_open_disposition_t::from(disposition)
+        == sys::cef_window_open_disposition_t::CEF_WOD_NEW_BACKGROUND_TAB
+}
+
+fn opens_new_tab(disposition: WindowOpenDisposition) -> bool {
+    use sys::cef_window_open_disposition_t::*;
+    matches!(
+        sys::cef_window_open_disposition_t::from(disposition),
+        CEF_WOD_NEW_FOREGROUND_TAB | CEF_WOD_NEW_BACKGROUND_TAB | CEF_WOD_NEW_WINDOW | CEF_WOD_NEW_POPUP
+    )
+}
+
+fn shortcut(event: &KeyEvent) -> Option<Command> {
+    let flag = |mask: u32| event.modifiers & mask != 0;
+    let key = keys::from_virtual_key(event.windows_key_code)?;
+    keys::shortcut(
+        flag(EVENTFLAG_CONTROL_DOWN),
+        flag(EVENTFLAG_SHIFT_DOWN),
+        flag(EVENTFLAG_ALT_DOWN),
+        key,
+    )
+}
+
+/// Пиксели фавиконки от страницы: размеры сверяем с буфером, прежде чем доверять.
+fn favicon_pixels(image: &Image) -> Option<egui::ColorImage> {
+    if image.is_empty() != 0 {
+        return None;
+    }
+    let (mut width, mut height) = (0, 0);
+    let bitmap = image.as_bitmap(
+        2.0,
+        ColorType::RGBA_8888,
+        AlphaType::POSTMULTIPLIED,
+        Some(&mut width),
+        Some(&mut height),
+    )?;
+    let size = [usize::try_from(width).ok()?, usize::try_from(height).ok()?];
+    let expected = size[0].checked_mul(size[1])?.checked_mul(4)?;
+    if expected == 0 || expected != bitmap.size() {
+        return None;
+    }
+    let mut pixels = vec![0; expected];
+    bitmap.data(Some(&mut pixels), 0);
+    Some(egui::ColorImage::from_rgba_unmultiplied(size, &pixels))
+}
+
+wrap_app! {
+    pub struct PilotApp {
+        engine: Arc<Engine>,
+    }
+
+    impl App {
+        fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
+            Some(PilotProcessHandler::new(self.engine.clone()))
+        }
+    }
+}
+
+wrap_browser_process_handler! {
+    struct PilotProcessHandler {
+        engine: Arc<Engine>,
+    }
+
+    impl BrowserProcessHandler {
+        fn on_context_initialized(&self) {
+            self.engine.notify(AppEvent::ContextReady);
+        }
+
+        fn on_schedule_message_pump_work(&self, delay_ms: i64) {
+            self.engine.notify(AppEvent::Pump(delay_ms));
+        }
+    }
+}
+
+wrap_client! {
+    struct PilotClient {
+        engine: Arc<Engine>,
+        tab: TabId,
+    }
+
+    impl Client {
+        fn display_handler(&self) -> Option<DisplayHandler> {
+            Some(PilotDisplayHandler::new(self.engine.clone(), self.tab))
+        }
+
+        fn keyboard_handler(&self) -> Option<KeyboardHandler> {
+            Some(PilotKeyboardHandler::new(self.engine.clone()))
+        }
+
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+            Some(PilotLifeSpanHandler::new(self.engine.clone(), self.tab))
+        }
+
+        fn load_handler(&self) -> Option<LoadHandler> {
+            Some(PilotLoadHandler::new(self.engine.clone(), self.tab))
+        }
+
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(PilotRequestHandler::new(self.engine.clone(), self.tab))
+        }
+
+        fn render_handler(&self) -> Option<RenderHandler> {
+            let osr = self.engine.osr()?.clone();
+            Some(osr::render_handler(osr, self.tab))
+        }
+    }
+}
+
+wrap_display_handler! {
+    struct PilotDisplayHandler {
+        engine: Arc<Engine>,
+        tab: TabId,
+    }
+
+    impl DisplayHandler {
+        fn on_address_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            url: Option<&CefString>,
+        ) {
+            if !frame.is_some_and(|frame| frame.is_main() != 0) {
+                return;
+            }
+            let url = url.map(CefString::to_string).unwrap_or_default();
+            let mut new_site = false;
+            self.engine.update(self.tab, |page| {
+                new_site = site(&page.url) != site(&url);
+                page.url = url;
+            });
+            if new_site {
+                self.engine.notify(AppEvent::Favicon(self.tab, None));
+            }
+        }
+
+        fn on_cursor_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            _cursor: CursorHandle,
+            type_: CursorType,
+            _custom_cursor_info: Option<&CursorInfo>,
+        ) -> c_int {
+            // В оконном режиме курсор ставит сам Chromium.
+            if self.engine.osr().is_none() {
+                return 0;
+            }
+            self.engine.notify(AppEvent::Cursor(self.tab, osr::cursor_icon(type_)));
+            1
+        }
+
+        fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
+            let title = title.map(CefString::to_string).unwrap_or_default();
+            self.engine.update(self.tab, |page| page.title = title);
+        }
+
+        fn on_favicon_urlchange(
+            &self,
+            browser: Option<&mut Browser>,
+            icon_urls: Option<&mut CefStringList>,
+        ) {
+            // `clone()` списка в cef-rs даёт пустую копию: забираем сам список.
+            let url = icon_urls.and_then(|urls| std::mem::take(urls).into_iter().next());
+            let host = browser.and_then(|browser| browser.host());
+            let (Some(url), Some(host)) = (url, host) else {
+                self.engine.notify(AppEvent::Favicon(self.tab, None));
+                return;
+            };
+            let mut callback = FaviconCallback::new(self.engine.clone(), self.tab);
+            // is_favicon: без cookie и через кэш фавиконок.
+            host.download_image(Some(&CefString::from(url.as_str())), 1, FAVICON_SIZE, 0, Some(&mut callback));
+        }
+    }
+}
+
+wrap_download_image_callback! {
+    struct FaviconCallback {
+        engine: Arc<Engine>,
+        tab: TabId,
+    }
+
+    impl DownloadImageCallback {
+        fn on_download_image_finished(
+            &self,
+            _image_url: Option<&CefString>,
+            _http_status_code: c_int,
+            image: Option<&mut Image>,
+        ) {
+            if let Some(pixels) = image.and_then(|image| favicon_pixels(image)) {
+                self.engine.notify(AppEvent::Favicon(self.tab, Some(pixels)));
+            }
+        }
+    }
+}
+
+wrap_keyboard_handler! {
+    struct PilotKeyboardHandler {
+        engine: Arc<Engine>,
+    }
+
+    impl KeyboardHandler {
+        fn on_pre_key_event(
+            &self,
+            _browser: Option<&mut Browser>,
+            event: Option<&KeyEvent>,
+            _os_event: Option<&mut sys::MSG>,
+            _is_keyboard_shortcut: Option<&mut c_int>,
+        ) -> c_int {
+            let Some(event) = event.filter(|event| event.type_ == KeyEventType::RAWKEYDOWN) else {
+                return 0;
+            };
+            match shortcut(event) {
+                Some(command) => {
+                    self.engine.notify(AppEvent::Command(command));
+                    1
+                }
+                None => 0,
+            }
+        }
+    }
+}
+
+wrap_life_span_handler! {
+    struct PilotLifeSpanHandler {
+        engine: Arc<Engine>,
+        tab: TabId,
+    }
+
+    impl LifeSpanHandler {
+        // Попап CEF не создаём: открываем адрес обычной вкладкой, без `window.opener`.
+        // Попапы без жеста пользователя блокируем.
+        fn on_before_popup(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _popup_id: c_int,
+            target_url: Option<&CefString>,
+            _target_frame_name: Option<&CefString>,
+            target_disposition: WindowOpenDisposition,
+            user_gesture: c_int,
+            _popup_features: Option<&PopupFeatures>,
+            _window_info: Option<&mut WindowInfo>,
+            _client: Option<&mut Option<Client>>,
+            _settings: Option<&mut BrowserSettings>,
+            _extra_info: Option<&mut Option<DictionaryValue>>,
+            _no_javascript_access: Option<&mut c_int>,
+        ) -> c_int {
+            let url = target_url.map(CefString::to_string).unwrap_or_default();
+            if user_gesture != 0 && is_web_url(&url) {
+                self.engine.open_from_page(self.tab, &url, is_background(target_disposition));
+            }
+            1
+        }
+
+        fn on_after_created(&self, browser: Option<&mut Browser>) {
+            if let Some(browser) = browser {
+                self.engine.on_after_created(self.tab, browser);
+            }
+        }
+
+        // Иначе CEF пошлёт WM_CLOSE всему окну приложения. Окно вкладки разрушаем сами,
+        // но вне обработчика: WM_CLOSE самой странице CEF снова превращает в `do_close`.
+        // В OSR окна страницы нет: 0 — и CEF сразу уничтожит браузер.
+        fn do_close(&self, _browser: Option<&mut Browser>) -> c_int {
+            if self.engine.osr().is_some() {
+                return 0;
+            }
+            self.engine.notify(AppEvent::DestroyPage(self.tab));
+            1
+        }
+
+        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            self.engine.on_closed(self.tab);
+        }
+    }
+}
+
+wrap_load_handler! {
+    struct PilotLoadHandler {
+        engine: Arc<Engine>,
+        tab: TabId,
+    }
+
+    impl LoadHandler {
+        fn on_loading_state_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            is_loading: c_int,
+            can_go_back: c_int,
+            can_go_forward: c_int,
+        ) {
+            self.engine.update(self.tab, |page| {
+                page.loading = is_loading != 0;
+                page.can_go_back = can_go_back != 0;
+                page.can_go_forward = can_go_forward != 0;
+            });
+        }
+
+        fn on_load_start(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _transition_type: TransitionType,
+        ) {
+            if frame.is_some_and(|frame| frame.is_main() != 0) {
+                self.engine.update(self.tab, |page| page.error = None);
+            }
+        }
+
+        fn on_load_error(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            error_code: Errorcode,
+            error_text: Option<&CefString>,
+            _failed_url: Option<&CefString>,
+        ) {
+            let aborted = sys::cef_errorcode_t::from(error_code) == sys::cef_errorcode_t::ERR_ABORTED;
+            if !aborted && frame.is_some_and(|frame| frame.is_main() != 0) {
+                let text = error_text.map(CefString::to_string).unwrap_or_default();
+                self.engine.update(self.tab, |page| page.error = Some(text));
+            }
+        }
+    }
+}
+
+wrap_request_handler! {
+    struct PilotRequestHandler {
+        engine: Arc<Engine>,
+        tab: TabId,
+    }
+
+    impl RequestHandler {
+        // Ctrl+клик и средний клик по ссылке приходят сюда, а не в `on_before_popup`.
+        fn on_open_urlfrom_tab(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            target_url: Option<&CefString>,
+            target_disposition: WindowOpenDisposition,
+            user_gesture: c_int,
+        ) -> c_int {
+            if !opens_new_tab(target_disposition) {
+                return 0;
+            }
+            let url = target_url.map(CefString::to_string).unwrap_or_default();
+            if user_gesture != 0 && is_web_url(&url) {
+                self.engine.open_from_page(self.tab, &url, is_background(target_disposition));
+            }
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_web_url, move_target, site};
+
+    #[test]
+    fn moves_keep_pinned_first() {
+        // [P0, P1, U2, U3, U4]
+        let pins = [true, true, false, false, false];
+        assert_eq!(move_target(&pins, 3, false, 0), 2, "U3 to top of unpinned");
+        assert_eq!(move_target(&pins, 2, false, 3), 4, "U2 to the end");
+        assert_eq!(move_target(&pins, 4, true, 0), 0, "pin U4 first");
+        assert_eq!(move_target(&pins, 4, true, 2), 2, "pin U4 last");
+        assert_eq!(move_target(&pins, 0, false, 0), 1, "unpin P0 to top of unpinned");
+        assert_eq!(move_target(&pins, 0, false, 9), 4, "clamped to the end");
+        assert_eq!(move_target(&pins, 1, true, 9), 1, "clamped inside pinned");
+        assert_eq!(move_target(&[false], 0, true, 0), 0, "first pin");
+    }
+
+    #[test]
+    fn site_is_scheme_and_host_agnostic() {
+        assert_eq!(site("https://a.io/x?y"), "a.io");
+        assert_eq!(site("https://a.io"), "a.io");
+        assert_eq!(site("http://a.io:8080#z"), "a.io:8080");
+        assert_ne!(site("https://a.io/1"), site("https://b.io/1"));
+    }
+
+    #[test]
+    fn pages_open_only_web_urls() {
+        assert!(is_web_url("HTTPS://a.io"));
+        assert!(!is_web_url("file:///c:/x"));
+        assert!(!is_web_url("javascript:alert(1)"));
+    }
+}

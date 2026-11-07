@@ -1,0 +1,84 @@
+//! Горячие клавиши: одна таблица для интерфейса (egui) и для страницы (CEF).
+
+use super::engine::Command;
+use egui::Key;
+
+pub fn shortcut(ctrl: bool, shift: bool, alt: bool, key: Key) -> Option<Command> {
+    use Command::*;
+    let command = match (ctrl, shift, alt, key) {
+        (true, false, false, Key::L) => FocusAddress,
+        (true, false, false, Key::R) | (false, false, false, Key::F5) => Reload,
+        (false, false, true, Key::ArrowLeft) => Back,
+        (false, false, true, Key::ArrowRight) => Forward,
+        (true, false, false, Key::T) => NewTab,
+        (true, true, false, Key::T) => ReopenClosed,
+        (true, false, false, Key::W | Key::F4) => Close(None),
+        (true, false, false, Key::D) => TogglePin,
+        (true, false, false, Key::S) => ToggleSidebar,
+        (true, false, false, Key::Tab | Key::PageDown) => SelectOffset(1),
+        (true, true, false, Key::Tab) | (true, false, false, Key::PageUp) => SelectOffset(-1),
+        (true, false, false, Key::Num9) => SelectIndex(usize::MAX),
+        (true, false, false, key) => SelectIndex(DIGITS.iter().position(|&digit| digit == key)?),
+        _ => return None,
+    };
+    Some(command)
+}
+
+const DIGITS: [Key; 9] = [
+    Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9,
+];
+
+/// CEF на всех ОС отдаёт коды клавиш Windows (`windows_key_code`).
+pub fn from_virtual_key(code: i32) -> Option<Key> {
+    let key = match code {
+        0x09 => Key::Tab,
+        0x21 => Key::PageUp,
+        0x22 => Key::PageDown,
+        0x25 => Key::ArrowLeft,
+        0x27 => Key::ArrowRight,
+        0x31..=0x39 => DIGITS[(code - 0x31) as usize],
+        0x44 => Key::D,
+        0x4C => Key::L,
+        0x52 => Key::R,
+        0x53 => Key::S,
+        0x54 => Key::T,
+        0x57 => Key::W,
+        0x73 => Key::F4,
+        0x74 => Key::F5,
+        _ => return None,
+    };
+    Some(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctrl(key: Key) -> Option<Command> {
+        shortcut(true, false, false, key)
+    }
+
+    #[test]
+    fn tab_shortcuts() {
+        assert_eq!(ctrl(Key::T), Some(Command::NewTab));
+        assert_eq!(shortcut(true, true, false, Key::T), Some(Command::ReopenClosed));
+        assert_eq!(ctrl(Key::W), Some(Command::Close(None)));
+        assert_eq!(ctrl(Key::D), Some(Command::TogglePin));
+        assert_eq!(ctrl(Key::S), Some(Command::ToggleSidebar));
+        assert_eq!(ctrl(Key::Tab), Some(Command::SelectOffset(1)));
+        assert_eq!(shortcut(true, true, false, Key::Tab), Some(Command::SelectOffset(-1)));
+        assert_eq!(ctrl(Key::Num1), Some(Command::SelectIndex(0)));
+        assert_eq!(ctrl(Key::Num8), Some(Command::SelectIndex(7)));
+        assert_eq!(ctrl(Key::Num9), Some(Command::SelectIndex(usize::MAX)));
+        assert_eq!(ctrl(Key::A), None);
+        assert_eq!(shortcut(false, false, false, Key::T), None);
+    }
+
+    #[test]
+    fn virtual_keys_match_table() {
+        assert_eq!(from_virtual_key(0x31), Some(Key::Num1));
+        assert_eq!(from_virtual_key(0x39), Some(Key::Num9));
+        assert_eq!(from_virtual_key(0x54), Some(Key::T));
+        assert_eq!(from_virtual_key(0x41), None);
+    }
+}
