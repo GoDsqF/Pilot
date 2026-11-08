@@ -1,0 +1,23 @@
+@echo off
+rem Release build + installer: target\installer\Pilot-<version>-setup.exe.
+rem Needs Inno Setup 6 (winget install -e --id JRSoftware.InnoSetup --scope user).
+setlocal
+cd /d E:\Projects\browser || exit /b 1
+
+if /i not "%~1"=="nobuild" (
+  if exist target\bundle-release rmdir /s /q target\bundle-release
+  call scripts\build.cmd release || exit /b 2
+)
+
+set "ISCC=%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe"
+if not exist "%ISCC%" set "ISCC=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
+if not exist "%ISCC%" ( echo [installer] Inno Setup 6 not found & exit /b 3 )
+
+for /f "tokens=2 delims==" %%v in ('findstr /r "^version *=" Cargo.toml') do set "VERSION=%%~v"
+set "VERSION=%VERSION: =%"
+set "VERSION=%VERSION:"=%"
+rem Each build gets its own number: <Cargo version>-dev.<date>.<time>.
+for /f %%d in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd.HHmm"') do set "VERSION=%VERSION%-dev.%%d"
+
+"%ISCC%" /Q /DAppVersion=%VERSION% installer\pilot.iss || ( echo [installer] FAILED & exit /b 4 )
+echo [installer] OK: target\installer\Pilot-%VERSION%-setup.exe
