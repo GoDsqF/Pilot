@@ -29,7 +29,7 @@ pub enum Command {
         background: bool,
         opener: Option<TabId>,
     },
-    /// Адресная строка в режиме новой вкладки: вкладка появится после ввода.
+    /// Панель новой вкладки по центру окна: вкладка появится после ввода.
     NewTab,
     Select(TabId),
     /// `usize::MAX` — последняя.
@@ -52,6 +52,15 @@ pub enum Command {
     Reload,
     Stop,
     FocusAddress,
+    /// Клавиатура — странице (панель новой вкладки закрыта без выбора).
+    FocusPage,
+    /// Полноэкранный элемент страницы (видео) — обратно в окно.
+    ExitFullscreen,
+    /// Окно: кнопки и перетаскивание за пустые места интерфейса (заголовка у окна нет).
+    Minimize,
+    ToggleMaximize,
+    CloseWindow,
+    DragWindow,
 }
 
 pub enum AppEvent {
@@ -60,12 +69,29 @@ pub enum AppEvent {
     ContextReady,
     TabsChanged,
     TabClosed,
-    /// OSR: новый кадр страницы.
+    /// Новый кадр страницы.
     PageFrame,
-    /// OSR: курсор над страницей вкладки.
+    /// Курсор над страницей вкладки.
     Cursor(TabId, egui::CursorIcon),
-    DestroyPage(TabId),
+    /// Подсказка `title` под курсором; пустая — убрать.
+    Tooltip(TabId, String),
+    /// Страница вошла в полноэкранный режим (видео, `requestFullscreen`) или вышла.
+    Fullscreen(TabId, bool),
+    /// IME: сдвинулся набираемый текст, окно вариантов идёт за ним.
+    ImeCaret,
+    /// Страница начала перетаскивание (`Osr::take_drag`).
+    StartDrag,
+    /// Видеокарта потеряна (сброс драйвера, обновление, отключение); номер устройства.
+    GpuLost(u64),
+    /// Общие текстуры не открываются: страницы пересоздаём с кадрами в памяти.
+    SharedTexturesFailed,
     Favicon(TabId, Option<egui::ColorImage>),
+    /// Где видео на странице (`video::VideoRect`); `None` — видео нет.
+    Video(TabId, Option<super::video::VideoRect>),
+    /// Сообщения DevTools для страницы вкладки (замер видео, `video`).
+    DevTools(TabId, Vec<String>),
+    /// Замер раскладки страницы: «до» (`false`) или «после» смены размера окна.
+    Layout(TabId, bool, super::video::Layout),
     Command(Command),
 }
 
@@ -107,7 +133,11 @@ struct Tab {
     browser: Option<Browser>,
     creating: bool,
     close_requested: bool,
+    /// Закрывается, чтобы сразу создаться заново (смена способа отдачи кадров).
+    restarting: bool,
     pin: Option<Pin>,
+    /// Подписка на сообщения замера видео (`video::attach`), живёт со страницей.
+    video_probe: Option<Registration>,
 }
 
 impl Tab {
@@ -122,7 +152,9 @@ impl Tab {
             browser: None,
             creating: false,
             close_requested: false,
+            restarting: false,
             pin,
+            video_probe: None,
         }
     }
 
@@ -222,7 +254,7 @@ fn move_target(pins: &[bool], from: usize, pinned: bool, index: usize) -> usize 
 pub struct Engine {
     proxy: EventLoopProxy<AppEvent>,
     tabs: Mutex<Tabs>,
-    /// Задан — страницы рисуем сами (OSR), иначе это дочерние окна.
+    /// Кадры страниц; появляется вместе с окном, до первой вкладки.
     osr: OnceLock<Arc<Osr>>,
 }
 
@@ -235,7 +267,6 @@ impl Engine {
         })
     }
 
-    /// До первой вкладки: режим не меняется на ходу.
     pub fn attach_osr(&self, osr: Arc<Osr>) {
         let _ = self.osr.set(osr);
     }
@@ -376,7 +407,10 @@ impl Engine {
     }
 
     /// Создаёт страницу спящей вкладки.
-    pub fn wake(self: &Arc<Self>, id: TabId, parent: sys::cef_window_handle_t, bounds: &Rect) {
+    pub fn wake(self: &Arc<Self>, id: TabId, parent: sys::cef_window_handle_t) {
+        let Some(osr) = self.osr() else {
+            return;
+        };
         let url = {
             let mut tabs = self.tabs();
             let Some(tab) = tabs.get_mut(id).filter(|tab| tab.sleeping()) else {
@@ -387,24 +421,17 @@ impl Engine {
             tab.page.url.clone()
         };
 
-        let mut settings = BrowserSettings::default();
-        let window_info = match self.osr() {
-            Some(osr) => {
-                settings.windowless_frame_rate = osr.frame_rate;
-                // Без этого OSR рисует прозрачно: страницы без своего фона станут цвета интерфейса.
-                settings.background_color = 0xFFFF_FFFF;
-                WindowInfo {
-                    shared_texture_enabled: 1,
-                    ..Default::default()
-                }
-                .set_as_windowless(parent)
-            }
-            None => WindowInfo {
-                runtime_style: RuntimeStyle::ALLOY,
-                ..Default::default()
-            }
-            .set_as_child(parent, bounds),
+        let settings = BrowserSettings {
+            windowless_frame_rate: osr.frame_rate(),
+            // Без этого OSR рисует прозрачно: страницы без своего фона станут цвета интерфейса.
+            background_color: 0xFFFF_FFFF,
+            ..Default::default()
         };
+        let window_info = WindowInfo {
+            shared_texture_enabled: i32::from(osr.shared_textures()),
+            ..Default::default()
+        }
+        .set_as_windowless(parent);
         let mut client = PilotClient::new(self.clone(), id);
         let created = browser_host_create_browser(
             Some(&window_info),
@@ -537,6 +564,27 @@ impl Engine {
         !self.is_empty()
     }
 
+    /// Закрывает страницы без вопросов `onbeforeunload` и будит их заново: активная создастся
+    /// сразу, остальные при выборе. Состояние страниц (формы, прокрутка) теряется.
+    pub fn restart_pages(&self) {
+        let browsers: Vec<Browser> = {
+            let mut tabs = self.tabs();
+            tabs.list
+                .iter_mut()
+                .filter_map(|tab| {
+                    // Создающуюся закроет `on_after_created`.
+                    tab.restarting = tab.browser.is_some() || tab.creating;
+                    tab.browser.clone()
+                })
+                .collect()
+        };
+        for browser in browsers {
+            if let Some(host) = browser.host() {
+                host.close_browser(1);
+            }
+        }
+    }
+
     pub fn reopen_url(&self) -> Option<String> {
         self.tabs().closed.pop()
     }
@@ -552,8 +600,14 @@ impl Engine {
         };
         let tab = &mut tabs.list[index];
         tab.browser = None;
+        tab.video_probe = None;
         tab.creating = false;
         tab.close_requested = false;
+        if std::mem::take(&mut tab.restarting) && !exiting {
+            tab.page.loading = false;
+            drop(tabs);
+            return self.notify(AppEvent::TabsChanged);
+        }
         match tab.pin.clone() {
             Some(pin) if !exiting => {
                 tab.page = PageState {
@@ -601,9 +655,15 @@ impl Engine {
             };
             tab.browser = Some(browser.clone());
             tab.creating = false;
+            tab.video_probe = super::video::attach(browser, id, self.proxy.clone());
             (tab.close_requested, active)
         };
-        if close {
+        let restarting = self.tabs().get_mut(id).is_some_and(|tab| tab.restarting);
+        if restarting {
+            if let Some(host) = browser.host() {
+                host.close_browser(1);
+            }
+        } else if close {
             self.close(Some(id));
         } else if active {
             if let Some(host) = browser.host() {
@@ -624,7 +684,7 @@ impl Engine {
 
 /// `load_url` привилегирован: цели от страницы пускаем только в http(s), иначе она
 /// получит `file://` и другие схемы, закрытые для обычной навигации из рендерера.
-fn is_web_url(url: &str) -> bool {
+pub fn is_web_url(url: &str) -> bool {
     let url = url.to_ascii_lowercase();
     url.starts_with("http://") || url.starts_with("https://")
 }
@@ -684,9 +744,29 @@ fn favicon_pixels(image: &Image) -> Option<egui::ColorImage> {
 wrap_app! {
     pub struct PilotApp {
         engine: Arc<Engine>,
+        // Ключи Chromium браузерного процесса: имя и значение.
+        switches: Vec<(String, Option<String>)>,
     }
 
     impl App {
+        fn on_before_command_line_processing(
+            &self,
+            process_type: Option<&CefString>,
+            command_line: Option<&mut CommandLine>,
+        ) {
+            let browser_process = process_type.is_none_or(|kind| kind.to_string().is_empty());
+            let Some(command_line) = command_line.filter(|_| browser_process) else {
+                return;
+            };
+            for (name, value) in &self.switches {
+                let name = CefString::from(name.as_str());
+                match value {
+                    Some(value) => command_line.append_switch_with_value(Some(&name), Some(&CefString::from(value.as_str()))),
+                    None => command_line.append_switch(Some(&name)),
+                }
+            }
+        }
+
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
             Some(PilotProcessHandler::new(self.engine.clone()))
         }
@@ -777,12 +857,18 @@ wrap_display_handler! {
             type_: CursorType,
             _custom_cursor_info: Option<&CursorInfo>,
         ) -> c_int {
-            // В оконном режиме курсор ставит сам Chromium.
-            if self.engine.osr().is_none() {
-                return 0;
-            }
             self.engine.notify(AppEvent::Cursor(self.tab, osr::cursor_icon(type_)));
             1
+        }
+
+        fn on_tooltip(&self, _browser: Option<&mut Browser>, text: Option<&mut CefString>) -> c_int {
+            let text = text.map(|text| text.to_string()).unwrap_or_default();
+            self.engine.notify(AppEvent::Tooltip(self.tab, text));
+            1
+        }
+
+        fn on_fullscreen_mode_change(&self, _browser: Option<&mut Browser>, fullscreen: c_int) {
+            self.engine.notify(AppEvent::Fullscreen(self.tab, fullscreen != 0));
         }
 
         fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
@@ -894,17 +980,6 @@ wrap_life_span_handler! {
             }
         }
 
-        // Иначе CEF пошлёт WM_CLOSE всему окну приложения. Окно вкладки разрушаем сами,
-        // но вне обработчика: WM_CLOSE самой странице CEF снова превращает в `do_close`.
-        // В OSR окна страницы нет: 0 — и CEF сразу уничтожит браузер.
-        fn do_close(&self, _browser: Option<&mut Browser>) -> c_int {
-            if self.engine.osr().is_some() {
-                return 0;
-            }
-            self.engine.notify(AppEvent::DestroyPage(self.tab));
-            1
-        }
-
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
             self.engine.on_closed(self.tab);
         }
@@ -940,6 +1015,7 @@ wrap_load_handler! {
         ) {
             if frame.is_some_and(|frame| frame.is_main() != 0) {
                 self.engine.update(self.tab, |page| page.error = None);
+                self.engine.notify(AppEvent::DevTools(self.tab, super::video::setup()));
             }
         }
 

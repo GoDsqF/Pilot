@@ -1,0 +1,53 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>step3</title>
+<style>
+  body { font: 16px system-ui, sans-serif; margin: 24px; }
+  .row { display: flex; gap: 16px; align-items: center; margin-bottom: 16px; }
+  #tip { padding: 12px 20px; background: #def; }
+  #drag { padding: 12px 20px; background: #fd8; cursor: grab; }
+  #drop { width: 320px; height: 90px; border: 3px dashed #888; display: grid; place-items: center; }
+  #drop.over { border-color: #2a2; background: #efe; }
+  #video { width: 480px; height: 160px; background: #335; color: #fff; display: grid; place-items: center; }
+  input { font-size: 18px; padding: 6px; width: 360px; }
+  #log { font-family: monospace; white-space: pre; }
+</style>
+</head>
+<body>
+<div class="row">
+  <div id="tip" title="Подсказка из title — 中文 — длинная строка, чтобы проверить перенос по ширине">наведи — подсказка</div>
+  <a id="link" href="https://example.com/">ссылка example.com</a>
+  <div id="drag" draggable="true">тащи меня</div>
+</div>
+<div class="row">
+  <div id="drop">брось сюда (файл, текст, ссылку)</div>
+  <div id="video">клик — во весь экран</div>
+</div>
+<div class="row"><input id="text" placeholder="IME: 你好 / こんにちは / 안녕"></div>
+<div id="log"></div>
+<script>
+  const log = (line) => { document.getElementById('log').textContent += line + '\n'; document.title = line; };
+  const screenInfo = () => `screen ${screen.width}x${screen.height} avail ${screen.availWidth}x${screen.availHeight} dpr ${devicePixelRatio}`;
+  log(screenInfo());
+  matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener('change', () => log(screenInfo()));
+  document.getElementById('drag').addEventListener('dragstart', (e) => e.dataTransfer.setData('text/plain', 'из тащи-меня'));
+  const drop = document.getElementById('drop');
+  drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
+  drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+  drop.addEventListener('drop', (e) => {
+    e.preventDefault();
+    drop.classList.remove('over');
+    const files = [...e.dataTransfer.files].map((f) => `${f.name} (${f.size} B)`);
+    const text = e.dataTransfer.getData('text/plain');
+    const url = e.dataTransfer.getData('text/uri-list');
+    log(`drop files=[${files.join(', ')}] text=${JSON.stringify(text)} url=${JSON.stringify(url)}`);
+  });
+  const video = document.getElementById('video');
+  video.addEventListener('click', () => video.requestFullscreen());
+  document.addEventListener('fullscreenchange', () => log(`fullscreen ${!!document.fullscreenElement} ${innerWidth}x${innerHeight}`));
+  document.getElementById('text').addEventListener('compositionend', (e) => log(`ime ${JSON.stringify(e.data)}`));
+</script>
+</body>
+</html>

@@ -15,6 +15,7 @@ public static class W {
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
   [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, int data, UIntPtr extra);
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
 }
 "@
 
@@ -23,9 +24,14 @@ $script:p = $null
 $script:hwnd = [IntPtr]::Zero
 $script:Out = ""
 
-function Start-Pilot([string[]]$Arguments, [string]$Out, [int]$Wait = 6) {
+# $Log: stderr of the browser process ("[pilot] ..." lines) goes to this file.
+function Start-Pilot([string[]]$Arguments, [string]$Out, [int]$Wait = 6, [string]$Log = "") {
     $script:Out = $Out
-    $script:p = Start-Process -FilePath $script:Exe -ArgumentList $Arguments -PassThru
+    if ($Log) {
+        $script:p = Start-Process -FilePath $script:Exe -ArgumentList $Arguments -PassThru -RedirectStandardError $Log
+    } else {
+        $script:p = Start-Process -FilePath $script:Exe -ArgumentList $Arguments -PassThru
+    }
     Start-Sleep -Seconds $Wait
     $script:p.Refresh()
     if ($script:p.HasExited) { throw ("EXITED EARLY code={0}" -f $script:p.ExitCode) }
@@ -80,6 +86,30 @@ function Wheel([int]$x, [int]$y, [int]$notches) {
     [W]::mouse_event(0x0800, 0, 0, -120 * $notches, [UIntPtr]::Zero)
 }
 
+# Window scale (DPI / 96): DIP -> client pixels.
+function Get-PilotScale {
+    Add-Type 'using System; using System.Runtime.InteropServices; public static class Dpi { [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h); }' -ErrorAction SilentlyContinue
+    [Dpi]::GetDpiForWindow($script:hwnd) / 96.0
+}
+
+# Hands-off input: messages posted to Pilot's window only. The real cursor and keyboard are untouched,
+# so these work while the PC is in use. Coordinates are client pixels.
+function Post-Move([int]$x, [int]$y) {
+    [W]::PostMessage($script:hwnd, 0x0200, [IntPtr]::Zero, [IntPtr](($y -shl 16) -bor ($x -band 0xFFFF))) | Out-Null
+}
+
+function Post-Click([int]$x, [int]$y) {
+    $l = [IntPtr](($y -shl 16) -bor ($x -band 0xFFFF))
+    [W]::PostMessage($script:hwnd, 0x0200, [IntPtr]::Zero, $l) | Out-Null
+    [W]::PostMessage($script:hwnd, 0x0201, [IntPtr]1, $l) | Out-Null
+    [W]::PostMessage($script:hwnd, 0x0202, [IntPtr]::Zero, $l) | Out-Null
+}
+
+function Post-Key([int]$vk) {
+    [W]::PostMessage($script:hwnd, 0x0100, [IntPtr]$vk, [IntPtr]1) | Out-Null
+    [W]::PostMessage($script:hwnd, 0x0101, [IntPtr]$vk, [IntPtr]0xC0000001) | Out-Null
+}
+
 function Step([string]$name, [int]$wait) {
     Start-Sleep -Milliseconds $wait
     $script:p.Refresh()
@@ -94,11 +124,14 @@ function Get-PilotTree {
     $ids | ForEach-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue }
 }
 
+function Get-PilotProcess { $script:p }
+
 function Get-PilotCpuMs {
     $t = 0; Get-PilotTree | ForEach-Object { $t += $_.TotalProcessorTime.TotalMilliseconds }; $t
 }
 
 function Stop-Pilot {
+    if (-not $script:p -or $script:p.HasExited) { return }
     $tree = @(Get-PilotTree)
     $script:p.CloseMainWindow() | Out-Null
     if ($script:p.WaitForExit(10000)) { Write-Host ("closed cleanly, exit code {0}" -f $script:p.ExitCode) }

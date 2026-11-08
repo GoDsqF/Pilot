@@ -1,45 +1,180 @@
-//! Окно приложения: цикл событий winit, насос CEF, отрисовка и (в OSR) ввод для страницы.
+//! Окно приложения: цикл событий winit, насос CEF, отрисовка и ввод для страницы.
 
+use super::dnd::{self, Dnd};
 use super::engine::{AppEvent, Command, Engine, TabId};
 use super::gfx::{Gfx, PageSlot};
+use super::gpu::Gpu;
 use super::osr::{self, Keyboard};
 use super::platform;
 use super::session::Store;
-use super::ui::{BACKGROUND, PageGeometry, PageLayers, Sidebar, Tuning, resolve_input};
-use cef::{ImplBrowser as _, ImplBrowserHost as _, MouseButtonType, MouseEvent, Rect, do_message_loop_work};
+use super::ui::{BACKGROUND, FlipBlock, FlipLayers, PageFit, PageGeometry, PageLayers, Sidebar, Tuning, VideoZoom, WindowFrame, ZoomLayers, resolve_input};
+use super::video::{self, Layout, VideoRect};
+use cef::{
+    CefString, CompositionUnderline, ImplBrowser as _, ImplBrowserHost as _, MouseButtonType, MouseEvent,
+    PaintElementType, Range, do_message_loop_work,
+};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
-use winit::window::WindowId;
+use winit::monitor::MonitorHandle;
+use winit::window::{Fullscreen, Window, WindowId};
 
 /// CEF просит вызывать насос и без запроса: так делает эталонный cefclient.
 const MAX_PUMP_INTERVAL: Duration = Duration::from_millis(33);
 const SESSION_SAVE_DELAY: Duration = Duration::from_secs(2);
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 const WHEEL_NOTCH: f32 = 120.0;
+/// Подсказка `title` появляется не сразу, как системные.
+const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
+/// Chromium: «нет диапазона» для IME.
+const NO_RANGE: Range = Range { from: u32::MAX, to: u32::MAX };
 
+/// Частота кадров страниц — частота монитора окна.
+fn monitor_frame_rate(monitor: Option<&MonitorHandle>) -> i32 {
+    monitor
+        .and_then(MonitorHandle::refresh_rate_millihertz)
+        .map_or(60, |millihertz| (millihertz as i32 + 500) / 1000)
+        .clamp(30, 240)
+}
+
+/// Монитор и его рабочая область в DIP для `screen_info`.
+fn screen_bounds(window: &Window, scale: f32) -> Option<(osr::Bounds, osr::Bounds)> {
+    let dip = |bounds: osr::Bounds| bounds.map(|value| (value as f32 / scale).round() as i32);
+    platform::monitor_bounds(window).map(|(monitor, work)| (dip(monitor), dip(work)))
+}
+
+fn utf16_len(text: &str) -> u32 {
+    text.encode_utf16().count() as u32
+}
+
+/// Видна ли вкладка: размер страницы общий, скрытые Chromium не рисует.
 #[derive(Clone, Copy, PartialEq)]
 enum Placement {
     Hidden,
-    Shown([i32; 4]),
+    Shown,
 }
 
-/// OSR, переход Ctrl+S: снимок «до» и кадр итоговой ширины «после», смешанные по пути.
+/// Переход Ctrl+S: снимок «до» и кадр итоговой ширины «после», смешанные по пути.
 struct Morph {
     before: osr::Frame,
     /// Кадр итоговой ширины и когда пришёл первый такой.
     after: Option<(osr::Frame, Instant)>,
-    /// Итоговая ширина раскладки, пиксели.
-    target: u32,
+    /// Итоговый размер раскладки, пиксели.
+    target: (u32, u32),
     /// Пройденная доля пути на прошлом кадре (1 — движение закончилось).
     progress: f32,
     /// Итоговая область страницы, точки.
     final_rect: egui::Rect,
     /// Когда закончилось движение: «после» может ещё проявляться.
     settled: Option<Instant>,
+    /// Окно меняет размер: снимки по ширине с сохранением пропорций (`PageFit::Width`), а не
+    /// растянуты — по высоте окно меняется не в той же доле, что по ширине.
+    by_width: bool,
+    /// Перетекание раскладки по блокам страницы (смена размера окна); без замера — `by_width`.
+    flip: Option<Flip>,
+}
+
+/// Сколько ждать замер раскладки «до», прежде чем перестроить страницу без него.
+const FLIP_WAIT: Duration = Duration::from_millis(80);
+/// Блоки едут со старых мест на новые с начала перехода — как рамка (`RESIZE_DURATION`).
+const FLIP_MOTION: Duration = RESIZE_DURATION;
+/// Сайт подвинул блоки ещё раз (YouTube перестраивает плеер скриптом) — цель переезжает плавно.
+const FLIP_RETARGET: Duration = Duration::from_millis(140);
+/// Как часто мерить раскладку «после», пока блоки едут.
+const FLIP_ASK_EVERY: Duration = Duration::from_millis(60);
+
+/// Перетекание раскладки (`ui::FlipLayers`): где блоки страницы до смены размера окна и после.
+struct Flip {
+    tab: TabId,
+    /// Раскладка «до»; пока её нет (не дольше `FLIP_WAIT`), Chromium держим на прежней области.
+    before: Option<Layout>,
+    asked: Instant,
+    hold: egui::Rect,
+    /// Раскладка «после»: прежняя, последняя и когда пришла последняя.
+    after: Option<(Option<Layout>, Layout, Instant)>,
+    /// Когда пришла первая.
+    first_after: Option<Instant>,
+    next_ask: Option<Instant>,
+}
+
+impl Flip {
+    fn motion(&self, now: Instant, slow_motion: f32) -> f32 {
+        let t = (now - self.asked).as_secs_f32() / (FLIP_MOTION.as_secs_f32() * slow_motion);
+        egui::emath::easing::cubic_out(t.clamp(0.0, 1.0))
+    }
+
+    /// Доля кадра «после»: по пути, но не раньше, чем он пришёл, — проявляется, а не вспыхивает.
+    fn fade(&self, now: Instant, slow_motion: f32) -> f32 {
+        let Some(first) = self.after.as_ref().map(|(_, _, since)| self.first_after.unwrap_or(*since)) else {
+            return 0.0;
+        };
+        let ramp = (now.saturating_duration_since(first).as_secs_f32() / (0.1 * slow_motion)).min(1.0);
+        smoothstep(0.25, 0.85, self.motion(now, slow_motion)).min(ramp)
+    }
+
+    fn done(&self, now: Instant, slow_motion: f32) -> bool {
+        let finished = self.motion(now, slow_motion) >= 1.0 && self.fade(now, slow_motion) >= 1.0;
+        finished || now - self.asked > MORPH_TIMEOUT
+    }
+
+    /// Блоки на этом кадре: `before`/`after` — размеры снимков в точках. Номера — как в замере
+    /// «до» (на них ссылаются блоки-потомки).
+    fn blocks(&self, before: egui::Vec2, after: Option<egui::Vec2>, now: Instant, slow_motion: f32) -> Vec<FlipBlock> {
+        let Some(layout) = &self.before else {
+            return Vec::new();
+        };
+        let points = |rect: egui::Rect, scale: f32| {
+            egui::Rect::from_min_max((rect.min.to_vec2() * scale).to_pos2(), (rect.max.to_vec2() * scale).to_pos2())
+        };
+        // Блок за краем снимка из него не взять: только целиком внутри.
+        let inside = |rect: egui::Rect, size: egui::Vec2| {
+            egui::Rect::from_min_size(egui::Pos2::ZERO, size).expand(0.5).contains_rect(rect)
+        };
+        let scale_before = before.x / layout.viewport.x;
+        let t = self.motion(now, slow_motion);
+        let shift = self.after.as_ref().map_or(1.0, |(_, _, since)| {
+            smoothstep(0.0, 1.0, (now - *since).as_secs_f32() / (FLIP_RETARGET.as_secs_f32() * slow_motion))
+        });
+        let lerp = |from: egui::Rect, to: egui::Rect, t: f32| egui::Rect::from_min_max(from.min.lerp(to.min, t), from.max.lerp(to.max, t));
+        layout
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(index, block)| {
+                let Some(block) = *block else {
+                    return FlipBlock { at: egui::Rect::NOTHING, before: None, after: None, stretch: false, parent: None };
+                };
+                let from = points(block.rect, scale_before);
+                let (latest, target) = match (&self.after, after) {
+                    (Some((prev, latest, _)), Some(size)) => {
+                        let scale = size.x / latest.viewport.x;
+                        let rect = |layout: &Layout| layout.blocks.get(index).copied().flatten().map(|block| points(block.rect, scale));
+                        let latest_rect = rect(latest);
+                        // Первая цель подхватывается с места блока: замер приходит, когда блоки уже
+                        // в пути, и скачка быть не должно.
+                        let prev = prev.as_ref().map_or(Some(from), |prev| rect(prev));
+                        let target = match (prev, latest_rect) {
+                            (Some(prev), Some(latest)) => Some(lerp(prev, latest, shift)),
+                            (_, latest) => latest,
+                        };
+                        (latest_rect.filter(|rect| inside(*rect, size)), target)
+                    }
+                    _ => (None, None),
+                };
+                FlipBlock {
+                    at: target.map_or(from, |to| lerp(from, to, t)),
+                    before: Some(from).filter(|rect| inside(*rect, before)),
+                    after: latest,
+                    stretch: block.stretch,
+                    parent: block.parent,
+                }
+            })
+            .collect()
+    }
 }
 
 /// Сколько ждать кадр «после» после остановки, если Chromium не успевает.
@@ -47,11 +182,21 @@ const MORPH_TIMEOUT: Duration = Duration::from_millis(1500);
 
 impl Morph {
     fn new(before: osr::Frame) -> Self {
-        Self { before, after: None, target: 0, progress: 0.0, final_rect: egui::Rect::NOTHING, settled: None }
+        Self {
+            before,
+            after: None,
+            target: (0, 0),
+            progress: 0.0,
+            final_rect: egui::Rect::NOTHING,
+            settled: None,
+            by_width: false,
+            flip: None,
+        }
     }
 
     fn update(&mut self, latest: osr::Frame, now: Instant) {
-        if latest.texture.width().abs_diff(self.target) > 1 {
+        let size = (latest.texture.width(), latest.texture.height());
+        if size.0.abs_diff(self.target.0) > 1 || size.1.abs_diff(self.target.1) > 1 {
             return;
         }
         let arrived = self.after.as_ref().map_or(now, |(_, arrived)| *arrived);
@@ -73,11 +218,227 @@ impl Morph {
         if let Some((after, _)) = shown {
             self.before = after;
         }
-        self.target = 0;
+        self.target = (0, 0);
     }
 }
 
-/// OSR: мышь над страницей — состояние, которое CEF ждёт от окна.
+/// Развернуть/восстановить (`ui::WindowFrame`): окно сразу большое (развёрнуто), рамка
+/// интерфейса едет из прежнего места в новое, вокруг рабочий стол. Страница, как при Ctrl+S
+/// (`Morph`): Chromium раскладывает её один раз, сразу под итоговую рамку, а на ходу снимки «до» и
+/// «после» масштабируются по ширине с сохранением пропорций и смешиваются по пути. Пробовали:
+/// растянутые снимки двоились; снимки 1:1 — «резиновое» (плеер YouTube) перескакивало из размера
+/// в размер; перестройка на каждом шаге — сайт не успевает за рамкой и меняет раскладку
+/// ступенями, рывками. При «восстановить» окно встаёт в рамку в конце.
+struct Resize {
+    /// Клиентские области, экран, физические пиксели.
+    from: egui::Rect,
+    to: egui::Rect,
+    /// Окно разворачивается (иначе — встаёт в рамку).
+    maximize: bool,
+    start: Instant,
+}
+
+const RESIZE_DURATION: Duration = Duration::from_millis(260);
+
+impl Resize {
+    fn progress(&self, now: Instant, slow_motion: f32) -> f32 {
+        let t = (now - self.start).as_secs_f32() / (RESIZE_DURATION.as_secs_f32() * slow_motion);
+        egui::emath::easing::cubic_out(t.clamp(0.0, 1.0))
+    }
+
+    fn rect_at(&self, progress: f32) -> egui::Rect {
+        egui::Rect::from_min_max(self.from.min.lerp(self.to.min, progress), self.from.max.lerp(self.to.max, progress))
+    }
+}
+
+/// Вход в полноэкранный режим и выход (`ui::ZoomLayers`). Окно меняется сразу, а страница
+/// в нём плавно едет со старого места экрана на новое, как «режим театра». Если известно, где
+/// видео (`video`), летит только оно, а страница вокруг гаснет и проявляется.
+struct Zoom {
+    tab: TabId,
+    /// Видео в раскладке окна: при входе — откуда летит, при выходе — куда.
+    video: Option<VideoRect>,
+    /// Откуда страница: экран, физические пиксели.
+    from: egui::Rect,
+    /// Вход — откуда: окно гаснет на старом месте; выход — куда: окно проявляется там.
+    entering: bool,
+    /// Окно в рамке (клиентская область), экран, физические пиксели.
+    window: Option<egui::Rect>,
+    before: osr::Frame,
+    /// Кадр новой раскладки и когда пришёл.
+    after: Option<(osr::Frame, Instant)>,
+    /// Ширина кадра новой раскладки, пиксели.
+    target: u32,
+    start: Instant,
+    /// Выход: куда садится видео (доли страницы) — замер может уточнить место на ходу,
+    /// тогда цель плавно переезжает (откуда, куда, с какого момента).
+    landing: Option<(egui::Rect, egui::Rect, Instant)>,
+    /// Выход: с какого момента живой кадр может сменить летящий снимок — когда сайт перестал
+    /// двигать плеер (замеры смолкли). Раньше — живое видео ещё не на своём месте и при посадке
+    /// подпрыгивает.
+    settled_at: Option<Instant>,
+    /// Выход: первый замер новой раскладки — с него видно, где живое видео, и летит уже оно.
+    fresh_at: Option<Instant>,
+}
+
+/// Сколько тишины в замерах считать, что сайт перестроил плеер, и сколько ждать без замеров.
+const LAYOUT_QUIET: Duration = Duration::from_millis(180);
+const LAYOUT_WAIT: Duration = Duration::from_millis(450);
+
+/// За сколько цель видео переезжает на уточнённое место.
+const LANDING_SHIFT: Duration = Duration::from_millis(150);
+
+const ZOOM_DURATION: Duration = Duration::from_millis(320);
+/// Скругление углов окна в Windows 11: на переходе окно рисуем сами.
+const WINDOW_CORNER: u8 = 8;
+const VIDEO_ZOOM_DURATION: Duration = Duration::from_millis(360);
+
+/// Плавный шаг 0→1 на отрезке `from…to`.
+fn smoothstep(from: f32, to: f32, t: f32) -> f32 {
+    let t = ((t - from) / (to - from)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Где картинка с отношением сторон `aspect` на странице с отношением `page`: вписана по центру
+/// (как видео во весь экран), доли страницы. `None` (фрейм) — вся страница.
+fn fit_uv(aspect: Option<f32>, page: f32) -> egui::Rect {
+    let size = match aspect {
+        Some(aspect) if aspect > page => egui::vec2(1.0, page / aspect),
+        Some(aspect) => egui::vec2(aspect / page, 1.0),
+        None => egui::vec2(1.0, 1.0),
+    };
+    egui::Rect::from_center_size(egui::pos2(0.5, 0.5), size)
+}
+
+impl Zoom {
+    fn new(
+        tab: TabId,
+        entering: bool,
+        from: egui::Rect,
+        window: Option<egui::Rect>,
+        before: osr::Frame,
+        video: Option<VideoRect>,
+    ) -> Self {
+        Self {
+            tab,
+            video,
+            entering,
+            from,
+            window,
+            before,
+            after: None,
+            target: 0,
+            start: Instant::now(),
+            landing: None,
+            settled_at: None,
+            fresh_at: None,
+        }
+    }
+
+    /// Доля времени перехода, без замедления к концу.
+    fn linear(&self, now: Instant, slow_motion: f32) -> f32 {
+        let duration = if self.video.is_some() { VIDEO_ZOOM_DURATION } else { ZOOM_DURATION };
+        ((now - self.start).as_secs_f32() / (duration.as_secs_f32() * slow_motion)).clamp(0.0, 1.0)
+    }
+
+    fn update(&mut self, latest: osr::Frame, now: Instant) {
+        if latest.serial <= self.before.serial || latest.texture.width().abs_diff(self.target) > 1 {
+            return;
+        }
+        let arrived = self.after.as_ref().map_or(now, |(_, arrived)| *arrived);
+        self.after = Some((latest, arrived));
+    }
+
+    fn progress(&self, now: Instant, slow_motion: f32) -> f32 {
+        egui::emath::easing::cubic_out(self.linear(now, slow_motion))
+    }
+
+    /// «После» проявляется с первой трети пути до двух третей; опоздавшее — за 60 мс.
+    /// Видео сменяется по времени, а не по пути: путь почти весь пройден в первой трети, а
+    /// страница «после» к тому времени ещё перестраивается.
+    fn after_alpha(&self, progress: f32, now: Instant, slow_motion: f32) -> f32 {
+        let Some((_, arrived)) = &self.after else {
+            return 0.0;
+        };
+        let ramp_from = |at: Instant| (now.saturating_duration_since(at).as_secs_f32() / (0.06 * slow_motion)).min(1.0);
+        if !self.entering && self.video.is_some() {
+            // Выход: живое видео вырезаем там, где оно сейчас на странице, — сразу, как известно где.
+            return self.fresh_at.map_or(0.0, |fresh| ramp_from(fresh.max(*arrived)));
+        }
+        let ramp = ramp_from(*arrived);
+        let blend = match self.video {
+            Some(_) => smoothstep(0.3, 0.7, self.linear(now, slow_motion)),
+            None => smoothstep(0.15, 0.65, progress),
+        };
+        blend.min(ramp)
+    }
+
+    /// Выход с видео: когда сайт перестроил плеер — по последнему замеру после начала выхода
+    /// (`measured`), однажды наступив, не откатывается.
+    fn settle(&mut self, measured: Option<Instant>, now: Instant, slow_motion: f32) {
+        if self.entering || self.video.is_none() || self.settled_at.is_some_and(|at| at <= now) {
+            return;
+        }
+        let scaled = |duration: Duration| duration.mul_f32(slow_motion);
+        self.settled_at = Some(match measured.filter(|at| *at > self.start) {
+            Some(at) => (at + scaled(LAYOUT_QUIET)).min(self.start + scaled(LAYOUT_WAIT)),
+            None => self.start + scaled(LAYOUT_WAIT),
+        });
+    }
+
+    /// Куда садится видео сейчас, если последний замер — `latest`.
+    fn land(&mut self, latest: egui::Rect, now: Instant) -> egui::Rect {
+        let at = |(from, to, since): (egui::Rect, egui::Rect, Instant)| {
+            let t = smoothstep(0.0, 1.0, (now - since).as_secs_f32() / LANDING_SHIFT.as_secs_f32());
+            egui::Rect::from_min_max(from.min.lerp(to.min, t), from.max.lerp(to.max, t))
+        };
+        let landing = match self.landing {
+            Some(landing) if landing.1 == latest => landing,
+            Some(landing) => (at(landing), latest, now),
+            None => (latest, latest, now),
+        };
+        self.landing = Some(landing);
+        at(landing)
+    }
+
+    /// Страница «после» целиком: в конце пути; при выходе с видео — когда сайт перестроил плеер.
+    fn page_alpha(&self, progress: f32, now: Instant, slow_motion: f32) -> f32 {
+        let alpha = self.after_alpha(progress, now, slow_motion) * smoothstep(0.6, 1.0, self.linear(now, slow_motion));
+        match self.settled_at.filter(|_| !self.entering && self.video.is_some()) {
+            Some(settled) => alpha.min(now.saturating_duration_since(settled).as_secs_f32() / (0.1 * slow_motion)),
+            None => alpha,
+        }
+        .clamp(0.0, 1.0)
+    }
+
+    fn finished(&self, now: Instant, slow_motion: f32) -> bool {
+        let progress = self.progress(now, slow_motion);
+        let shown = if self.video.is_some() {
+            self.page_alpha(progress, now, slow_motion)
+        } else {
+            self.after_alpha(progress, now, slow_motion)
+        };
+        progress >= 1.0 && (shown >= 1.0 || now - self.start > MORPH_TIMEOUT)
+    }
+}
+
+/// Размер кадра в точках egui.
+fn frame_points(frame: &osr::Frame, scale: f32) -> egui::Vec2 {
+    egui::vec2(frame.texture.width() as f32, frame.texture.height() as f32) / scale
+}
+
+fn aspect(frame: &osr::Frame) -> f32 {
+    frame.texture.width() as f32 / frame.texture.height().max(1) as f32
+}
+
+/// Клиентская область окна на экране, физические пиксели.
+fn client_rect(window: &Window) -> egui::Rect {
+    let origin = window.inner_position().map(|pos| egui::pos2(pos.x as f32, pos.y as f32)).unwrap_or_default();
+    let size = window.inner_size();
+    egui::Rect::from_min_size(origin, egui::vec2(size.width as f32, size.height as f32))
+}
+
+/// Мышь над страницей — состояние, которое CEF ждёт от окна.
 #[derive(Default)]
 struct PagePointer {
     /// Точки egui = DIP страницы.
@@ -91,9 +452,17 @@ struct PagePointer {
     cursor: Option<egui::CursorIcon>,
 }
 
+struct Tooltip {
+    tab: TabId,
+    text: String,
+    since: Instant,
+}
+
 pub struct Shell {
-    /// Страницы рисуем сами (`--pilot-osr`), иначе это дочерние окна CEF.
-    osr: bool,
+    /// Видеокарта до создания окна.
+    pending_gpu: Option<Gpu>,
+    /// `PILOT_GPU_LOSS_AFTER=<мс>`: проверка восстановления — устройство уничтожается само.
+    gpu_loss_at: Option<Instant>,
     keyboard: Arc<Keyboard>,
     pointer: PagePointer,
     /// Область страницы в точках egui на последнем кадре.
@@ -101,13 +470,22 @@ pub struct Shell {
     /// Под какой размер Chromium раскладывает страницу (в переходе Ctrl+S — итоговый).
     layout_area: egui::Rect,
     morph: Option<Morph>,
+    zoom: Option<Zoom>,
+    resize: Option<Resize>,
+    /// Где видео на страницах вкладок (`video`), последний замер.
+    videos: HashMap<TabId, VideoRect>,
+    /// Видео, развёрнутое во весь экран: туда оно и вернётся.
+    fullscreen_video: Option<VideoRect>,
+    /// Кнопка закрытия окна: закрываем из `about_to_wait`, там есть цикл событий.
+    close_requested: bool,
     engine: Arc<Engine>,
     proxy: EventLoopProxy<AppEvent>,
+    /// Перетаскивание: цель OLE окна и запуск своего. Поле до `gfx`: снимаем до закрытия окна.
+    dnd: Option<Rc<Dnd>>,
     gfx: Option<Gfx>,
     sidebar: Sidebar,
     context_ready: bool,
     started: bool,
-    page_rect: Option<Rect>,
     placed: HashMap<TabId, Placement>,
     title: String,
     session: Store,
@@ -115,6 +493,17 @@ pub struct Shell {
     /// `PILOT_FRAME_LOG=<файл>`: время, положение страницы и работа каждого кадра.
     frame_log: Option<std::fs::File>,
     focus_in_shell: bool,
+    tooltip: Option<Tooltip>,
+    /// Вкладка, развёрнутая на весь экран (видео): окно без рамки, без сайдбара.
+    fullscreen: Option<TabId>,
+    /// Окно во весь экран: где оно было в рамке (клиентская область, экран, физические пиксели)
+    /// и скруглены ли углы (не развёрнуто). При выходе окно остаётся во весь экран, пока идёт
+    /// переход, и только потом встаёт сюда: иначе переход обрезан маленьким окном.
+    restore: Option<(egui::Rect, bool)>,
+    /// Идёт набор через IME: положение каретки в набираемом тексте, UTF-16.
+    composition: Option<usize>,
+    /// Монитор окна: при переезде на другой меняется частота кадров страниц.
+    monitor: Option<MonitorHandle>,
     next_pump: Instant,
     next_repaint: Option<Instant>,
 }
@@ -124,30 +513,45 @@ impl Shell {
         engine: Arc<Engine>,
         proxy: EventLoopProxy<AppEvent>,
         session: Store,
-        osr: bool,
+        gpu: Gpu,
         dev: bool,
         keyboard: Arc<Keyboard>,
     ) -> Self {
+        let gpu_loss_at = std::env::var("PILOT_GPU_LOSS_AFTER")
+            .ok()
+            .and_then(|ms| ms.parse().ok())
+            .map(|ms| Instant::now() + Duration::from_millis(ms));
         Self {
-            osr,
+            pending_gpu: Some(gpu),
+            gpu_loss_at,
             keyboard,
             pointer: PagePointer::default(),
             page_area: egui::Rect::NOTHING,
             layout_area: egui::Rect::NOTHING,
             morph: None,
+            zoom: None,
+            resize: None,
+            videos: HashMap::new(),
+            fullscreen_video: None,
+            close_requested: false,
             engine,
             proxy,
             gfx: None,
             sidebar: Sidebar::with_dev(dev),
             context_ready: false,
             started: false,
-            page_rect: None,
             placed: HashMap::new(),
             title: String::new(),
             session,
             save_at: None,
             frame_log: std::env::var_os("PILOT_FRAME_LOG").and_then(|path| std::fs::File::create(path).ok()),
             focus_in_shell: false,
+            tooltip: None,
+            fullscreen: None,
+            restore: None,
+            composition: None,
+            monitor: None,
+            dnd: None,
             next_pump: Instant::now(),
             next_repaint: None,
         }
@@ -167,14 +571,13 @@ impl Shell {
     /// Клавиатура уходит интерфейсу.
     fn focus_shell(&mut self) {
         self.focus_in_shell = true;
-        if let Some(gfx) = &self.gfx {
-            platform::focus_shell(gfx.window());
-        }
-        if self.osr {
-            self.keyboard.set_page_focused(false);
-            if let Some(host) = self.engine.active_browser().and_then(|browser| browser.host()) {
-                host.set_focus(0);
+        self.keyboard.set_page_focused(false);
+        if let Some(host) = self.engine.active_browser().and_then(|browser| browser.host()) {
+            // Недонабранное через IME остаётся в поле, как при уходе из поля в Chrome.
+            if self.composition.take().is_some() {
+                host.ime_finish_composing_text(0);
             }
+            host.set_focus(0);
         }
     }
 
@@ -188,13 +591,323 @@ impl Shell {
         self.request_redraw();
     }
 
+    /// Вкладка без браузера (только что открыта) получит фокус в `on_after_created`.
     fn focus_page(&mut self) {
+        if self.engine.active().is_none() {
+            return;
+        }
+        self.sidebar.release_focus();
+        self.focus_in_shell = false;
+        self.keyboard.set_page_focused(true);
         if let Some(host) = self.engine.active_browser().and_then(|browser| browser.host()) {
-            self.sidebar.release_focus();
-            self.focus_in_shell = false;
-            self.keyboard.set_page_focused(true);
             host.set_focus(1);
         }
+        // Включить IME для страницы может только кадр egui.
+        self.request_redraw();
+    }
+
+    fn set_tooltip(&mut self, tab: TabId, text: String) {
+        if text.trim().is_empty() {
+            self.tooltip = None;
+        } else if self.tooltip.as_ref().is_none_or(|tooltip| tooltip.tab != tab || tooltip.text != text) {
+            self.tooltip = Some(Tooltip { tab, text, since: Instant::now() });
+        }
+        self.request_redraw();
+    }
+
+    fn enter_fullscreen(&mut self, tab: TabId) {
+        let Some(gfx) = &self.gfx else {
+            return;
+        };
+        let window = client_rect(gfx.window());
+        // Повторный вход посреди выхода: окно ещё во весь экран, а место в рамке прежнее.
+        let rounded = !gfx.window().is_maximized();
+        let (restore, _) = *self.restore.get_or_insert((window, rounded));
+        let scale = gfx.ctx().pixels_per_point();
+        let page = egui::Rect::from_min_max(
+            window.min + self.page_area.min.to_vec2() * scale,
+            window.min + self.page_area.max.to_vec2() * scale,
+        );
+        let before = self.engine.osr().and_then(|osr| osr.frame(tab));
+        // Замер годен, если раскладка с тех пор не менялась.
+        let page_aspect = self.page_area.width() / self.page_area.height().max(1.0);
+        self.fullscreen_video =
+            self.videos.get(&tab).copied().filter(|video| (video.viewport / page_aspect - 1.0).abs() < 0.02);
+        self.zoom = before.map(|before| Zoom::new(tab, true, page, Some(restore), before, self.fullscreen_video));
+        self.fullscreen = Some(tab);
+        self.morph = None;
+        self.sidebar.set_fullscreen(true);
+        self.keyboard.set_fullscreen(true);
+        if gfx.window().fullscreen().is_none() {
+            self.swap_window(|window| window.set_fullscreen(Some(Fullscreen::Borderless(None))));
+        }
+    }
+
+    /// Развернуть или восстановить окно — с переходом. Посреди перехода — обратно оттуда, где рамка.
+    fn toggle_maximize(&mut self) {
+        let Some(gfx) = &self.gfx else {
+            return;
+        };
+        if self.fullscreen.is_some() || self.zoom.is_some() {
+            return;
+        }
+        let window = gfx.window();
+        let now = Instant::now();
+        let slow_motion = self.sidebar.tuning().slow_motion;
+        let from = match &self.resize {
+            Some(resize) => resize.rect_at(resize.progress(now, slow_motion)),
+            None => client_rect(window),
+        };
+        let maximize = self.resize.as_ref().map_or(!window.is_maximized(), |resize| !resize.maximize);
+        let grow = maximize && !window.is_maximized();
+        let rect = |[x, y, w, h]: [i32; 4]| {
+            egui::Rect::from_min_size(egui::pos2(x as f32, y as f32), egui::vec2(w as f32, h as f32))
+        };
+        let to = if !maximize {
+            let Some([left, top, right, bottom]) = platform::restored_client_rect(window) else {
+                return window.set_maximized(false);
+            };
+            egui::Rect::from_min_max(egui::pos2(left as f32, top as f32), egui::pos2(right as f32, bottom as f32))
+        } else if grow {
+            // Развёрнутое окно без рамки — ровно рабочая область монитора.
+            let Some((_, work)) = platform::monitor_bounds(window) else {
+                return window.set_maximized(true);
+            };
+            rect(work)
+        } else {
+            client_rect(window)
+        };
+        if self.morph.is_none() {
+            let frame = self.engine.osr().zip(self.engine.active()).and_then(|(osr, tab)| osr.frame(tab));
+            self.morph = frame.map(Morph::new);
+        }
+        let tab = self.engine.active();
+        let ask = tab.and_then(|tab| Some((tab, video::layout_request(tab, false)?)));
+        let hold = self.layout_area;
+        if let Some(morph) = &mut self.morph {
+            morph.by_width = true;
+            // Сначала — где блоки сейчас, потом Chromium перестраивает страницу.
+            if let (Some((tab, request)), None) = (&ask, &morph.flip) {
+                morph.flip = Some(Flip { tab: *tab, before: None, asked: now, hold, after: None, first_after: None, next_ask: None });
+                self.send_dev_tools(*tab, request);
+            }
+        }
+        self.resize = Some(Resize { from, to, maximize, start: now });
+        if grow {
+            // Первый кадр — рамка на прежнем месте: на экране ничего не сдвинулось.
+            self.swap_window(|window| window.set_maximized(true));
+            if let (Some(gfx), Some(resize)) = (&self.gfx, &mut self.resize) {
+                resize.to = client_rect(gfx.window());
+            }
+        } else {
+            self.request_redraw();
+        }
+    }
+
+    fn send_dev_tools(&self, tab: TabId, message: &str) {
+        let browser = self.engine.browsers().into_iter().find(|(id, _)| *id == tab);
+        if let Some(host) = browser.and_then(|(_, browser)| browser.host()) {
+            host.send_dev_tools_message(Some(message.as_bytes()));
+        }
+    }
+
+    /// Перетекание раскладки: пока блоки едут, мерим раскладку «после» — сайт может двигать их и
+    /// после перестройки.
+    fn ask_layout(&mut self) {
+        let now = Instant::now();
+        let Some(morph) = &mut self.morph else {
+            return;
+        };
+        let Some(flip) = morph.flip.as_mut().filter(|flip| flip.before.is_some() && morph.after.is_some()) else {
+            return;
+        };
+        if flip.next_ask.is_some_and(|at| at > now) || flip.done(now, self.sidebar.tuning().slow_motion) {
+            return;
+        }
+        flip.next_ask = Some(now + FLIP_ASK_EVERY);
+        let tab = flip.tab;
+        if let Some(request) = video::layout_request(tab, true) {
+            self.send_dev_tools(tab, &request);
+        }
+    }
+
+    /// Окно сменило размер само (полноэкранный режим): кадр нового размера — сразу, не дожидаясь
+    /// `Resized`. Иначе система покажет старый кадр в окне нового размера, со сдвигом.
+    fn window_resized(&mut self) {
+        let Some(gfx) = &mut self.gfx else {
+            return;
+        };
+        let size = gfx.window().inner_size();
+        gfx.resize(size.width, size.height);
+        self.redraw();
+    }
+
+    /// Окно меняет размер само: на это время поверх него шторка с последним кадром (`Gfx::cover`),
+    /// под ней — новый размер и кадр под него. На экране всё время одна и та же картинка.
+    fn swap_window(&mut self, change: impl FnOnce(&Window)) {
+        let Some(gfx) = &mut self.gfx else {
+            return;
+        };
+        let window = gfx.window_arc();
+        let covered = gfx.cover(client_rect(&window));
+        // Две композиции: кадр шторки точно на экране.
+        let settle = || (0..2).for_each(|_| platform::wait_for_compositor());
+        if covered {
+            settle();
+        }
+        platform::change_window(&window, || change(&window));
+        self.window_resized();
+        if covered {
+            settle();
+            if let Some(gfx) = &self.gfx {
+                gfx.uncover();
+            }
+        }
+    }
+
+    /// Окно обратно в рамку: после перехода выхода или сразу.
+    fn restore_window(&mut self) {
+        if self.restore.take().is_some() {
+            self.swap_window(|window| window.set_fullscreen(None));
+        }
+    }
+
+    /// Страница уже вышла из полноэкранного режима или выйдет сама. `animate`: видео (страница)
+    /// возвращается на место, окно встаёт в рамку в конце (не при смене вкладки — там другая
+    /// страница).
+    fn leave_fullscreen(&mut self, animate: bool) {
+        let Some(gfx) = &self.gfx else {
+            return;
+        };
+        let from = client_rect(gfx.window());
+        let before = self.fullscreen.zip(self.engine.osr()).and_then(|(tab, osr)| Some((tab, osr.frame(tab)?)));
+        let video = self.fullscreen_video.take();
+        let window = self.restore.map(|(rect, _)| rect);
+        self.morph = None;
+        self.zoom = before
+            .filter(|_| animate && window.is_some())
+            .map(|(tab, before)| Zoom::new(tab, false, from, window, before, video));
+        self.fullscreen = None;
+        self.sidebar.set_fullscreen(false);
+        self.keyboard.set_fullscreen(false);
+        if self.zoom.is_some() {
+            self.request_redraw();
+        } else {
+            self.restore_window();
+        }
+    }
+
+    /// Esc, Ctrl+L, смена вкладки: страницу просим выйти из полноэкранного режима, окно — сразу.
+    fn exit_fullscreen(&mut self, animate: bool) {
+        let Some(tab) = self.fullscreen else {
+            return;
+        };
+        let browser = self.engine.browsers().into_iter().find(|(id, _)| *id == tab);
+        if let Some(host) = browser.and_then(|(_, browser)| browser.host()) {
+            host.exit_fullscreen(1);
+        }
+        self.leave_fullscreen(animate);
+    }
+
+    /// Окно переехало на другой монитор: страницы рисуют с его частотой.
+    fn refresh_monitor(&mut self) {
+        let (Some(gfx), Some(osr)) = (&self.gfx, self.engine.osr()) else {
+            return;
+        };
+        let monitor = gfx.window().current_monitor();
+        if monitor == self.monitor {
+            return;
+        }
+        let frame_rate = monitor_frame_rate(monitor.as_ref());
+        self.monitor = monitor;
+        if osr.set_frame_rate(frame_rate) {
+            for (_, browser) in self.engine.browsers() {
+                if let Some(host) = browser.host() {
+                    host.set_windowless_frame_rate(frame_rate);
+                }
+            }
+        }
+    }
+
+    /// Страница начала перетаскивание (текст, ссылка, картинка, HTML5 DnD): системный цикл OLE.
+    fn drag_from_page(&mut self) {
+        let Some((tab, data, allowed)) = self.engine.osr().and_then(|osr| osr.take_drag()) else {
+            return;
+        };
+        let browser = self.engine.browsers().into_iter().find(|(id, _)| *id == tab);
+        let Some(host) = browser.and_then(|(_, browser)| browser.host()) else {
+            return;
+        };
+        self.tooltip = None;
+        let (operation, (x, y)) = match self.dnd.clone() {
+            Some(dnd) => {
+                let this: *mut Shell = self;
+                // Цикл winit стоит, пока идёт перетаскивание: насос CEF и кадры — по таймеру.
+                // SAFETY: до возврата `run` к `self` обращается только `tick`, по одному вызову.
+                dnd.run(&data, allowed, &mut || unsafe {
+                    (*this).pump();
+                    (*this).redraw();
+                })
+            }
+            None => (Default::default(), (0, 0)),
+        };
+        // Кнопку отпустили внутри цикла OLE: winit этого не видел.
+        self.pointer.buttons = 0;
+        self.pointer.captured = false;
+        host.drag_source_ended_at(x, y, operation);
+        host.drag_source_system_drag_ended();
+    }
+
+    /// Набор через IME (иероглифы, корейский, японский) — в поле страницы.
+    fn page_ime(&mut self, ime: &Ime) {
+        let Some(host) = self.engine.active_browser().and_then(|browser| browser.host()) else {
+            return;
+        };
+        match ime {
+            Ime::Preedit(text, cursor) if !text.is_empty() => {
+                let len = utf16_len(text);
+                // winit даёт каретку в байтах UTF-8, Chromium ждёт UTF-16.
+                let caret = cursor
+                    .and_then(|(_, end)| text.get(..end))
+                    .map_or(len, utf16_len);
+                let underline = CompositionUnderline { range: Range { from: 0, to: len }, ..Default::default() };
+                let text = CefString::from(text.as_str());
+                let selection = Range { from: caret, to: caret };
+                host.ime_set_composition(Some(&text), Some(&[underline]), Some(&NO_RANGE), Some(&selection));
+                self.composition = Some(caret as usize);
+            }
+            // Пустой набор: отмена (Esc) или перед `Commit` — тогда текст вставит он.
+            Ime::Preedit(..) | Ime::Disabled => {
+                if self.composition.take().is_some() {
+                    host.ime_cancel_composition();
+                }
+            }
+            Ime::Commit(text) => {
+                self.composition = None;
+                host.ime_commit_text(Some(&CefString::from(text.as_str())), Some(&NO_RANGE), 0);
+            }
+            Ime::Enabled => {}
+        }
+    }
+
+    /// Куда IME ставит окно вариантов: каретка набираемого текста, иначе конец прошлого набора.
+    fn page_ime_area(&self) -> Option<egui::Rect> {
+        if !self.keyboard.is_page_focused() || self.sidebar.is_editing() {
+            return None;
+        }
+        let osr = self.engine.osr()?;
+        let caret = self
+            .engine
+            .active()
+            .and_then(|tab| osr.composition_caret(tab, self.composition.unwrap_or(usize::MAX)));
+        let origin = self.page_area.min.to_vec2();
+        Some(match caret {
+            Some(rect) => egui::Rect::from_min_size(
+                egui::pos2(rect.x as f32, rect.y as f32) + origin,
+                egui::vec2(rect.width.max(1) as f32, rect.height as f32),
+            ),
+            None => egui::Rect::from_min_size(self.page_area.min, egui::vec2(1.0, 16.0)),
+        })
     }
 
     fn open_tab(&mut self, url: &str, background: bool, opener: Option<TabId>) {
@@ -205,8 +918,8 @@ impl Shell {
     }
 
     fn wake(&self, id: TabId) {
-        if let (Some(gfx), Some(rect)) = (&self.gfx, &self.page_rect) {
-            self.engine.wake(id, platform::parent_handle(gfx.window()), rect);
+        if let Some(gfx) = &self.gfx {
+            self.engine.wake(id, platform::parent_handle(gfx.window()));
         }
     }
 
@@ -233,10 +946,37 @@ impl Shell {
     }
 
     fn command(&mut self, command: Command) {
+        if matches!(command, Command::FocusAddress | Command::NewTab | Command::ToggleSidebar) && self.fullscreen.is_some()
+        {
+            // Адресная строка и сайдбар — в окне, не поверх видео.
+            self.exit_fullscreen(true);
+            if command == Command::ToggleSidebar {
+                return;
+            }
+        }
         match command {
+            Command::ExitFullscreen => self.exit_fullscreen(true),
+            Command::ToggleMaximize => self.toggle_maximize(),
+            Command::Minimize | Command::DragWindow => {
+                if let Some(gfx) = &self.gfx {
+                    let window = gfx.window();
+                    match command {
+                        Command::Minimize => platform::minimize(window),
+                        // Системное перемещение: прилипание к краям, встряхивание — как у заголовка.
+                        _ => drop(window.drag_window()),
+                    }
+                }
+            }
+            Command::CloseWindow => self.close_requested = true,
             Command::FocusAddress => self.focus_address(false),
             Command::NewTab => self.focus_address(true),
-            Command::Open { url, background, opener } => self.open_tab(&url, background, opener),
+            Command::FocusPage => self.focus_page(),
+            Command::Open { url, background, opener } => {
+                self.open_tab(&url, background, opener);
+                if !background {
+                    self.focus_page();
+                }
+            }
             Command::Go(url) if self.engine.active().is_none() => self.open_tab(&url, false, None),
             Command::Select(id) => {
                 self.engine.select(id);
@@ -288,35 +1028,11 @@ impl Shell {
         }
     }
 
-    /// Активной вкладке — область страницы, остальные скрыты.
+    /// Размер страницы сообщаем CEF; скрытые вкладки не рисуются и притормаживают.
     fn place_pages(&mut self) {
         if let Some(id) = self.engine.sleeping_active() {
             self.wake(id);
         }
-        if self.osr {
-            return self.place_osr_pages();
-        }
-        let active = self.engine.active();
-        let browsers = self.engine.browsers();
-        self.placed.retain(|id, _| browsers.iter().any(|(tab, _)| tab == id));
-        for (id, browser) in browsers {
-            let placement = match &self.page_rect {
-                Some(rect) if Some(id) == active => Placement::Shown([rect.x, rect.y, rect.width, rect.height]),
-                _ => Placement::Hidden,
-            };
-            if self.placed.get(&id) == Some(&placement) {
-                continue;
-            }
-            match (placement, &self.page_rect) {
-                (Placement::Shown(_), Some(rect)) => platform::show_page(&browser, rect),
-                _ => platform::hide_page(&browser),
-            }
-            self.placed.insert(id, placement);
-        }
-    }
-
-    /// OSR: размер страницы сообщаем CEF; скрытые вкладки не рисуются и притормаживают.
-    fn place_osr_pages(&mut self) {
         let (Some(gfx), Some(osr)) = (&self.gfx, self.engine.osr()) else {
             return;
         };
@@ -331,19 +1047,28 @@ impl Shell {
             window.1 + (area.min.y * scale).round() as i32,
         );
         let size = (area.width().round() as i32, area.height().round() as i32);
-        let resized = osr.set_view(size, origin, scale);
+        let change = osr.set_view(size, origin, scale, screen_bounds(gfx.window(), scale));
+        let resized = change.resized;
         let active = self.engine.active();
         let browsers = self.engine.browsers();
+        if change.screen {
+            // Другой масштаб или монитор: Chromium перечитает `screen_info`.
+            for (_, browser) in &browsers {
+                if let Some(host) = browser.host() {
+                    host.notify_screen_info_changed();
+                }
+            }
+        }
         self.placed.retain(|id, _| browsers.iter().any(|(tab, _)| tab == id));
         for (id, browser) in browsers {
             let Some(host) = browser.host() else {
                 continue;
             };
-            let placement = if Some(id) == active { Placement::Shown([0, 0, size.0, size.1]) } else { Placement::Hidden };
+            let placement = if Some(id) == active { Placement::Shown } else { Placement::Hidden };
             let previous = self.placed.insert(id, placement);
             match placement {
-                Placement::Shown(_) if previous != Some(placement) || resized => {
-                    if previous == Some(Placement::Hidden) || previous.is_none() {
+                Placement::Shown if previous != Some(placement) || resized => {
+                    if previous != Some(Placement::Shown) {
                         host.was_hidden(0);
                     }
                     host.was_resized();
@@ -355,7 +1080,12 @@ impl Shell {
     }
 
     fn on_tabs_changed(&mut self) {
+        if self.fullscreen.is_some_and(|tab| self.engine.active() != Some(tab)) {
+            self.exit_fullscreen(false);
+        }
         self.place_pages();
+        let placed = &self.placed;
+        self.videos.retain(|id, _| placed.contains_key(id));
         self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
         let Some(gfx) = &self.gfx else {
             return;
@@ -375,13 +1105,72 @@ impl Shell {
     }
 
     fn page_layers(&mut self) -> Option<PageLayers> {
-        let Some(Gfx::Wgpu(gfx)) = &mut self.gfx else {
-            return None;
-        };
+        let gfx = self.gfx.as_mut()?;
         let osr = self.engine.osr()?;
         let active = self.engine.active();
         let frame = active.and_then(|tab| osr.frame(tab));
         let mut crisp = None;
+        let zoom = self.zoom.as_mut().map(|zoom| {
+            let now = Instant::now();
+            if let Some(frame) = &frame {
+                zoom.update(frame.clone(), now);
+            }
+            let slow_motion = self.sidebar.tuning().slow_motion;
+            let progress = zoom.progress(now, slow_motion);
+            let scale = gfx.ctx().pixels_per_point();
+            let origin = client_rect(gfx.window()).min.to_vec2();
+            let points = |rect: egui::Rect| egui::Rect::from_min_max(
+                ((rect.min - origin).to_vec2() / scale).to_pos2(),
+                ((rect.max - origin).to_vec2() / scale).to_pos2(),
+            );
+            let measured = self.videos.get(&zoom.tab).map(|video| video.at);
+            zoom.settle(measured, now, slow_motion);
+            // Замер новой раскладки (после начала выхода, та же раскладка окна, что до входа).
+            let fresh = zoom.video.filter(|_| !zoom.entering).and_then(|video| {
+                self.videos
+                    .get(&zoom.tab)
+                    .filter(|latest| latest.at > zoom.start && (latest.viewport / video.viewport - 1.0).abs() < 0.02)
+                    .copied()
+            });
+            if let Some(fresh) = fresh {
+                zoom.fresh_at.get_or_insert(fresh.at);
+            } else if !zoom.entering && now > zoom.start + LAYOUT_WAIT.mul_f32(slow_motion) {
+                zoom.fresh_at.get_or_insert(now);
+            }
+            let alpha = zoom.after_alpha(progress, now, slow_motion);
+            let page_alpha = zoom.page_alpha(progress, now, slow_motion);
+            let after = zoom
+                .after
+                .as_ref()
+                .map(|(after, _)| (gfx.page_texture(PageSlot::View, after), aspect(after), alpha));
+            // Где видео в снимке «до» и в кадре «после», доли страницы.
+            let video = zoom.video.map(|video| {
+                if zoom.entering {
+                    let size = gfx.window().inner_size();
+                    let after = fit_uv(video.aspect, size.width as f32 / size.height.max(1) as f32);
+                    VideoZoom { before: video.rect, after, land: after }
+                } else {
+                    // Где видео на странице сейчас (сайт его ещё двигает) — оттуда и вырезаем; садится
+                    // оно туда же, но цель переезжает плавно.
+                    let now_at = fresh.map_or(video.rect, |fresh| fresh.rect);
+                    VideoZoom { before: fit_uv(video.aspect, aspect(&zoom.before)), after: now_at, land: zoom.land(now_at, now) }
+                }
+            });
+            let corner = if self.restore.is_some_and(|(_, rounded)| rounded) { WINDOW_CORNER } else { 0 };
+            ZoomLayers {
+                from: points(zoom.from),
+                entering: zoom.entering,
+                window: zoom.window.map(|window| (points(window), corner)),
+                progress,
+                linear: zoom.linear(now, slow_motion),
+                before: (gfx.page_texture(PageSlot::Before, &zoom.before), aspect(&zoom.before)),
+                after,
+                after_page: page_alpha,
+                video,
+            }
+        });
+        let frame = frame.filter(|_| zoom.is_none());
+        let scale = gfx.ctx().pixels_per_point();
         let stack = match (&mut self.morph, frame) {
             (Some(morph), frame) => {
                 let now = Instant::now();
@@ -390,18 +1179,41 @@ impl Shell {
                 }
                 let tuning = self.sidebar.tuning();
                 let alpha = morph.after_alpha(&tuning, now);
-                let mut stack = vec![(gfx.page_texture(PageSlot::Before, &morph.before), 1.0)];
+                let fit = |frame: &osr::Frame| {
+                    if morph.by_width { PageFit::Width(frame_points(frame, scale)) } else { PageFit::Stretch }
+                };
+                let mut stack = Vec::new();
+                // «До» под «после», пока оно не проявилось целиком: полупрозрачные оба — темнее.
+                if alpha < 1.0 {
+                    stack.push((gfx.page_texture(PageSlot::Before, &morph.before), 1.0, fit(&morph.before)));
+                }
                 if let Some((after, _)) = morph.after.as_ref().filter(|_| alpha > 0.0) {
                     let texture = gfx.page_texture(PageSlot::View, after);
-                    stack.push((texture, alpha));
+                    stack.push((texture, alpha, fit(after)));
                     let sharp = alpha * tuning.sharpen_at(morph.progress);
-                    crisp = (sharp > 0.0).then_some((texture, morph.final_rect, sharp));
+                    crisp = (sharp > 0.0 && !morph.by_width).then_some((texture, morph.final_rect, sharp));
                 }
                 stack
             }
-            (None, Some(frame)) => vec![(gfx.page_texture(PageSlot::View, &frame), 1.0)],
+            // Кадр не того размера (окно тянут за край, Chromium ещё не перестроил страницу) — 1:1,
+            // как у обычного окна, которое тянут за край.
+            (None, Some(frame)) => vec![(gfx.page_texture(PageSlot::View, &frame), 1.0, PageFit::Actual(frame_points(&frame, scale)))],
             (None, None) => Vec::new(),
         };
+        let flip = self.morph.as_mut().and_then(|morph| {
+            let flip = morph.flip.as_mut().filter(|flip| flip.before.is_some())?;
+            let now = Instant::now();
+            let slow_motion = self.sidebar.tuning().slow_motion;
+            let before = (gfx.page_texture(PageSlot::Before, &morph.before), frame_points(&morph.before, scale));
+            let after = morph
+                .after
+                .as_ref()
+                .filter(|_| flip.after.is_some())
+                .map(|(after, _)| (gfx.page_texture(PageSlot::View, after), frame_points(after, scale)));
+            let blocks = flip.blocks(before.1, after.map(|(_, size)| size), now, slow_motion);
+            let fade = if after.is_some() { flip.fade(now, slow_motion) } else { 0.0 };
+            Some(FlipLayers { before, after, fade, blocks })
+        });
         let popup = active.and_then(|tab| osr.popup(tab)).and_then(|popup| {
             let frame = popup.frame?;
             let rect = egui::Rect::from_min_size(
@@ -410,57 +1222,111 @@ impl Shell {
             );
             Some((rect, gfx.page_texture(PageSlot::Popup, &frame)))
         });
-        Some(PageLayers { stack, crisp, popup, cursor: self.pointer.cursor })
+        let tooltip = self
+            .tooltip
+            .as_ref()
+            .filter(|tooltip| Some(tooltip.tab) == active && self.pointer.inside && !self.pointer.captured);
+        let shown_at = tooltip.map(|tooltip| tooltip.since + TOOLTIP_DELAY);
+        let tooltip = tooltip.filter(|_| shown_at.is_some_and(|at| at <= Instant::now())).map(|tooltip| tooltip.text.clone());
+        if let Some(at) = shown_at.filter(|_| tooltip.is_none()) {
+            // Слот перерисовки один: ставим заново на каждом кадре, пока подсказка ждёт.
+            self.next_repaint = Some(self.next_repaint.map_or(at, |next| next.min(at)));
+        }
+        let window = self.resize.as_ref().map(|resize| {
+            let progress = resize.progress(Instant::now(), self.sidebar.tuning().slow_motion);
+            let scale = gfx.ctx().pixels_per_point();
+            let origin = client_rect(gfx.window()).min.to_vec2();
+            let points = |rect: egui::Rect| {
+                egui::Rect::from_min_max(((rect.min - origin).to_vec2() / scale).to_pos2(), ((rect.max - origin).to_vec2() / scale).to_pos2())
+            };
+            // У развёрнутого окна углов нет, у окна в рамке скруглены.
+            let corners = if resize.maximize { (1.0, 0.0) } else { (0.0, 1.0) };
+            let corner = egui::emath::lerp(corners.0..=corners.1, progress) * f32::from(WINDOW_CORNER);
+            WindowFrame { rect: points(resize.rect_at(progress)), to: points(resize.to), progress, corner: corner.round() as u8 }
+        });
+        Some(PageLayers { stack, crisp, popup, cursor: self.pointer.cursor, tooltip, zoom, window, flip })
     }
 
     fn redraw(&mut self) {
         let frame_start = Instant::now();
-        let layers = self.page_layers();
+        let Some(layers) = self.page_layers() else {
+            return;
+        };
+        self.ask_layout();
+        let page_ime = self.page_ime_area();
         let Some(gfx) = &mut self.gfx else {
             return;
         };
         let view = self.engine.view();
+        self.sidebar.set_maximized(gfx.window().is_maximized());
         let sidebar = &mut self.sidebar;
         let empty_hint = self.started;
         let mut commands = Vec::new();
         let mut geometry = None;
-        gfx.run(|ui| {
-            geometry = Some(sidebar.show(ui, &view, empty_hint, layers.as_ref(), &mut commands));
-        });
+        gfx.run(
+            |ui| {
+                geometry = Some(sidebar.show(ui, &view, empty_hint, &layers, &mut commands));
+            },
+            page_ime,
+        );
         let Some(geometry) = geometry else {
             return;
         };
         let scale = gfx.ctx().pixels_per_point();
+        let px = |rect: &egui::Rect| egui::Rect::from_min_max((rect.min.to_vec2() * scale).to_pos2(), (rect.max.to_vec2() * scale).to_pos2());
+        platform::set_caption(self.sidebar.caption().map(|(bar, holes)| (px(bar), holes.iter().map(px).collect())));
         let area = geometry.visible;
         self.page_area = area;
-        self.page_rect = Some(Rect {
-            x: (area.min.x * scale).round() as i32,
-            y: (area.min.y * scale).round() as i32,
-            width: (area.width() * scale).round().max(1.0) as i32,
-            height: (area.height() * scale).round().max(1.0) as i32,
-        });
-        let animating = self.sidebar.is_animating(gfx.ctx());
+        if let Some(dnd) = &self.dnd {
+            dnd.set_zone(dnd::Zone { page: area, sidebar: self.sidebar.visible_rect(), scale });
+        }
+        let animating = self.sidebar.is_animating(gfx.ctx()) || self.zoom.is_some() || self.resize.is_some();
         self.layout_area = self.morph_layout(&geometry, scale);
+        let slow_motion = self.sidebar.tuning().slow_motion;
+        if let Some(resize) = &self.resize {
+            if resize.progress(Instant::now(), slow_motion) >= 1.0 {
+                let restore = !resize.maximize;
+                self.resize = None;
+                if restore {
+                    // Рамка на месте: окно встаёт в неё.
+                    return self.swap_window(|window| window.set_maximized(false));
+                }
+            }
+            self.request_redraw();
+        }
+        if let Some(zoom) = &mut self.zoom {
+            zoom.target = (self.layout_area.width() * scale).round() as u32;
+            if zoom.finished(Instant::now(), slow_motion) {
+                self.zoom = None;
+                if self.fullscreen.is_none() {
+                    // Последний кадр перехода уже на экране: окно в рамку, кадр уже в ней.
+                    return self.restore_window();
+                }
+            }
+            self.request_redraw();
+        }
         // Страницу двигаем до показа кадра: сайдбар и страница попадут в одну композицию.
         self.place_pages();
 
         let Some(gfx) = &mut self.gfx else {
             return;
         };
-        gfx.present(BACKGROUND);
+        // На переходе вне окна виден рабочий стол.
+        let transparent = self.zoom.is_some() || self.resize.is_some();
+        gfx.present(if transparent { egui::Color32::TRANSPARENT } else { BACKGROUND });
         gfx.window().set_visible(true);
-        let scale = self.gfx.as_ref().map_or(1.0, |gfx| gfx.ctx().pixels_per_point());
-        if let (Some(log), Some(rect)) = (&mut self.frame_log, &self.page_rect) {
+        if let Some(log) = &mut self.frame_log {
             use std::io::Write as _;
             let micros = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_micros();
             let work = frame_start.elapsed().as_micros();
             let anim = u8::from(animating);
-            let layout = (self.layout_area.width() * scale).round() as i32;
-            let _ = writeln!(log, "{micros} anim={anim} x={} w={} lw={layout} work={work}us", rect.x, rect.width);
+            let px = |value: f32| (value * scale).round() as i32;
+            let (x, w, layout) = (px(area.min.x), px(area.width()), px(self.layout_area.width()));
+            let _ = writeln!(log, "{micros} anim={anim} x={x} w={w} lw={layout} work={work}us");
         }
         if animating {
             // В анимации ждём композитор (~1 кадр экрана): иначе кадры идут чаще экрана впустую.
-            // OpenGL без vsync, а у wgpu на DX12 present не тормозит (замер: ~700 к/с).
+            // У wgpu на DX12 present не тормозит (замер: ~700 к/с).
             platform::wait_for_compositor();
         }
 
@@ -478,8 +1344,27 @@ impl Shell {
         let Some(morph) = &mut self.morph else {
             return geometry.visible;
         };
-        morph.target = (geometry.to.width() * scale).round() as u32;
+        let px = |value: f32| (value * scale).round() as u32;
+        let now = Instant::now();
+        // Ждём замер «до»: страница пока в прежней раскладке.
+        if let Some(hold) = morph.flip.as_ref().filter(|flip| flip.before.is_none() && now - flip.asked < FLIP_WAIT).map(|flip| flip.hold) {
+            self.request_redraw();
+            return hold;
+        }
+        if morph.flip.as_ref().is_some_and(|flip| flip.before.is_none()) {
+            // Страница не ответила: без перетекания, снимки по ширине.
+            morph.flip = None;
+        }
+        morph.target = (px(geometry.to.width()), px(geometry.to.height()));
         morph.final_rect = geometry.to;
+        if let Some(flip) = &morph.flip {
+            if geometry.progress.is_none() && flip.done(now, tuning.slow_motion) {
+                self.morph = None;
+                return geometry.visible;
+            }
+            self.request_redraw();
+            return geometry.to;
+        }
         if let Some(progress) = geometry.progress {
             morph.progress = progress;
             morph.settled = None;
@@ -549,6 +1434,7 @@ impl Shell {
                 if pressed && !over_page(pos) {
                     return;
                 }
+                self.tooltip = None;
                 if !pressed && !pointer.captured {
                     return;
                 }
@@ -586,6 +1472,7 @@ impl Shell {
                     MouseScrollDelta::PixelDelta(delta) => (delta.x as f32 / scale, delta.y as f32 / scale),
                 };
                 host.send_mouse_wheel_event(Some(&cef_event(pos, pointer.keys)), x.round() as i32, y.round() as i32);
+                self.tooltip = None;
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 let state = modifiers.state();
@@ -602,6 +1489,39 @@ impl Shell {
         }
     }
 
+    /// Видеокарта потеряна: новое устройство (тот же адаптер, если он ещё есть), всё заново.
+    fn recover_gpu(&mut self) {
+        let Some(gfx) = &mut self.gfx else {
+            return;
+        };
+        let software = gfx.gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+        let prefer = gfx.gpu.luid;
+        let gpu = Gpu::new(software, prefer, &self.proxy);
+        let device = osr::Device {
+            device: gpu.device.clone(),
+            queue: gpu.queue.clone(),
+            generation: gpu.generation,
+        };
+        // Chromium остаётся на адаптере, выбранном при запуске: с другого кадры не открыть.
+        let same_adapter = gpu.luid == prefer;
+        let shared = gpu.shared_textures && same_adapter;
+        gfx.rebuild(gpu);
+        eprintln!("[pilot] GPU recovered, shared textures: {shared}");
+        self.morph = None;
+        if let Some(osr) = self.engine.osr() {
+            if osr.set_device(device, shared && osr.shared_textures()) {
+                self.engine.restart_pages();
+            } else {
+                for (_, browser) in self.engine.browsers() {
+                    if let Some(host) = browser.host() {
+                        host.invalidate(PaintElementType::default());
+                    }
+                }
+            }
+        }
+        self.request_redraw();
+    }
+
     fn on_close_requested(&mut self, event_loop: &ActiveEventLoop) {
         // Выход — когда закроются все вкладки (`TabClosed`): страницы могут спросить onbeforeunload.
         self.save_session();
@@ -616,27 +1536,37 @@ impl ApplicationHandler<AppEvent> for Shell {
         if self.gfx.is_some() {
             return;
         }
-        let gfx = Gfx::new(event_loop, self.osr);
+        let Some(gpu) = self.pending_gpu.take() else {
+            return;
+        };
+        let gfx = Gfx::new(event_loop, gpu);
         let proxy = self.proxy.clone();
         gfx.ctx().set_request_repaint_callback(move |info| {
             let _ = proxy.send_event(AppEvent::Repaint(info.delay));
         });
-        if let Gfx::Wgpu(wgpu) = &gfx {
-            let frame_rate = gfx
-                .window()
-                .current_monitor()
-                .and_then(|monitor| monitor.refresh_rate_millihertz())
-                .map_or(60, |millihertz| (millihertz as i32 + 500) / 1000)
-                .clamp(30, 240);
-            let osr = osr::Osr::new(wgpu.device.clone(), wgpu.queue.clone(), frame_rate, self.proxy.clone());
-            self.engine.attach_osr(osr);
-        }
+        self.monitor = gfx.window().current_monitor();
+        let frame_rate = monitor_frame_rate(self.monitor.as_ref());
+        let device = osr::Device {
+            device: gfx.gpu.device.clone(),
+            queue: gfx.gpu.queue.clone(),
+            generation: gfx.gpu.generation,
+        };
+        let osr = osr::Osr::new(device, gfx.gpu.shared_textures, frame_rate, self.proxy.clone());
+        self.engine.attach_osr(osr);
+        self.dnd = Dnd::register(gfx.window(), self.engine.clone()).map(Rc::new);
+        let proxy = self.proxy.clone();
+        platform::on_maximize_request(move || {
+            let _ = proxy.send_event(AppEvent::Command(Command::ToggleMaximize));
+        });
         self.gfx = Some(gfx);
         // Скрытое окно не получает WM_PAINT: первый кадр рисуем напрямую, он же его покажет.
         self.redraw();
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.gfx.as_ref().is_some_and(|gfx| gfx.is_curtain(id)) {
+            return;
+        }
         match &event {
             WindowEvent::CloseRequested => return self.on_close_requested(event_loop),
             WindowEvent::RedrawRequested => return self.redraw(),
@@ -645,15 +1575,20 @@ impl ApplicationHandler<AppEvent> for Shell {
                     gfx.resize(size.width, size.height);
                 }
             }
+            WindowEvent::Moved(_) => {
+                self.refresh_monitor();
+                // Новое место окна: меню страницы и `screen_info` — на новом мониторе.
+                self.place_pages();
+            }
+            WindowEvent::ScaleFactorChanged { .. } => self.refresh_monitor(),
+            WindowEvent::Ime(ime) if self.keyboard.is_page_focused() => return self.page_ime(ime),
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 ..
             } => {
-                // В оконном режиме клики по странице сюда не приходят: это всегда интерфейс.
-                let on_page = self.osr
-                    && self.pointer.pos.zip(self.gfx.as_ref()).is_some_and(|(pos, gfx)| {
-                        self.page_area.contains(pos) && !self.sidebar.covers(gfx.ctx(), pos)
-                    });
+                let on_page = self.pointer.pos.zip(self.gfx.as_ref()).is_some_and(|(pos, gfx)| {
+                    self.page_area.contains(pos) && !self.sidebar.covers(gfx.ctx(), pos)
+                });
                 if !on_page {
                     self.focus_shell();
                 }
@@ -679,9 +1614,7 @@ impl ApplicationHandler<AppEvent> for Shell {
             _ => {}
         }
 
-        if self.osr {
-            self.page_mouse(&event);
-        }
+        self.page_mouse(&event);
         if let Some(gfx) = &mut self.gfx {
             if gfx.on_window_event(&event) {
                 gfx.window().request_redraw();
@@ -715,12 +1648,6 @@ impl ApplicationHandler<AppEvent> for Shell {
                     self.focus_page();
                 }
             }
-            AppEvent::DestroyPage(tab) => {
-                let browsers = self.engine.browsers();
-                if let Some((_, browser)) = browsers.iter().find(|(id, _)| *id == tab) {
-                    platform::destroy_page(browser);
-                }
-            }
             AppEvent::Favicon(tab, image) => {
                 if let Some(gfx) = &self.gfx {
                     self.sidebar.set_icon(gfx.ctx(), tab, image);
@@ -728,17 +1655,69 @@ impl ApplicationHandler<AppEvent> for Shell {
                 }
             }
             AppEvent::PageFrame => self.request_redraw(),
+            AppEvent::Tooltip(tab, text) => self.set_tooltip(tab, text),
+            AppEvent::Fullscreen(tab, true) if self.engine.active() == Some(tab) => self.enter_fullscreen(tab),
+            AppEvent::Fullscreen(tab, true) => {
+                // Фоновая вкладка не разворачивается поверх активной.
+                let browser = self.engine.browsers().into_iter().find(|(id, _)| *id == tab);
+                if let Some(host) = browser.and_then(|(_, browser)| browser.host()) {
+                    host.exit_fullscreen(1);
+                }
+            }
+            AppEvent::Fullscreen(tab, false) => {
+                if self.fullscreen == Some(tab) {
+                    self.leave_fullscreen(true);
+                }
+            }
+            AppEvent::ImeCaret => self.request_redraw(),
+            AppEvent::Video(tab, Some(video)) => {
+                self.videos.insert(tab, video);
+            }
+            AppEvent::DevTools(tab, messages) => {
+                let browser = self.engine.browsers().into_iter().find(|(id, _)| *id == tab);
+                if let Some(host) = browser.and_then(|(_, browser)| browser.host()) {
+                    for message in messages {
+                        host.send_dev_tools_message(Some(message.as_bytes()));
+                    }
+                }
+            }
+            AppEvent::Layout(tab, after, layout) => {
+                if let Some(flip) = self.morph.as_mut().and_then(|morph| morph.flip.as_mut()).filter(|flip| flip.tab == tab) {
+                    if !after {
+                        flip.before.get_or_insert(layout);
+                    } else if flip.after.as_ref().is_none_or(|(_, latest, _)| *latest != layout) {
+                        let prev = flip.after.take().map(|(_, latest, _)| latest);
+                        flip.after = Some((prev, layout, Instant::now()));
+                        flip.first_after.get_or_insert_with(Instant::now);
+                    }
+                    self.request_redraw();
+                }
+            }
+            AppEvent::Video(tab, None) => {
+                self.videos.remove(&tab);
+            }
+            AppEvent::StartDrag => self.drag_from_page(),
             AppEvent::Cursor(tab, icon) => {
                 if self.engine.active() == Some(tab) {
                     self.pointer.cursor = Some(icon);
                     self.request_redraw();
                 }
             }
+            AppEvent::GpuLost(generation) if Gpu::is_current(generation) => self.recover_gpu(),
+            AppEvent::GpuLost(_) => {}
+            AppEvent::SharedTexturesFailed => {
+                eprintln!("[pilot] shared textures unavailable, pages switch to CPU frames");
+                self.morph = None;
+                self.engine.restart_pages();
+            }
             AppEvent::Command(command) => self.command(command),
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if std::mem::take(&mut self.close_requested) {
+            self.on_close_requested(event_loop);
+        }
         let now = Instant::now();
         if now >= self.next_pump {
             self.pump();
@@ -750,7 +1729,17 @@ impl ApplicationHandler<AppEvent> for Shell {
         if self.save_at.is_some_and(|at| now >= at) {
             self.save_session();
         }
-        let wake = [self.next_repaint, self.save_at]
+        if self.gpu_loss_at.is_some_and(|at| now >= at) {
+            self.gpu_loss_at = None;
+            if let Some(gfx) = &self.gfx {
+                eprintln!("[pilot] PILOT_GPU_LOSS_AFTER: destroying the GPU device");
+                gfx.gpu.device.destroy();
+                // Потерю wgpu замечает при обращении к устройству, как после сбоя драйвера.
+                let _ = gfx.gpu.device.poll(wgpu::PollType::Poll);
+                self.request_redraw();
+            }
+        }
+        let wake = [self.next_repaint, self.save_at, self.gpu_loss_at]
             .into_iter()
             .flatten()
             .fold(self.next_pump, Instant::min);

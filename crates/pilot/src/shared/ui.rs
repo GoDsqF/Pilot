@@ -4,7 +4,7 @@ use super::engine::{Command, PageState, TabId, TabInfo, TabsView};
 use super::{keys, platform};
 use egui::text::{CCursorRange, LayoutJob, TextWrapping};
 use egui::{
-    Align2, Color32, Popup, RectAlign, RichText, ColorImage, Event, FontData, FontId, FontInsert, Id, Key, Rect,
+    Align2, Color32, Modifiers, Pos2, Popup, RectAlign, RichText, ColorImage, Event, FontData, FontId, FontInsert, Id, Key, Rect,
     ScrollArea, Sense, UiBuilder, emath, Shape, Spinner, Stroke, TextEdit, TextFormat, TextureHandle, TextureOptions,
     Vec2, pos2, vec2,
 };
@@ -19,16 +19,29 @@ pub const BACKGROUND: Color32 = Color32::from_rgb(30, 30, 34);
 const DISABLED: Color32 = Color32::from_gray(80);
 const TAB_ACTIVE: Color32 = Color32::from_gray(56);
 const TAB_HOVERED: Color32 = Color32::from_gray(42);
-const ICON_BUTTON_SIZE: f32 = 28.0;
+const ICON_BUTTON_SIZE: f32 = 24.0;
+/// Верхняя строка: ниже системной в Windows 11 (32).
+const BAR_HEIGHT: f32 = 28.0;
+const WINDOW_BUTTON_WIDTH: f32 = 40.0;
+const ADDRESS_MAX_WIDTH: f32 = 640.0;
 const ICON_SIZE: f32 = 16.0;
 const TAB_HEIGHT: f32 = 34.0;
 const MENU_WIDTH: f32 = 120.0;
+const LAUNCHER_WIDTH: f32 = 600.0;
+const LAUNCHER_FIELD: f32 = 50.0;
+const LAUNCHER_ROW: f32 = 38.0;
+/// Сколько открытых вкладок подсказывать.
+const LAUNCHER_TABS: usize = 5;
+const LAUNCHER_FILL: Color32 = Color32::from_rgb(40, 40, 45);
 const SIDEBAR_WIDTH: f32 = 260.0;
 const SIDEBAR_PADDING: f32 = 10.0;
 const DEV_PANEL_HEIGHT: f32 = 150.0;
 const HOVER_HIDE_DELAY: f64 = 0.3;
 const PAGE_MARGIN: f32 = 8.0;
 const PAGE_CORNER: u8 = 8;
+const TOOLTIP_WIDTH: f32 = 400.0;
+/// Подсказка под курсором, как у системных: ниже и правее острия.
+const TOOLTIP_OFFSET: Vec2 = vec2(12.0, 20.0);
 const SEARCH_URL: &str = "https://duckduckgo.com/?q=";
 
 #[derive(Default)]
@@ -37,13 +50,11 @@ pub struct Sidebar {
     focus_requested: bool,
     release_requested: bool,
     editing: bool,
-    /// Адресная строка открывает новую вкладку, а не ведёт активную.
-    new_tab: bool,
+    /// Панель новой вкладки по центру окна (Ctrl+T), как в Arc.
+    launcher: Option<Launcher>,
     icons: HashMap<TabId, TextureHandle>,
     drag: Option<TabId>,
     collapsed: bool,
-    /// Свёрнутый сайдбар временно выдвинут: Ctrl+L/Ctrl+T, пока идёт ввод адреса.
-    peek_address: bool,
     /// Выдвинут наведением на левый край, держится, пока мышь над ним.
     peek_hover: bool,
     left_at: Option<f64>,
@@ -56,16 +67,22 @@ pub struct Sidebar {
     tuning: Tuning,
     /// `--pilot-dev`: ползунки `tuning` внизу сайдбара.
     dev: bool,
+    /// Страница во весь экран (видео): ни сайдбара, ни полей.
+    fullscreen: bool,
+    /// Окно развёрнуто: кнопка «восстановить» вместо «развернуть».
+    maximized: bool,
+    /// Верхняя строка и её кнопки на этом кадре: пустые места строки — заголовок окна.
+    caption: Option<(Rect, Vec<Rect>)>,
 }
 
 /// Параметры анимации сайдбара; с `--pilot-dev` крутятся на лету.
 #[derive(Clone, Copy)]
 pub struct Tuning {
     pub slide_ms: f32,
-    /// OSR, Ctrl+S: на какой доле пути (вокруг середины) снимок «до» растворяется в «после».
+    /// Ctrl+S: на какой доле пути (вокруг середины) снимок «до» растворяется в «после».
     /// Меньше — меньше двойного изображения, но сильнее растянут каждый снимок; 0 — резкая смена.
     pub blend: f32,
-    /// OSR, Ctrl+S: на какой доле пути в конце поверх растянутого «после» проявляется оно же
+    /// Ctrl+S: на какой доле пути в конце поверх растянутого «после» проявляется оно же
     /// пиксель в пиксель на итоговом месте. Иначе растянутый текст чуть мыльный и в последнем
     /// кадре рывком становится резким. 0 — выключено.
     pub sharpen: f32,
@@ -113,28 +130,397 @@ pub struct PageGeometry {
     pub visible: Rect,
     /// Куда страница приедет: под этот размер Chromium её и раскладывает.
     pub to: Rect,
-    /// Переход Ctrl+S в OSR: пройденная доля пути, 0…1.
+    /// Переход Ctrl+S: пройденная доля пути, 0…1.
     pub progress: Option<f32>,
 }
 
-/// OSR: что рисовать на месте страницы.
+/// Как снимок страницы ложится в её область.
+#[derive(Clone, Copy)]
+pub enum PageFit {
+    /// Растянут по области (Ctrl+S: совпадают центр и края раскладок).
+    Stretch,
+    /// 1:1 от левого верхнего угла, размер в точках: кадр не того размера вне переходов.
+    Actual(Vec2),
+    /// По ширине области с сохранением пропорций, размер в точках: смена размера окна.
+    Width(Vec2),
+}
+
+/// Что рисовать на месте страницы.
 pub struct PageLayers {
     /// Снимки снизу вверх с прозрачностью: вне перехода один живой кадр.
-    pub stack: Vec<(egui::TextureId, f32)>,
+    pub stack: Vec<(egui::TextureId, f32, PageFit)>,
     /// Конец перехода: «после» без растяжения на итоговом месте, обрезанное по странице.
     pub crisp: Option<(egui::TextureId, Rect, f32)>,
     /// Всплывающий виджет страницы (`<select>`): прямоугольник в точках от угла страницы.
     pub popup: Option<(Rect, egui::TextureId)>,
     pub cursor: Option<egui::CursorIcon>,
+    /// Подсказка `title` элемента под курсором.
+    pub tooltip: Option<String>,
+    /// Вход в полноэкранный режим или выход: вместо `stack`.
+    pub zoom: Option<ZoomLayers>,
+    /// Окно разворачивается или восстанавливается.
+    pub window: Option<WindowFrame>,
+    /// Раскладка перетекает (смена размера окна): вместо `stack`.
+    pub flip: Option<FlipLayers>,
 }
 
-fn paint_page(ui: &egui::Ui, page: Rect, layers: &PageLayers) {
-    let corner = egui::CornerRadius::same(PAGE_CORNER);
-    // Снимки растягиваем по текущей ширине: так центр, левый и правый края их раскладок
-    // совпадают на каждом кадре. Пока Chromium не прислал кадр нового размера, растянут прежний.
-    for &(texture, alpha) in &layers.stack {
-        egui::Image::from_texture(egui::load::SizedTexture::new(texture, page.size()))
+/// Перетекание раскладки: блоки страницы едут со старых мест на новые и меняют размер, их
+/// содержимое сменяется, фон страницы («до» и «после» без блоков) растворяется одно в другом.
+pub struct FlipLayers {
+    /// Снимок «до» и его размер в точках.
+    pub before: (egui::TextureId, Vec2),
+    /// Кадр «после» и его размер в точках.
+    pub after: Option<(egui::TextureId, Vec2)>,
+    /// Доля «после», 0…1.
+    pub fade: f32,
+    pub blocks: Vec<FlipBlock>,
+}
+
+/// Блок: прямоугольники в точках от левого верхнего угла страницы.
+pub struct FlipBlock {
+    /// Где блок на этом кадре.
+    pub at: Rect,
+    /// Где он в снимке «до» и в кадре «после»; `None` — его там нет (или он за краем снимка).
+    pub before: Option<Rect>,
+    pub after: Option<Rect>,
+    /// Картинка, видео, фон масштабируются с блоком; текст — нет, блок его обрезает.
+    pub stretch: bool,
+    /// Ближайший блок-предок: блок рисуется поверх него, его место в предке закрашено фоном.
+    pub parent: Option<usize>,
+}
+
+/// Развернуть/восстановить: окно уже большое (развёрнуто), интерфейс едет из прежней рамки в
+/// новую, вокруг неё рабочий стол.
+pub struct WindowFrame {
+    /// Рамка на этом кадре и куда она едет, точки окна.
+    pub rect: Rect,
+    pub to: Rect,
+    /// Пройденная доля пути с замедлением, 0…1.
+    pub progress: f32,
+    /// Скругление углов рамки (у развёрнутого окна углов нет).
+    pub corner: u8,
+}
+
+/// Переход в полноэкранный режим и обратно: страница плавно растёт до экрана (или сжимается
+/// на место), снимок «до» растворяется в кадре «после», интерфейс гаснет (или проявляется).
+pub struct ZoomLayers {
+    /// Откуда идёт страница, точки окна (может выходить за окно).
+    pub from: Rect,
+    pub entering: bool,
+    /// Окно в рамке и скругление его углов: при входе там гаснет прежний интерфейс, при выходе
+    /// проявляется. Окно на переходе во весь экран, вокруг — рабочий стол.
+    pub window: Option<(Rect, u8)>,
+    /// Пройденная доля пути с замедлением, 0…1.
+    pub progress: f32,
+    /// Доля времени перехода, 0…1.
+    pub linear: f32,
+    /// Снимок «до» и отношение его сторон.
+    pub before: (egui::TextureId, f32),
+    /// Кадр «после», отношение сторон и непрозрачность.
+    pub after: Option<(egui::TextureId, f32, f32)>,
+    /// Непрозрачность страницы «после» целиком (видео может смениться раньше).
+    pub after_page: f32,
+    /// Летит только видео.
+    pub video: Option<VideoZoom>,
+}
+
+/// Где видео, доли страницы: в снимке «до», в кадре «после» и куда оно садится.
+#[derive(Clone, Copy)]
+pub struct VideoZoom {
+    pub before: Rect,
+    pub after: Rect,
+    pub land: Rect,
+}
+
+/// Самый большой прямоугольник с отношением сторон `aspect` в `rect`, по центру.
+fn fit(rect: Rect, aspect: f32) -> Rect {
+    let size = if rect.width() / rect.height() > aspect {
+        vec2(rect.height() * aspect, rect.height())
+    } else {
+        vec2(rect.width(), rect.width() / aspect)
+    };
+    Rect::from_center_size(rect.center(), size)
+}
+
+fn lerp_rect(from: Rect, to: Rect, t: f32) -> Rect {
+    Rect::from_min_max(from.min.lerp(to.min, t), from.max.lerp(to.max, t))
+}
+
+fn smoothstep(from: f32, to: f32, t: f32) -> f32 {
+    let t = ((t - from) / (to - from)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Часть `uv` (доли) прямоугольника `rect`.
+fn sub_rect(rect: Rect, uv: Rect) -> Rect {
+    Rect::from_min_max(rect.lerp_inside(uv.min.to_vec2()), rect.lerp_inside(uv.max.to_vec2()))
+}
+
+fn paint_texture(ui: &egui::Ui, texture: egui::TextureId, rect: Rect, uv: Rect, alpha: f32, corner: f32) {
+    if alpha <= 0.0 {
+        return;
+    }
+    egui::Image::from_texture(egui::load::SizedTexture::new(texture, rect.size()))
+        .uv(uv)
+        .corner_radius(corner.round() as u8)
+        .tint(Color32::from_white_alpha((alpha * 255.0).round() as u8))
+        .paint_at(ui, rect);
+}
+
+/// Летит видео: от его места в снимке «до» к месту в кадре «после», со сменой снимка на живой
+/// кадр посередине. Страница «до» гаснет на месте, «после» проявляется в конце — там, где видео
+/// уже стоит пиксель в пиксель.
+fn paint_video_zoom(ui: &egui::Ui, zoom: &ZoomLayers, to: Rect, corners: (f32, f32), video: VideoZoom) {
+    let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    let (before, before_aspect) = zoom.before;
+    let from_page = fit(zoom.from, before_aspect);
+    let to_page = zoom.after.map_or(to, |(_, aspect, _)| fit(to, aspect));
+    // Полноэкранная страница — то же видео: на месте она двоила бы уменьшающееся. Её поля
+    // чёрные, как фон перехода.
+    if zoom.entering {
+        paint_texture(ui, before, from_page, full, 1.0 - smoothstep(0.0, 0.35, zoom.linear), corners.0);
+    }
+    if let Some((after, _, _)) = zoom.after {
+        paint_texture(ui, after, to_page, full, zoom.after_page, corners.1);
+    }
+    let rect = lerp_rect(sub_rect(from_page, video.before), sub_rect(to_page, video.land), zoom.progress);
+    // Снимок под живым кадром непрозрачен: два полупрозрачных слоя поверх чёрного темнее обоих.
+    let after_alpha = zoom.after.map_or(0.0, |(_, _, alpha)| alpha);
+    paint_texture(ui, before, rect, video.before, if after_alpha < 1.0 { 1.0 } else { 0.0 }, 0.0);
+    if let Some((after, _, alpha)) = zoom.after {
+        paint_texture(ui, after, rect, video.after, alpha, 0.0);
+    }
+}
+
+/// Снимки вписаны в растущий прямоугольник без искажений: в начале «до» точно на старом месте,
+/// в конце «после» точно на новом.
+fn paint_zoom(ui: &egui::Ui, zoom: &ZoomLayers, to: Rect, corners: (f32, f32)) {
+    if let Some(video) = zoom.video {
+        return paint_video_zoom(ui, zoom, to, corners, video);
+    }
+    let rect = lerp_rect(zoom.from, to, zoom.progress);
+    let corner = egui::CornerRadius::same(emath::lerp(corners.0..=corners.1, zoom.progress).round() as u8);
+    let after_alpha = zoom.after.map_or(0.0, |(_, _, alpha)| alpha);
+    let layers = [Some((zoom.before.0, zoom.before.1, 1.0 - after_alpha)), zoom.after];
+    for (texture, aspect, alpha) in layers.into_iter().flatten().filter(|layer| layer.2 > 0.0) {
+        let rect = fit(rect, aspect);
+        egui::Image::from_texture(egui::load::SizedTexture::new(texture, rect.size()))
             .corner_radius(corner)
+            .tint(Color32::from_white_alpha((alpha * 255.0).round() as u8))
+            .paint_at(ui, rect);
+    }
+}
+
+/// Снимок 1:1 от левого верхнего угла страницы: так ведёт себя сама страница при смене размера
+/// окна. Если он меньше страницы, зазор справа и снизу залит цветом у его левого нижнего угла
+/// (обычно фон страницы): продолжать крайнюю строку нельзя — на ней бывает текст, он вытягивается
+/// в полосы.
+fn paint_anchored(ui: &egui::Ui, page: Rect, texture: egui::TextureId, size: Vec2, texels: Vec2, alpha: f32) {
+    let painter = ui.painter().with_clip_rect(page.intersect(ui.clip_rect()));
+    let tint = Color32::from_white_alpha((alpha * 255.0).round() as u8);
+    let shown = Rect::from_min_size(page.min, size);
+    let pixels = texels;
+    // Левый нижний угол, чуть внутрь: справа полоса прокрутки (бывает тёмной), а крайние строка
+    // и столбец кадра Chromium бывают пустыми.
+    let corner = pos2(3.5 / pixels.x.max(4.0), 1.0 - 3.5 / pixels.y.max(4.0));
+    let part = |rect: Rect, uv: Rect| {
+        if rect.is_positive() {
+            painter.add(egui::epaint::RectShape::filled(rect, 0, tint).with_texture(texture, uv));
+        }
+    };
+    part(shown, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)));
+    let fill = Rect::from_min_max(corner, corner);
+    part(Rect::from_min_max(pos2(shown.right(), page.top()), page.max), fill);
+    part(Rect::from_min_max(pos2(page.left(), shown.bottom()), pos2(shown.right().min(page.right()), page.bottom())), fill);
+}
+
+/// Где на экране окажется `inner` (прямоугольник снимка внутри `from`), если `from` нарисован в `to`.
+fn map_into(inner: Rect, from: Rect, to: Rect, stretch: bool) -> Rect {
+    if !stretch {
+        return inner.translate(to.min - from.min);
+    }
+    let scale = to.size() / from.size().max(Vec2::splat(1e-3));
+    Rect::from_min_max(to.min + (inner.min - from.min) * scale, to.min + (inner.max - from.min) * scale)
+}
+
+/// Где в снимке взять цвет фона вокруг блока `hole`: пиксель над его левым верхним углом.
+fn hole_texel(hole: Rect, size: Vec2, texel: f32) -> egui::Pos2 {
+    let at = (hole.min - Vec2::splat(texel)).clamp(pos2(texel, texel) * 0.5, (size - Vec2::splat(texel * 0.5)).to_pos2());
+    (at.to_vec2() / size).to_pos2()
+}
+
+/// `dest` — часть снимка `uv`, кроме дыр: они залиты своим цветом (точка снимка). Дыры вырезаны,
+/// а не нарисованы поверх: при полупрозрачном слое заплатка поверх не закрыла бы то, что под ней.
+fn paint_holed(painter: &egui::Painter, texture: egui::TextureId, dest: Rect, uv: Rect, holes: &[(Rect, egui::Pos2)], tint: Color32) {
+    if !dest.is_positive() {
+        return;
+    }
+    let holes: Vec<(Rect, egui::Pos2)> =
+        holes.iter().filter(|(hole, _)| hole.intersects(dest)).map(|(hole, color)| (hole.intersect(dest), *color)).collect();
+    let mut ys: Vec<f32> = [dest.min.y, dest.max.y].into_iter().chain(holes.iter().flat_map(|(hole, _)| [hole.min.y, hole.max.y])).collect();
+    ys.sort_by(f32::total_cmp);
+    ys.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+    let map = |x: f32, y: f32| pos2(
+        emath::remap(x, dest.x_range(), uv.x_range()),
+        emath::remap(y, dest.y_range(), uv.y_range()),
+    );
+    let mut mesh = egui::Mesh::with_texture(texture);
+    let mut row: Vec<&(Rect, egui::Pos2)> = Vec::new();
+    for band in ys.windows(2) {
+        let (top, bottom) = (band[0], band[1]);
+        if bottom - top < 0.01 {
+            continue;
+        }
+        let middle = (top + bottom) / 2.0;
+        row.clear();
+        row.extend(holes.iter().filter(|(hole, _)| hole.min.y <= middle && middle < hole.max.y));
+        row.sort_by(|a, b| a.0.min.x.total_cmp(&b.0.min.x));
+        let mut x = dest.min.x;
+        let picture = |mesh: &mut egui::Mesh, from: f32, to: f32| {
+            if to - from > 0.01 {
+                let rect = Rect::from_min_max(pos2(from, top), pos2(to, bottom));
+                mesh.add_rect_with_uv(rect, Rect::from_min_max(map(from, top), map(to, bottom)), tint);
+            }
+        };
+        for (hole, color) in row.iter().copied() {
+            if hole.max.x <= x {
+                continue;
+            }
+            picture(&mut mesh, x, hole.min.x);
+            let rect = Rect::from_min_max(pos2(hole.min.x.max(x), top), pos2(hole.max.x, bottom));
+            mesh.add_rect_with_uv(rect, Rect::from_min_max(*color, *color), tint);
+            x = hole.max.x;
+        }
+        picture(&mut mesh, x, dest.max.x);
+    }
+    painter.add(mesh);
+}
+
+/// Слой перетекания (снимок «до» или кадр «после»): фон страницы без блоков (`blocks == false`)
+/// или блоки по порядку документа — каждый без своих детей-блоков, дети поверх.
+fn paint_flip_layer(ui: &egui::Ui, page: Rect, flip: &FlipLayers, texture: egui::TextureId, size: Vec2, after: bool, blocks: bool, alpha: f32) {
+    if alpha <= 0.0 {
+        return;
+    }
+    let texel = 1.0 / ui.pixels_per_point();
+    let tint = Color32::from_white_alpha((alpha * 255.0).round() as u8);
+    let source = |block: &FlipBlock| if after { block.after } else { block.before };
+    let painter = ui.painter().with_clip_rect(page.intersect(ui.clip_rect()));
+    let offset = page.min.to_vec2();
+    let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+
+    if blocks {
+        return paint_flip_blocks(&painter, flip, texture, size, offset, after, texel, tint);
+    }
+    // Фон: снимок 1:1 от угла страницы, справа и снизу продолжен цветом у левого нижнего угла.
+    let shown = Rect::from_min_size(page.min, size);
+    let roots: Vec<(Rect, egui::Pos2)> = flip
+        .blocks
+        .iter()
+        .filter(|block| block.parent.is_none())
+        .filter_map(|block| source(block).map(|hole| (hole.translate(offset), hole_texel(hole, size, texel))))
+        .collect();
+    paint_holed(&painter, texture, shown, full, &roots, tint);
+    let pixels = size * ui.pixels_per_point();
+    let corner = pos2(3.5 / pixels.x.max(4.0), 1.0 - 3.5 / pixels.y.max(4.0));
+    let fill = Rect::from_min_max(corner, corner);
+    for gap in [
+        Rect::from_min_max(pos2(shown.right(), page.top()), page.max),
+        Rect::from_min_max(pos2(page.left(), shown.bottom()), pos2(shown.right().min(page.right()), page.bottom())),
+    ] {
+        if gap.is_positive() {
+            painter.add(egui::epaint::RectShape::filled(gap, 0, tint).with_texture(texture, fill));
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn paint_flip_blocks(
+    painter: &egui::Painter,
+    flip: &FlipLayers,
+    texture: egui::TextureId,
+    size: Vec2,
+    offset: Vec2,
+    after: bool,
+    texel: f32,
+    tint: Color32,
+) {
+    let source = |block: &FlipBlock| if after { block.after } else { block.before };
+    for (index, block) in flip.blocks.iter().enumerate() {
+        let Some(from) = source(block) else {
+            continue;
+        };
+        let at = block.at.translate(offset);
+        if !at.is_positive() {
+            continue;
+        }
+        let uv = Rect::from_min_max((from.min.to_vec2() / size).to_pos2(), (from.max.to_vec2() / size).to_pos2());
+        if block.stretch {
+            let children: Vec<(Rect, egui::Pos2)> = flip
+                .blocks
+                .iter()
+                .filter(|child| child.parent == Some(index))
+                .filter_map(|child| source(child).map(|hole| (map_into(hole, from, at, true), hole_texel(hole, size, texel))))
+                .collect();
+            paint_holed(painter, texture, at, uv, &children, tint);
+        } else {
+            // Текст 1:1 от угла блока, обрезан его рамкой.
+            let shown = Rect::from_min_size(at.min, from.size());
+            let visible = shown.intersect(at);
+            if visible.is_positive() {
+                let part = Rect::from_min_max(
+                    pos2(emath::remap(visible.min.x, shown.x_range(), uv.x_range()), emath::remap(visible.min.y, shown.y_range(), uv.y_range())),
+                    pos2(emath::remap(visible.max.x, shown.x_range(), uv.x_range()), emath::remap(visible.max.y, shown.y_range(), uv.y_range())),
+                );
+                paint_holed(painter, texture, visible, part, &[], tint);
+            }
+        }
+    }
+}
+
+fn paint_flip(ui: &egui::Ui, page: Rect, flip: &FlipLayers) {
+    let (before, before_size) = flip.before;
+    // Фон «до» под фоном «после» непрозрачен, пока тот не проявился целиком: иначе середина темнее.
+    // Блоки смешиваются друг с другом поверх фонов: фон «после» их не застилает.
+    let under = if flip.fade < 1.0 { 1.0 } else { 0.0 };
+    paint_flip_layer(ui, page, flip, before, before_size, false, false, under);
+    if let Some((after, after_size)) = flip.after {
+        paint_flip_layer(ui, page, flip, after, after_size, true, false, flip.fade);
+    }
+    paint_flip_layer(ui, page, flip, before, before_size, false, true, 1.0 - flip.fade);
+    if let Some((after, after_size)) = flip.after {
+        paint_flip_layer(ui, page, flip, after, after_size, true, true, flip.fade);
+    }
+}
+
+fn paint_page(ui: &egui::Ui, page: Rect, layers: &PageLayers, corner: u8) {
+    if let Some(flip) = &layers.flip {
+        paint_flip(ui, page, flip);
+        if let Some((rect, texture)) = layers.popup {
+            let rect = rect.translate(page.min.to_vec2());
+            egui::Image::from_texture(egui::load::SizedTexture::new(texture, rect.size())).paint_at(ui, rect);
+        }
+        return;
+    }
+    let rounded = egui::CornerRadius::same(corner);
+    // Ctrl+S: снимки растягиваем по текущей ширине — так центр, левый и правый края их раскладок
+    // совпадают на каждом кадре. Смена размера окна и кадр не того размера — 1:1 (`paint_anchored`).
+    let ppp = ui.pixels_per_point();
+    for &(texture, alpha, fit) in &layers.stack {
+        match fit {
+            PageFit::Actual(size) if (size - page.size()).abs().max_elem() > 0.5 => {
+                paint_anchored(ui, page, texture, size, size * ppp, alpha);
+                continue;
+            }
+            PageFit::Width(size) if (size - page.size()).abs().max_elem() > 0.5 => {
+                let shown = size * (page.width() / size.x.max(1.0));
+                paint_anchored(ui, page, texture, shown, size * ppp, alpha);
+                continue;
+            }
+            _ => {}
+        }
+        egui::Image::from_texture(egui::load::SizedTexture::new(texture, page.size()))
+            .corner_radius(rounded)
             .tint(Color32::from_white_alpha((alpha * 255.0).round() as u8))
             .paint_at(ui, page);
     }
@@ -142,7 +528,7 @@ fn paint_page(ui: &egui::Ui, page: Rect, layers: &PageLayers) {
         let rect = emath::GuiRounding::round_to_pixels(rect, ui.pixels_per_point());
         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         let tint = Color32::from_white_alpha((alpha * 255.0).round() as u8);
-        let shape = egui::epaint::RectShape::filled(rect, corner, tint).with_texture(texture, uv);
+        let shape = egui::epaint::RectShape::filled(rect, rounded, tint).with_texture(texture, uv);
         ui.painter().with_clip_rect(page).add(shape);
     }
     if let Some((rect, texture)) = layers.popup {
@@ -213,7 +599,12 @@ impl Slide {
 
 impl Sidebar {
     pub fn with_dev(dev: bool) -> Self {
-        Self { dev, ..Default::default() }
+        let mut tuning = Tuning::default();
+        // `PILOT_SLOW_MOTION=<раз>`: переходы медленнее — для проверки по снимкам.
+        if let Some(slow) = std::env::var("PILOT_SLOW_MOTION").ok().and_then(|value| value.parse::<f32>().ok()) {
+            tuning.slow_motion = slow.clamp(0.1, 20.0);
+        }
+        Self { dev, tuning, ..Default::default() }
     }
 
     pub fn tuning(&self) -> Tuning {
@@ -221,27 +612,23 @@ impl Sidebar {
     }
 
     pub fn focus_address(&mut self) {
+        self.launcher = None;
         self.focus_requested = true;
-        self.peek_address = self.collapsed;
     }
 
     pub fn start_new_tab(&mut self) {
-        self.new_tab = true;
-        self.address.clear();
-        self.focus_address();
+        self.launcher = Some(Launcher::default());
     }
 
     /// Клавиатура ушла странице: egui об этом не знает, отпускаем поле сами.
     pub fn release_focus(&mut self) {
         self.release_requested = true;
         self.editing = false;
-        self.new_tab = false;
-        self.peek_address = false;
+        self.launcher = None;
     }
 
     pub fn toggle(&mut self) {
         self.collapsed = !self.collapsed;
-        self.peek_address = false;
         self.peek_hover = false;
     }
 
@@ -252,6 +639,25 @@ impl Sidebar {
         self.peek = Slide::at(1.0);
     }
 
+    pub fn set_fullscreen(&mut self, fullscreen: bool) {
+        self.fullscreen = fullscreen;
+        self.peek_hover = false;
+    }
+
+    pub fn set_maximized(&mut self, maximized: bool) {
+        self.maximized = maximized;
+    }
+
+    /// Верхняя строка и где в ней кнопки и адрес: за остальное окно тащит система.
+    pub fn caption(&self) -> Option<&(Rect, Vec<Rect>)> {
+        self.caption.as_ref()
+    }
+
+    /// Где сайдбар на последнем кадре (если виден).
+    pub fn visible_rect(&self) -> Option<Rect> {
+        self.visible
+    }
+
     pub fn is_collapsed(&self) -> bool {
         self.collapsed
     }
@@ -260,8 +666,9 @@ impl Sidebar {
         self.is_moving(ctx.input(|input| input.time))
     }
 
+    /// Клавиатура у интерфейса: адресная строка или панель новой вкладки.
     pub fn is_editing(&self) -> bool {
-        self.editing
+        self.editing || self.launcher.is_some()
     }
 
     pub fn set_icon(&mut self, ctx: &egui::Context, tab: TabId, image: Option<ColorImage>) {
@@ -282,7 +689,7 @@ impl Sidebar {
         ui: &mut egui::Ui,
         view: &TabsView,
         empty_hint: bool,
-        page_layers: Option<&PageLayers>,
+        page_layers: &PageLayers,
         commands: &mut Vec<Command>,
     ) -> PageGeometry {
         ui.input_mut(|input| {
@@ -300,64 +707,156 @@ impl Sidebar {
             });
         });
         self.icons.retain(|id, _| view.tabs.iter().any(|tab| tab.id == *id));
+        let geometry = self.layout(ui, view, empty_hint, page_layers, commands);
+        if self.launcher.is_some() {
+            // Строка сверху — не заголовок окна: клик мимо панели её закрывает.
+            self.caption = None;
+            self.launcher(ui, view, commands);
+        }
+        geometry
+    }
 
-        let now = ui.input(|input| input.time);
+    fn layout(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &TabsView,
+        empty_hint: bool,
+        page_layers: &PageLayers,
+        commands: &mut Vec<Command>,
+    ) -> PageGeometry {
         let full = ui.max_rect();
-        let overlay = page_layers.is_some();
+        let opacity = ui.opacity();
+        self.caption = None;
+        if self.fullscreen {
+            self.visible = None;
+            match &page_layers.zoom {
+                Some(zoom) => {
+                    // Рабочий стол вокруг окна темнеет до чёрного.
+                    ui.painter().rect_filled(full, 0, Color32::from_black_alpha((zoom.progress * 255.0).round() as u8));
+                    if let Some((window, corner)) = zoom.window {
+                        // Прежний интерфейс гаснет там, где было окно.
+                        ui.set_opacity(opacity * (1.0 - zoom.progress));
+                        ui.painter().rect_filled(window, corner, BACKGROUND);
+                        self.windowed(ui, window, None, view, false, page_layers, commands);
+                        self.visible = None;
+                        self.caption = None;
+                        ui.set_opacity(opacity);
+                    }
+                    paint_zoom(ui, zoom, full, (f32::from(PAGE_CORNER), 0.0));
+                }
+                None => {
+                    paint_page(ui, full, page_layers, 0);
+                    self.page_pointer(ui, full, page_layers);
+                }
+            }
+            return PageGeometry { visible: full, to: full, progress: None };
+        }
+        let Some(zoom) = &page_layers.zoom else {
+            let Some(frame) = &page_layers.window else {
+                return self.windowed(ui, full, None, view, empty_hint, page_layers, commands);
+            };
+            // Окно меняет размер: рамка едет, вокруг неё рабочий стол.
+            ui.painter().rect_filled(frame.rect, frame.corner, BACKGROUND);
+            return self.windowed(ui, frame.rect, Some((frame.to, frame.progress)), view, empty_hint, page_layers, commands);
+        };
+        // Выход: окно ещё во весь экран. Чёрное вокруг уходит, интерфейс проявляется на месте
+        // окна в рамке, страница сжимается на своё место.
+        let (area, corner) = zoom.window.unwrap_or((full, 0));
+        ui.painter().rect_filled(full, 0, Color32::from_black_alpha(((1.0 - zoom.progress) * 255.0).round() as u8));
+        ui.set_opacity(opacity * zoom.progress);
+        ui.painter().rect_filled(area, corner, BACKGROUND);
+        let geometry = self.windowed(ui, area, None, view, empty_hint, page_layers, commands);
+        self.caption = None;
+        ui.set_opacity(opacity);
+        paint_zoom(ui, zoom, geometry.visible, (0.0, f32::from(PAGE_CORNER)));
+        geometry
+    }
+
+    /// Окно с сайдбаром: `full` — его область (при входе в полноэкранный режим — где окно было).
+    /// `resize`: рамка едет (развернуть/восстановить) — куда и пройденная доля пути. Страницу
+    /// Chromium раскладывает сразу под итоговую рамку, на ходу её снимки масштабируются.
+    fn windowed(
+        &mut self,
+        ui: &mut egui::Ui,
+        full: Rect,
+        resize: Option<(Rect, f32)>,
+        view: &TabsView,
+        empty_hint: bool,
+        page_layers: &PageLayers,
+        commands: &mut Vec<Command>,
+    ) -> PageGeometry {
+        let now = ui.input(|input| input.time);
         let edge_at = |hidden: f32| emath::lerp(full.left() + SIDEBAR_WIDTH..=full.left() + PAGE_MARGIN, hidden);
         self.track_hover(ui, full.left(), edge_at(self.sidebar_hidden(now)), now);
         let duration = self.tuning.slide_seconds();
         self.dock.set_target(if self.collapsed { 1.0 } else { 0.0 }, now, duration);
-        self.peek.set_target(if self.peek_address || self.peek_hover { 0.0 } else { 1.0 }, now, duration);
+        self.peek.set_target(if self.peek_hover { 0.0 } else { 1.0 }, now, duration);
         if self.is_moving(now) {
             ui.ctx().request_repaint();
         }
 
-        // Ctrl+S двигает закрепление (`dock`), страница идёт за краем сайдбара. В OSR Chromium
+        // Ctrl+S двигает закрепление (`dock`), страница идёт за краем сайдбара. Chromium
         // перестраивает её один раз, сразу под итоговую ширину, а на ходу снимки «до» и «после»
         // растянуты по текущей ширине и смешаны по пройденному пути (`Shell::morph`): перестройка
         // на каждом кадре дёргает разметку (переносы строк), сколько кадров ни давай. Промежуточные
         // перестройки не успевают (первая треть пути — ~20 мс) и, запрошенные заранее, приходят
-        // сжатыми — масштаб пилой. В оконном режиме снимков нет: там перестройка каждый кадр.
-        // Выдвижение (`peek`: наведение, Ctrl+L) в OSR кладёт сайдбар поверх страницы, не трогая
-        // её; в оконном режиме поверх страницы рисовать нельзя — она идёт за краем и тут.
+        // сжатыми — масштаб пилой. Выдвижение (`peek`: наведение, Ctrl+L) кладёт сайдбар поверх
+        // страницы, не трогая её.
         let sidebar_hidden = self.sidebar_hidden(now);
-        let page_at = |hidden: f32| {
+        let bar = Rect::from_min_size(full.min, vec2(full.width(), BAR_HEIGHT));
+        let page_in = |full: Rect, hidden: f32| {
+            let edge = emath::lerp(full.left() + SIDEBAR_WIDTH..=full.left() + PAGE_MARGIN, hidden);
             Rect::from_min_max(
-                pos2(edge_at(hidden), full.top() + PAGE_MARGIN),
+                pos2(edge, full.top() + BAR_HEIGHT),
                 pos2(full.right() - PAGE_MARGIN, full.bottom() - PAGE_MARGIN),
             )
         };
-        let page = page_at(if overlay { self.dock.value(now) } else { sidebar_hidden });
+        let page = page_in(full, self.dock.value(now));
+        let resizing = resize.is_some();
+        let (final_full, resize_progress) = resize.map_or((full, None), |(to, progress)| (to, Some(progress)));
+        // Заголовка у окна нет: за пустые места интерфейса окно тащат и разворачивают. Кнопки
+        // и вкладки добавлены позже и перехватывают нажатия сами.
+        let chrome = (!self.fullscreen && !resizing).then(|| ui.interact(full, Id::unique("window-chrome"), Sense::click_and_drag()));
         let geometry = PageGeometry {
             visible: page,
-            to: page_at(self.dock.target()),
-            progress: (overlay && self.dock.is_moving(now)).then(|| self.dock.eased(now)),
+            to: page_in(final_full, self.dock.target()),
+            progress: resize_progress.or_else(|| self.dock.is_moving(now).then(|| self.dock.eased(now))),
         };
-        if let Some(layers) = page_layers {
-            paint_page(ui, page, layers);
-        }
+        paint_page(ui, page, page_layers, PAGE_CORNER);
 
         self.visible = None;
         if sidebar_hidden < 1.0 {
-            let rect = Rect::from_min_size(
-                pos2(edge_at(sidebar_hidden) - SIDEBAR_WIDTH, full.top()),
-                vec2(SIDEBAR_WIDTH, full.height()),
+            let rect = Rect::from_min_max(
+                pos2(edge_at(sidebar_hidden) - SIDEBAR_WIDTH, bar.bottom()),
+                pos2(edge_at(sidebar_hidden), full.bottom()),
             );
             if rect.right() > page.left() {
                 paint_overlay_panel(ui, rect);
             }
             self.visible = Some(rect);
-            let mut sidebar = ui.new_child(UiBuilder::new().max_rect(rect.shrink(SIDEBAR_PADDING)));
+            let inner = Rect::from_min_max(rect.min + vec2(SIDEBAR_PADDING, 2.0), rect.max - Vec2::splat(SIDEBAR_PADDING));
+            let mut sidebar = ui.new_child(UiBuilder::new().max_rect(inner));
             self.sidebar_contents(&mut sidebar, view, commands);
         }
+        let holes = self.top_bar(ui, bar, view, commands);
+        if !self.fullscreen && !resizing {
+            self.caption = Some((bar, holes));
+        }
 
-        if let Some(icon) = page_layers.and_then(|layers| layers.cursor) {
-            let pointer = ui.input(|input| input.pointer.hover_pos());
-            if pointer.is_some_and(|pos| page.contains(pos) && !self.covers(ui.ctx(), pos)) {
-                ui.ctx().set_cursor_icon(icon);
+        if let Some(chrome) = chrome {
+            let sidebar = self.visible;
+            let on_chrome = |pos: egui::Pos2| !page.contains(pos) || sidebar.is_some_and(|rect| rect.contains(pos));
+            let origin = ui.input(|input| input.pointer.press_origin());
+            if origin.is_some_and(on_chrome) {
+                if chrome.double_clicked() {
+                    commands.push(Command::ToggleMaximize);
+                } else if chrome.drag_started() {
+                    commands.push(Command::DragWindow);
+                }
             }
         }
+
+        self.page_pointer(ui, page, page_layers);
         if empty_hint && view.tabs.is_empty() {
             ui.painter().text(
                 page.center(),
@@ -370,6 +869,31 @@ impl Sidebar {
         geometry
     }
 
+    /// Курсор и подсказка страницы, когда мышь над ней, а не над интерфейсом.
+    fn page_pointer(&self, ui: &egui::Ui, page: Rect, layers: &PageLayers) {
+        let Some(pos) = ui.input(|input| input.pointer.hover_pos()) else {
+            return;
+        };
+        if !page.contains(pos) || self.covers(ui.ctx(), pos) {
+            return;
+        }
+        if let Some(icon) = layers.cursor {
+            ui.ctx().set_cursor_icon(icon);
+        }
+        if let Some(text) = &layers.tooltip {
+            egui::Area::new(Id::unique("page-tooltip"))
+                .order(egui::Order::Tooltip)
+                .fixed_pos(pos + TOOLTIP_OFFSET)
+                .interactable(false)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_max_width(TOOLTIP_WIDTH);
+                        ui.label(text);
+                    });
+                });
+        }
+    }
+
     fn sidebar_hidden(&self, now: f64) -> f32 {
         self.dock.value(now).min(self.peek.value(now))
     }
@@ -380,7 +904,7 @@ impl Sidebar {
 
     /// Точка занята интерфейсом (сайдбар, меню egui), а не страницей.
     pub fn covers(&self, ctx: &egui::Context, pos: egui::Pos2) -> bool {
-        self.visible.is_some_and(|rect| rect.contains(pos)) || Popup::is_any_open(ctx)
+        self.visible.is_some_and(|rect| rect.contains(pos)) || self.launcher.is_some() || Popup::is_any_open(ctx)
     }
 
     /// Наведение на левый край выдвигает свёрнутый сайдбар; уход мыши прячет с задержкой.
@@ -396,7 +920,7 @@ impl Sidebar {
         if !self.peek_hover {
             return;
         }
-        let busy = self.editing || self.drag.is_some() || Popup::is_any_open(ui.ctx());
+        let busy = self.is_editing() || self.drag.is_some() || Popup::is_any_open(ui.ctx());
         if busy || pointer.is_some_and(|pos| pos.x < sidebar_right) {
             self.left_at = None;
             return;
@@ -411,35 +935,69 @@ impl Sidebar {
         }
     }
 
+    /// Верхняя строка окна, как у Dia: сайдбар и навигация слева, адрес по центру, кнопки окна
+    /// справа. Возвращает, где кнопки и адрес: остальное в ней — заголовок окна.
+    fn top_bar(&mut self, ui: &mut egui::Ui, bar: Rect, view: &TabsView, commands: &mut Vec<Command>) -> Vec<Rect> {
+        let empty = PageState::default();
+        let page = view.active_page().unwrap_or(&empty);
+        let mut holes = Vec::new();
+        let left = Rect::from_min_max(bar.min + vec2(6.0, 0.0), bar.max);
+        let mut row = ui.new_child(UiBuilder::new().max_rect(left).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        row.spacing_mut().item_spacing.x = 2.0;
+        let (icon, command) = if page.loading { (Icon::Stop, Command::Stop) } else { (Icon::Reload, Command::Reload) };
+        for (icon, enabled, command) in [
+            (Icon::Sidebar, true, Command::ToggleSidebar),
+            (Icon::Back, page.can_go_back, Command::Back),
+            (Icon::Forward, page.can_go_forward, Command::Forward),
+            (icon, view.active.is_some(), command),
+        ] {
+            let (clicked, rect) = icon_button(&mut row, icon, enabled);
+            holes.push(rect);
+            if clicked {
+                commands.push(command);
+            }
+        }
+        let nav_right = row.min_rect().right();
+
+        let mut x = bar.right();
+        let maximize = if self.maximized { WindowButton::Restore } else { WindowButton::Maximize };
+        for (button, command) in [
+            (WindowButton::Close, Command::CloseWindow),
+            (maximize, Command::ToggleMaximize),
+            (WindowButton::Minimize, Command::Minimize),
+        ] {
+            let rect = Rect::from_min_max(pos2(x - WINDOW_BUTTON_WIDTH, bar.top()), pos2(x, bar.bottom()));
+            x = rect.left();
+            holes.push(rect);
+            if window_button(ui, rect, button) {
+                commands.push(command);
+            }
+        }
+
+        // Адрес по центру окна, пока помещается между кнопками.
+        let room = Rect::from_min_max(pos2(nav_right + 16.0, bar.top()), pos2(x - 16.0, bar.bottom()));
+        let width = room.width().min(ADDRESS_MAX_WIDTH);
+        if width > 80.0 {
+            let center = bar.center().x.clamp(room.left() + width / 2.0, room.right() - width / 2.0);
+            let rect = Rect::from_center_size(pos2(center, bar.center().y), vec2(width, BAR_HEIGHT - 6.0));
+            holes.push(rect);
+            self.address_bar(ui, rect, page, commands);
+        }
+        holes
+    }
+
     fn sidebar_contents(&mut self, ui: &mut egui::Ui, view: &TabsView, commands: &mut Vec<Command>) {
         let empty = PageState::default();
         let page = view.active_page().unwrap_or(&empty);
-        ui.horizontal(|ui| {
-            if icon_button(ui, Icon::Back, page.can_go_back) {
-                commands.push(Command::Back);
-            }
-            if icon_button(ui, Icon::Forward, page.can_go_forward) {
-                commands.push(Command::Forward);
-            }
-            let (icon, command) = if page.loading {
-                (Icon::Stop, Command::Stop)
-            } else {
-                (Icon::Reload, Command::Reload)
-            };
-            if icon_button(ui, icon, view.active.is_some()) {
-                commands.push(command);
-            }
-        });
-        ui.add_space(8.0);
-        self.address_bar(ui, page, commands);
         if let Some(error) = &page.error {
-            ui.add_space(8.0);
             ui.colored_label(Color32::LIGHT_RED, format!("Не загрузилось: {error}"));
+            ui.add_space(8.0);
         }
-        ui.add_space(12.0);
         let tabs_height = ui.available_height() - if self.dev { DEV_PANEL_HEIGHT } else { 0.0 };
         ScrollArea::vertical()
             .auto_shrink(false)
+            // Пустое место под вкладками тащит окно, а не прокрутку.
+            .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR | egui::scroll_area::ScrollSource::MOUSE_WHEEL)
             .max_height(tabs_height.max(0.0))
             .show(ui, |ui| self.tab_list(ui, view, commands));
         if self.dev {
@@ -447,19 +1005,186 @@ impl Sidebar {
         }
     }
 
-    fn address_bar(&mut self, ui: &mut egui::Ui, page: &PageState, commands: &mut Vec<Command>) {
+    /// Панель новой вкладки по центру окна, как в Arc: поле ввода и подсказки под ним —
+    /// открыть адрес, искать, перейти на уже открытую вкладку. Стрелки/Tab выбирают, Enter —
+    /// выполнить, Esc или клик мимо — закрыть.
+    fn launcher(&mut self, ui: &mut egui::Ui, view: &TabsView, commands: &mut Vec<Command>) {
+        let Self { launcher: Some(launcher), icons, .. } = self else {
+            return;
+        };
+        let (prev, next, enter, escape) = ui.input_mut(|input| {
+            let prev = input.consume_key(Modifiers::SHIFT, Key::Tab) | input.consume_key(Modifiers::NONE, Key::ArrowUp);
+            let next = input.consume_key(Modifiers::NONE, Key::Tab) | input.consume_key(Modifiers::NONE, Key::ArrowDown);
+            (prev, next, input.consume_key(Modifiers::NONE, Key::Enter), input.consume_key(Modifiers::NONE, Key::Escape))
+        });
+        let full = ui.max_rect();
+        let width = LAUNCHER_WIDTH.min(full.width() - 32.0);
+        let top = full.top() + (full.height() * 0.2).max(BAR_HEIGHT + 16.0);
+        let field = Rect::from_min_size(pos2(full.center().x - width / 2.0, top), vec2(width, LAUNCHER_FIELD));
+        let mut chosen = None;
+        let mut close = escape;
+
+        egui::Area::new(Id::unique("launcher"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(full.min)
+            .constrain(false)
+            .show(ui.ctx(), |ui| {
+                let backdrop = ui.allocate_rect(full, Sense::click());
+                ui.painter().rect_filled(full, 0, Color32::from_black_alpha(70));
+                // Высота панели известна после поля ввода: фон рисуем под ним задним числом.
+                let shadow = ui.painter().add(Shape::Noop);
+                let background = ui.painter().add(Shape::Noop);
+
+                let weak = ui.visuals().weak_text_color();
+                paint_icon(ui, pos2(field.left() + 22.0, field.center().y), Icon::Search, weak);
+                let text = Rect::from_min_max(pos2(field.left() + 40.0, field.top()), pos2(field.right() - 14.0, field.bottom()));
+                let mut row = ui.new_child(UiBuilder::new().max_rect(text).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                let response = TextEdit::singleline(&mut launcher.query)
+                    .id(Id::unique("launcher-field"))
+                    .hint_text("Поиск или адрес")
+                    .font(FontId::proportional(17.0))
+                    .frame(egui::Frame::NONE)
+                    // Стрелки и Tab выбирают подсказку, Esc закрывает — фокус они не уводят.
+                    .event_filter(egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true })
+                    .desired_width(text.width())
+                    .show(&mut row)
+                    .response;
+                // Поле держит клавиатуру всё время, пока панель открыта.
+                if !response.has_focus() {
+                    response.request_focus();
+                    ui.ctx().request_repaint();
+                }
+                if response.changed() {
+                    launcher.selected = 0;
+                }
+
+                let items = suggestions(&launcher.query, view);
+                let count = items.len();
+                if count > 0 {
+                    if next {
+                        launcher.selected = (launcher.selected + 1) % count;
+                    }
+                    if prev {
+                        launcher.selected = (launcher.selected + count - 1) % count;
+                    }
+                    launcher.selected = launcher.selected.min(count - 1);
+                }
+                if enter && count > 0 {
+                    chosen = Some(launcher.selected);
+                }
+
+                let rows_top = field.bottom() + 4.0;
+                if count > 0 {
+                    ui.painter().hline(field.x_range(), field.bottom(), Stroke::new(1.0, Color32::from_gray(56)));
+                }
+                let moved = ui.input(|input| input.pointer.delta() != Vec2::ZERO);
+                for (index, item) in items.iter().enumerate() {
+                    let rect = Rect::from_min_size(
+                        pos2(field.left() + 6.0, rows_top + index as f32 * LAUNCHER_ROW),
+                        vec2(width - 12.0, LAUNCHER_ROW),
+                    );
+                    let response = ui.interact(rect, Id::unique(("launcher-item", index)), Sense::click());
+                    // Мышь выбирает, только когда двигается: иначе спорила бы со стрелками.
+                    if response.hovered() && moved {
+                        launcher.selected = index;
+                    }
+                    if response.clicked() {
+                        chosen = Some(index);
+                    }
+                    if index == launcher.selected {
+                        ui.painter().rect_filled(rect, 8.0, TAB_ACTIVE);
+                    }
+                    let glyph = pos2(rect.left() + 16.0, rect.center().y);
+                    let strong = ui.visuals().strong_text_color();
+                    match item.glyph {
+                        Glyph::Icon(icon) => paint_icon(ui, glyph, icon, strong),
+                        Glyph::Tab(id) => match icons.get(&id) {
+                            Some(texture) => {
+                                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                                let at = Rect::from_center_size(glyph, Vec2::splat(ICON_SIZE));
+                                ui.painter().image(texture.id(), at, uv, Color32::WHITE);
+                            }
+                            None => {
+                                let at = Rect::from_center_size(glyph, Vec2::splat(12.0));
+                                ui.painter().rect_stroke(at, 3.0, Stroke::new(1.3, weak), egui::StrokeKind::Middle);
+                            }
+                        },
+                    }
+                    let detail = ui.painter().layout_no_wrap(item.detail.to_owned(), FontId::proportional(12.5), weak);
+                    let detail_x = rect.right() - 12.0 - detail.size().x;
+                    let title_x = rect.left() + 36.0;
+                    let title = ui.painter().layout_job(single_line(&item.title, detail_x - 16.0 - title_x, strong));
+                    ui.painter().galley(pos2(title_x, rect.center().y - title.size().y / 2.0), title, strong);
+                    ui.painter().galley(pos2(detail_x, rect.center().y - detail.size().y / 2.0), detail, weak);
+                }
+
+                let height = LAUNCHER_FIELD + if count > 0 { 8.0 + count as f32 * LAUNCHER_ROW } else { 0.0 };
+                let panel = Rect::from_min_size(field.min, vec2(width, height));
+                let corner = egui::CornerRadius::same(12);
+                let blur = egui::Shadow { offset: [0, 8], blur: 32, spread: 0, color: Color32::from_black_alpha(140) };
+                ui.painter().set(shadow, blur.as_shape(panel, corner));
+                ui.painter().set(
+                    background,
+                    egui::epaint::RectShape::new(panel, corner, LAUNCHER_FILL, Stroke::new(1.0, Color32::from_gray(62)), egui::StrokeKind::Inside),
+                );
+                // Клик по пустому месту самой панели — не «мимо».
+                if backdrop.clicked() && !backdrop.interact_pointer_pos().is_some_and(|pos| panel.contains(pos)) {
+                    close = true;
+                }
+                if let Some(index) = chosen {
+                    commands.push(items[index].command.clone());
+                }
+            });
+
+        if chosen.is_some() {
+            self.launcher = None;
+        } else if close {
+            self.launcher = None;
+            commands.push(Command::FocusPage);
+        }
+    }
+
+    /// Адрес в строке: сайт и название страницы, клик — ввод адреса или поиска.
+    fn address_bar(&mut self, ui: &mut egui::Ui, rect: Rect, page: &PageState, commands: &mut Vec<Command>) {
         let id = Id::unique("address");
-        if !self.editing && !self.new_tab && self.address != page.url {
+        if !self.editing && self.address != page.url {
             self.address = page.url.clone();
         }
+        if !(self.editing || self.focus_requested) {
+            let response = ui.interact(rect, Id::unique("address-pill"), Sense::click());
+            let fill = if response.hovered() { TAB_HOVERED } else { Color32::from_gray(38) };
+            ui.painter().rect_filled(rect, 6.0, fill);
+            let visuals = ui.visuals();
+            let mut job = LayoutJob::default();
+            let font = FontId::proportional(13.0);
+            let (site, title) = address_parts(page);
+            if site.is_empty() {
+                job.append("Поиск или адрес", 0.0, TextFormat::simple(font.clone(), visuals.weak_text_color()));
+            } else {
+                job.append(&site, 0.0, TextFormat::simple(font.clone(), visuals.strong_text_color()));
+                if !title.is_empty() {
+                    job.append(&format!("  ·  {title}"), 0.0, TextFormat::simple(font, visuals.weak_text_color()));
+                }
+            }
+            job.wrap = TextWrapping::truncate_at_width(rect.width() - 24.0);
+            job.halign = egui::Align::Center;
+            let galley = ui.painter().layout_job(job);
+            ui.painter().galley(pos2(rect.center().x, rect.center().y - galley.size().y / 2.0), galley, Color32::WHITE);
+            if response.clicked() {
+                self.focus_requested = true;
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
 
-        let hint = if self.new_tab { "Новая вкладка: поиск или адрес" } else { "Поиск или адрес" };
+        let mut field = ui.new_child(UiBuilder::new().max_rect(rect));
         let output = TextEdit::singleline(&mut self.address)
             .id(id)
-            .hint_text(hint)
-            .desired_width(f32::INFINITY)
-            .margin(egui::Margin::symmetric(8, 6))
-            .show(ui);
+            .hint_text("Поиск или адрес")
+            .font(FontId::proportional(13.0))
+            .desired_width(rect.width())
+            .margin(egui::Margin::symmetric(10, 3))
+            .show(&mut field);
 
         let response = &output.response;
         if std::mem::take(&mut self.release_requested) {
@@ -480,15 +1205,10 @@ impl Sidebar {
             ui.ctx().request_repaint();
         }
         if response.lost_focus() {
-            self.peek_address = false;
-            let new_tab = std::mem::take(&mut self.new_tab);
+            ui.ctx().request_repaint();
             let entered = ui.input(|input| input.key_pressed(Key::Enter));
             if let Some(url) = resolve_input(&self.address).filter(|_| entered) {
-                commands.push(if new_tab {
-                    Command::Open { url, background: false, opener: None }
-                } else {
-                    Command::Go(url)
-                });
+                commands.push(Command::Go(url));
             }
         }
     }
@@ -520,7 +1240,7 @@ impl Sidebar {
         for tab in view.tabs.iter().filter(|tab| !tab.pinned) {
             rows.push((false, self.tab_row(ui, tab, view.active == Some(tab.id), commands)));
         }
-        if new_tab_row(ui, self.new_tab) {
+        if new_tab_row(ui, self.launcher.is_some()) {
             commands.push(Command::NewTab);
         }
         if let Some(divider) = divider {
@@ -731,16 +1451,126 @@ pub fn install_font_fallback(ctx: &egui::Context) {
     ctx.add_font_provider(Arc::new(provider));
 }
 
+/// Панель новой вкладки: что введено и какая подсказка выбрана.
+#[derive(Default)]
+struct Launcher {
+    query: String,
+    selected: usize,
+}
+
+enum Glyph {
+    Icon(Icon),
+    Tab(TabId),
+}
+
+struct Suggestion {
+    glyph: Glyph,
+    title: String,
+    detail: &'static str,
+    command: Command,
+}
+
+/// Подсказки панели новой вкладки: адрес или поиск, затем открытые вкладки с этим текстом.
+fn suggestions(query: &str, view: &TabsView) -> Vec<Suggestion> {
+    let text = query.trim();
+    let mut items = Vec::new();
+    let open = |url: String| Command::Open { url, background: false, opener: None };
+    let search = |text: &str| Suggestion {
+        glyph: Glyph::Icon(Icon::Search),
+        title: text.to_owned(),
+        detail: "Поиск DuckDuckGo",
+        command: open(format!("{SEARCH_URL}{}", percent_encode(text))),
+    };
+    match resolve_input(text) {
+        None => return items,
+        Some(url) if url.starts_with(SEARCH_URL) => items.push(search(text)),
+        Some(url) => {
+            items.push(Suggestion { glyph: Glyph::Icon(Icon::Forward), title: url.clone(), detail: "Открыть", command: open(url) });
+            items.push(search(text));
+        }
+    }
+    let needle = text.to_lowercase();
+    let matches = |tab: &&TabInfo| {
+        tab.page.title.to_lowercase().contains(&needle) || tab.page.url.to_lowercase().contains(&needle)
+    };
+    items.extend(view.tabs.iter().filter(matches).take(LAUNCHER_TABS).map(|tab| Suggestion {
+        glyph: Glyph::Tab(tab.id),
+        title: tab_title(&tab.page).to_owned(),
+        detail: "Перейти на вкладку",
+        command: Command::Select(tab.id),
+    }));
+    items
+}
+
 #[derive(Clone, Copy)]
 enum Icon {
+    Sidebar,
     Back,
     Forward,
     Reload,
     Stop,
+    Search,
 }
 
-/// Значки рисуем линиями: стрелок нет в шрифтах egui, а на системные полагаться нельзя.
-fn icon_button(ui: &mut egui::Ui, icon: Icon, enabled: bool) -> bool {
+#[derive(Clone, Copy, PartialEq)]
+enum WindowButton {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+/// Кнопки окна в правом краю строки, как в Windows: во всю её высоту, «закрыть» краснеет.
+fn window_button(ui: &mut egui::Ui, rect: Rect, button: WindowButton) -> bool {
+    let response = ui.interact(rect, Id::unique(("window-button", button as u8)), Sense::click());
+    let close = button == WindowButton::Close;
+    let hovered = response.hovered();
+    if hovered {
+        let fill = if close { Color32::from_rgb(196, 43, 28) } else { TAB_HOVERED };
+        ui.painter().rect_filled(rect, 0.0, fill);
+    }
+    let color = if hovered && close { Color32::WHITE } else { ui.visuals().widgets.inactive.fg_stroke.color };
+    let stroke = Stroke::new(1.0, color);
+    let c = rect.center();
+    let painter = ui.painter();
+    match button {
+        WindowButton::Minimize => {
+            painter.line_segment([c + vec2(-5.0, 0.0), c + vec2(5.0, 0.0)], stroke);
+        }
+        WindowButton::Maximize => {
+            painter.rect_stroke(Rect::from_center_size(c, Vec2::splat(9.0)), 1.5, stroke, egui::StrokeKind::Middle);
+        }
+        WindowButton::Restore => {
+            let front = Rect::from_center_size(c + vec2(-1.0, 1.0), Vec2::splat(7.5));
+            painter.rect_stroke(front, 1.5, stroke, egui::StrokeKind::Middle);
+            let back = front.translate(vec2(2.5, -2.5));
+            painter.line_segment([pos2(back.left(), front.top()), back.left_top()], stroke);
+            painter.line_segment([back.left_top(), back.right_top()], stroke);
+            painter.line_segment([back.right_top(), back.right_bottom()], stroke);
+            painter.line_segment([back.right_bottom(), pos2(front.right(), back.bottom())], stroke);
+        }
+        WindowButton::Close => paint_cross(ui, c, 4.5, stroke),
+    }
+    response.clicked()
+}
+
+/// Сайт (без `www.`) и название страницы для строки адреса.
+fn address_parts(page: &PageState) -> (String, String) {
+    let url = page.url.trim();
+    let site = match url.split_once("://") {
+        Some(("file", path)) => path.rsplit('/').next().unwrap_or(path).to_owned(),
+        Some((_, rest)) => {
+            let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            host.strip_prefix("www.").unwrap_or(host).to_owned()
+        }
+        None => url.to_owned(),
+    };
+    let title = page.title.trim();
+    let title = if title == url || title == site { "" } else { title };
+    (site, title.to_owned())
+}
+
+fn icon_button(ui: &mut egui::Ui, icon: Icon, enabled: bool) -> (bool, Rect) {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(vec2(ICON_BUTTON_SIZE, ICON_BUTTON_SIZE), sense);
     let visuals = if enabled {
@@ -753,9 +1583,14 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, enabled: bool) -> bool {
         ui.painter().rect_filled(rect, 6.0, visuals.bg_fill);
     }
 
+    paint_icon(ui, rect.center(), icon, color);
+    (enabled && response.clicked(), rect)
+}
+
+/// Значки рисуем линиями: стрелок нет в шрифтах egui, а на системные полагаться нельзя.
+fn paint_icon(ui: &egui::Ui, c: Pos2, icon: Icon, color: Color32) {
     let painter = ui.painter();
     let stroke = Stroke::new(1.6, color);
-    let c = rect.center();
     let line = |from: Vec2, to: Vec2| painter.line_segment([c + from, c + to], stroke);
     match icon {
         Icon::Back | Icon::Forward => {
@@ -765,21 +1600,32 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, enabled: bool) -> bool {
             line(vec2(-6.0 * x, 0.0), vec2(-1.0 * x, 5.0));
         }
         Icon::Stop => paint_cross(ui, c, 5.0, stroke),
+        Icon::Sidebar => {
+            let frame = Rect::from_center_size(c, vec2(14.0, 11.0));
+            let thin = Stroke::new(1.3, color);
+            painter.rect_stroke(frame, 2.0, thin, egui::StrokeKind::Middle);
+            painter.line_segment([pos2(frame.left() + 4.5, frame.top()), pos2(frame.left() + 4.5, frame.bottom())], thin);
+        }
         Icon::Reload => {
-            let radius = 6.0;
-            let points = (0..=20)
-                .map(|step| {
-                    let angle = (-0.35 + 1.6 * step as f32 / 20.0) * TAU;
-                    c + radius * Vec2::angled(angle)
-                })
+            // Дуга по часовой стрелке с разрывом справа сверху, на конце — наконечник.
+            let radius = 5.5;
+            let start = -0.05 * TAU;
+            let end = start + 0.78 * TAU;
+            let points = (0..=24)
+                .map(|step| c + radius * Vec2::angled(emath::lerp(start..=end, step as f32 / 24.0)))
                 .collect();
             painter.add(Shape::line(points, stroke));
-            let tip = radius * Vec2::angled(-0.35 * TAU);
-            line(tip, tip + vec2(-5.0, 0.5));
-            line(tip, tip + vec2(0.5, 5.0));
+            let tip = c + radius * Vec2::angled(end);
+            let along = Vec2::angled(end + TAU / 4.0);
+            let out = Vec2::angled(end);
+            painter.add(Shape::convex_polygon(vec![tip + along * 4.2, tip - out * 3.6, tip + out * 3.6], color, Stroke::NONE));
+        }
+        Icon::Search => {
+            let lens = c + vec2(-1.5, -1.5);
+            painter.circle_stroke(lens, 4.5, stroke);
+            line(vec2(1.7, 1.7), vec2(6.0, 6.0));
         }
     }
-    enabled && response.clicked()
 }
 
 /// Превращает ввод в URL. Неизвестные схемы (`javascript:`, `data:`) уходят в поиск:
@@ -841,7 +1687,31 @@ fn percent_encode(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Tuning, resolve_input};
+    use super::{Tuning, resolve_input, suggestions};
+    use crate::shared::engine::{Command, PageState, TabInfo, TabsView};
+
+    #[test]
+    fn launcher_suggestions() {
+        let tab = |id, url: &str, title: &str| TabInfo {
+            id,
+            page: PageState { url: url.into(), title: title.into(), ..Default::default() },
+            pinned: false,
+            sleeping: false,
+        };
+        let view = TabsView {
+            tabs: vec![tab(1, "https://example.com/", "Example Domain"), tab(2, "https://rust-lang.org/", "Rust")],
+            active: Some(1),
+        };
+        let commands = |query| suggestions(query, &view).into_iter().map(|item| item.command).collect::<Vec<_>>();
+        let open = |url: &str| Command::Open { url: url.into(), background: false, opener: None };
+        assert!(commands("   ").is_empty());
+        assert_eq!(commands("rust book"), [open("https://duckduckgo.com/?q=rust%20book")]);
+        assert_eq!(
+            commands("example.com"),
+            [open("https://example.com"), open("https://duckduckgo.com/?q=example.com"), Command::Select(1)]
+        );
+        assert_eq!(commands("RUST")[1..], [Command::Select(2)]);
+    }
 
     #[test]
     fn blend_window_is_centered() {

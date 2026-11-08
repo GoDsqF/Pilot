@@ -3,8 +3,11 @@
 use cef::*;
 use winit::event_loop::EventLoop;
 
+#[cfg_attr(target_os = "windows", path = "dnd_win.rs")]
+pub mod dnd;
 pub mod engine;
 pub mod gfx;
+pub mod gpu;
 pub mod keys;
 pub mod osr;
 #[cfg_attr(target_os = "windows", path = "platform_win.rs")]
@@ -13,6 +16,7 @@ pub mod resources;
 pub mod session;
 pub mod shell;
 pub mod ui;
+pub mod video;
 
 #[cfg(target_os = "macos")]
 pub type Library = library_loader::LibraryLoader;
@@ -48,10 +52,11 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
     }
     assert_eq!(ret, -1, "cannot execute browser process");
 
-    // `--pilot-osr`: страницу рисуем сами (прототип), иначе она — дочернее окно CEF.
-    let osr = cmd_line.has_switch(Some(&CefString::from("pilot-osr"))) == 1;
+    let switch = |name: &str| cmd_line.has_switch(Some(&CefString::from(name))) == 1;
+    // `--pilot-software`: как на машине без видеокарты (WARP, Chromium без GPU, кадры в памяти).
+    let software = switch("pilot-software");
     // `--pilot-dev`: ползунки параметров анимации в сайдбаре.
-    let dev = cmd_line.has_switch(Some(&CefString::from("pilot-dev"))) == 1;
+    let dev = switch("pilot-dev");
     let keyboard = osr::Keyboard::new();
 
     // Цикл событий создаём до CEF: насос сообщений шлёт в него события с момента initialize.
@@ -67,6 +72,17 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
     let engine = engine::Engine::new(proxy.clone());
     keyboard.attach(engine.clone());
 
+    // Видеокарту выбираем до Chromium и отдаём ему её же: кадры страниц живут на ней.
+    let gpu = gpu::Gpu::new(software, None, &proxy);
+    let mut switches = Vec::new();
+    if let Some(luid) = gpu.luid.filter(|_| !software) {
+        switches.push(("use-adapter-luid".to_owned(), Some(luid.switch_value())));
+    }
+    if software {
+        switches.push(("disable-gpu".to_owned(), None));
+        switches.push(("disable-gpu-compositing".to_owned(), None));
+    }
+
     // `--pilot-profile=<папка>`: отдельный профиль (тесты, второй экземпляр).
     let profile = Some(cmd_line.switch_value(Some(&CefString::from("pilot-profile"))))
         .map(|value| CefString::from(&value).to_string())
@@ -76,11 +92,12 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
     let cef_root = profile.join("cef");
     let path = |path: &std::path::Path| CefString::from(path.to_string_lossy().as_ref());
 
-    let mut app = engine::PilotApp::new(engine.clone());
+    let mut app = engine::PilotApp::new(engine.clone(), switches);
     let settings = Settings {
         no_sandbox: !cfg!(feature = "sandbox") as _,
         external_message_pump: 1,
-        windowless_rendering_enabled: i32::from(osr),
+        // Страницы рисуем сами (OSR): Chromium отдаёт кадры, окон страниц нет.
+        windowless_rendering_enabled: 1,
         root_cache_path: path(&cef_root),
         cache_path: path(&cef_root.join("Default")),
         ..Default::default()
@@ -97,7 +114,7 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
 
     {
         let store = session::Store::new(profile.join("session.json"));
-        let mut shell = shell::Shell::new(engine, proxy, store, osr, dev, keyboard);
+        let mut shell = shell::Shell::new(engine, proxy, store, gpu, dev, keyboard);
         event_loop.run_app(&mut shell).expect("event loop failed");
     }
 

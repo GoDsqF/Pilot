@@ -1,0 +1,43 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Перетекание раскладки</title>
+<style>
+  body { margin: 0; font: 15px/1.45 system-ui; background: #f6f6f8; color: #222; }
+  header { display: flex; gap: 16px; align-items: center; padding: 12px 24px; background: #2d3a8c; color: #fff; }
+  header nav { margin-left: auto; display: flex; gap: 14px; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 24px; padding: 24px; max-width: 1800px; margin: 0 auto; }
+  @media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
+  video { width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: 12px; display: block; }
+  h1 { font-size: 22px; margin: 14px 0 6px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 14px; margin-top: 18px; }
+  .card { background: #fff; border-radius: 10px; padding: 12px; box-shadow: 0 1px 3px #0002; }
+  .thumb { height: 110px; border-radius: 8px; margin-bottom: 8px; }
+  aside .card { margin-bottom: 12px; }
+</style>
+<header><b>Pilot test</b><span>Перетекание раскладки</span><nav><span>Главная</span><span>Каталог</span><span>О нас</span></nav></header>
+<main>
+  <section>
+    <video muted autoplay></video>
+    <h1>Видео во всю ширину колонки и сетка карточек</h1>
+    <p>Окно разворачивают и восстанавливают: блоки должны плавно переехать на новые места, а текст — сменить переносы без рывка. Колонка справа при узком окне уходит вниз.</p>
+    <div class="cards" id="cards"></div>
+  </section>
+  <aside id="aside"></aside>
+</main>
+<script>
+  const hue = (i) => `hsl(${i * 47 % 360} 60% 55%)`;
+  const cards = document.getElementById('cards'), aside = document.getElementById('aside');
+  for (let i = 0; i < 12; i++) cards.insertAdjacentHTML('beforeend',
+    `<div class="card"><div class="thumb" style="background:${hue(i)}"></div><b>Карточка ${i + 1}</b><div>Короткое описание карточки номер ${i + 1}, в две строки.</div></div>`);
+  for (let i = 0; i < 5; i++) aside.insertAdjacentHTML('beforeend',
+    `<div class="card"><div class="thumb" style="background:${hue(i + 20)};height:70px"></div>Рекомендация ${i + 1}: текст сбоку</div>`);
+  const canvas = Object.assign(document.createElement('canvas'), { width: 640, height: 360 });
+  const g = canvas.getContext('2d');
+  let n = 0;
+  (function draw() {
+    g.fillStyle = hue(n / 4); g.fillRect(0, 0, 640, 360);
+    g.fillStyle = '#fff'; g.font = 'bold 90px system-ui'; g.textAlign = 'center'; g.fillText(String(n++).padStart(4, '0'), 320, 210);
+    requestAnimationFrame(draw);
+  })();
+  document.querySelector('video').srcObject = canvas.captureStream(60);
+</script>

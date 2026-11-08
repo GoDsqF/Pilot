@@ -1,19 +1,23 @@
-//! Win32: родитель для страниц, их положение, закрытие, фокус и шрифты.
+//! Win32: окно-родитель для страниц, курсор, композитор, шрифты, клавиатура.
 
 use cef::*;
 use std::path::{Path, PathBuf};
-use std::ptr;
-use windows_sys::Win32::Foundation::POINT;
-use windows_sys::Win32::Graphics::{Dwm::DwmFlush, Gdi::ScreenToClient};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmFlush, DwmSetWindowAttribute,
+};
+use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, GetKeyboardLayout, SetFocus, VK_CAPITAL, VK_CONTROL, VK_F4, VK_MENU, VK_NUMLOCK,
+    GetKeyState, GetKeyboardLayout, VK_CAPITAL, VK_CONTROL, VK_F4, VK_MENU, VK_NUMLOCK,
     VK_RMENU, VK_SHIFT, VK_SPACE, VkKeyScanExW,
 };
+use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
-fn hwnd(window: &Window) -> *mut core::ffi::c_void {
+pub fn hwnd(window: &Window) -> *mut core::ffi::c_void {
     let handle = window.window_handle().expect("window handle");
     match handle.as_raw() {
         RawWindowHandle::Win32(handle) => handle.hwnd.get() as *mut _,
@@ -21,33 +25,180 @@ fn hwnd(window: &Window) -> *mut core::ffi::c_void {
     }
 }
 
-fn page_hwnd(browser: &Browser) -> Option<*mut core::ffi::c_void> {
-    let handle = browser.host()?.window_handle().0;
-    (!handle.is_null()).then_some(handle.cast())
-}
-
 pub fn parent_handle(window: &Window) -> sys::cef_window_handle_t {
     sys::HWND(hwnd(window).cast())
 }
 
-pub fn show_page(browser: &Browser, rect: &Rect) {
-    let Some(page) = page_hwnd(browser) else {
-        return;
-    };
-    let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW;
-    unsafe { SetWindowPos(page, ptr::null_mut(), rect.x, rect.y, rect.width, rect.height, flags) };
-}
-
-pub fn hide_page(browser: &Browser) {
-    if let Some(page) = page_hwnd(browser) {
-        unsafe { ShowWindow(page, SW_HIDE) };
+/// Окно без полосы заголовка, как у Arc и Dia: она отдана интерфейсу. Невидимые рамки
+/// изменения размера, тень, прилипание к краям экрана остаются системными.
+pub fn hide_title_bar(window: &Window) {
+    let hwnd = hwnd(window);
+    set_transitions(hwnd, false);
+    unsafe {
+        SetWindowSubclass(hwnd, Some(frame_proc), 1, 0);
+        let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, flags);
     }
 }
 
-/// После `do_close`: CEF увидит разрушение окна и вызовет `on_before_close`.
-pub fn destroy_page(browser: &Browser) {
-    if let Some(page) = page_hwnd(browser) {
-        unsafe { DestroyWindow(page) };
+thread_local! {
+    /// Развернуть/восстановить от системы (двойной клик по заголовку, Win+↑, меню окна): окно
+    /// меняет размер само, с переходом (`Shell::toggle_maximize`).
+    static ON_MAXIMIZE: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+    /// Верхняя строка интерфейса и её кнопки, клиентские физические пиксели.
+    static CAPTION: std::cell::RefCell<Option<(egui::Rect, Vec<egui::Rect>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Пустые места строки — заголовок окна для системы: тащить, двойной клик, меню окна, прилипание.
+/// `None` — заголовка нет (полноэкранный режим).
+pub fn set_caption(caption: Option<(egui::Rect, Vec<egui::Rect>)>) {
+    CAPTION.with(|current| *current.borrow_mut() = caption);
+}
+
+pub fn on_maximize_request(handler: impl Fn() + 'static) {
+    ON_MAXIMIZE.with(|current| *current.borrow_mut() = Some(Box::new(handler)));
+}
+
+/// Системная анимация окна (развернуть, восстановить, свернуть). Выключена: переходы рисуем мы, а
+/// система запускает свою позже, асинхронно — выключить её только на время вызова нельзя, она
+/// проиграется второй раз после нашей. Включаем только перед сворачиванием в панель задач.
+fn set_transitions(hwnd: HWND, enabled: bool) {
+    let disabled = i32::from(!enabled);
+    unsafe {
+        DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED as u32, (&disabled as *const i32).cast(), 4);
+    }
+}
+
+/// Окно меняет размер само (развернуть, во весь экран): переход рисуем мы.
+pub fn change_window(window: &Window, change: impl FnOnce()) {
+    set_transitions(hwnd(window), false);
+    change();
+}
+
+/// Свернуть в панель задач — с системной анимацией.
+pub fn minimize(window: &Window) {
+    set_transitions(hwnd(window), true);
+    window.set_minimized(true);
+}
+
+/// Шторка (`Gfx::cover`) точно на `rect` (экран, физические пиксели): без фокуса, без скругления,
+/// без анимации.
+pub fn show_curtain(window: &Window, rect: egui::Rect) {
+    let hwnd = hwnd(window);
+    let corners = DWMWCP_DONOTROUND;
+    // Иначе Windows 11 проигрывает анимацию появления и исчезновения окна — а на шторке тот же
+    // кадр, и это выглядит как повтор нашего перехода.
+    set_transitions(hwnd, false);
+    unsafe {
+        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32, (&corners as *const i32).cast(), 4);
+        let (x, y) = (rect.min.x.round() as i32, rect.min.y.round() as i32);
+        let (w, h) = (rect.width().round() as i32, rect.height().round() as i32);
+        SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+}
+
+pub fn hide_curtain(window: &Window) {
+    unsafe { ShowWindow(hwnd(window), SW_HIDE) };
+}
+
+/// Клиентская область окна в рамке, каким оно станет после «восстановить», экран, физические пиксели.
+pub fn restored_client_rect(window: &Window) -> Option<[i32; 4]> {
+    let hwnd = hwnd(window);
+    let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..unsafe { std::mem::zeroed() } };
+    if unsafe { GetWindowPlacement(hwnd, &mut placement) } == 0 {
+        return None;
+    }
+    // Место в рамке — в координатах рабочей области монитора, не экрана.
+    let (monitor, work) = monitor_bounds(window)?;
+    let (dx, dy) = (work[0] - monitor[0], work[1] - monitor[1]);
+    let rect = placement.rcNormalPosition;
+    let border = resize_border(hwnd);
+    // Рамка — невидимые края слева, справа и снизу; сверху её нет (`WM_NCCALCSIZE`).
+    Some([rect.left + dx + border, rect.top + dy, rect.right + dx - border, rect.bottom + dy - border])
+}
+
+fn in_caption(hwnd: HWND, x: i32, y: i32) -> bool {
+    let mut point = POINT { x, y };
+    if unsafe { ScreenToClient(hwnd, &mut point) } == 0 {
+        return false;
+    }
+    let point = egui::pos2(point.x as f32 + 0.5, point.y as f32 + 0.5);
+    CAPTION.with(|caption| {
+        caption
+            .borrow()
+            .as_ref()
+            .is_some_and(|(bar, holes)| bar.contains(point) && !holes.iter().any(|hole| hole.contains(point)))
+    })
+}
+
+/// Обычное окно; во весь экран winit снимает рамку сам.
+fn has_caption(hwnd: HWND) -> bool {
+    unsafe { GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION }
+}
+
+fn is_zoomed(hwnd: HWND) -> bool {
+    unsafe { IsZoomed(hwnd) != 0 }
+}
+
+/// Толщина рамки изменения размера, физические пиксели.
+fn resize_border(hwnd: HWND) -> i32 {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
+    }
+}
+
+unsafe extern "system" fn frame_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    let default = || unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    match msg {
+        WM_NCCALCSIZE if wparam != 0 && has_caption(hwnd) => {
+            let params = unsafe { &mut *(lparam as *mut NCCALCSIZE_PARAMS) };
+            let top = params.rgrc[0].top;
+            let result = default();
+            // Сверху рамки нет. У развёрнутого окна края за экраном — отступаем и сверху.
+            params.rgrc[0].top = top + if is_zoomed(hwnd) { resize_border(hwnd) } else { 0 };
+            result
+        }
+        WM_SYSCOMMAND if has_caption(hwnd) && unsafe { IsIconic(hwnd) } == 0 => {
+            let command = (wparam & 0xFFF0) as u32;
+            if command == SC_MINIMIZE {
+                set_transitions(hwnd, true);
+            }
+            let toggle = (command == SC_MAXIMIZE && !is_zoomed(hwnd)) || (command == SC_RESTORE && is_zoomed(hwnd));
+            let handled = toggle && ON_MAXIMIZE.with(|handler| handler.borrow().as_ref().map(|handler| handler()).is_some());
+            if handled { 0 } else { default() }
+        }
+        WM_NCHITTEST if has_caption(hwnd) => {
+            let hit = default();
+            if hit != HTCLIENT as LRESULT {
+                return hit;
+            }
+            let (x, y) = (lparam as i16 as i32, (lparam >> 16) as i16 as i32);
+            if !is_zoomed(hwnd) {
+                // Верхняя рамка теперь внутри окна: её полоса тянет край, а не кликает в интерфейс.
+                let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                unsafe { GetWindowRect(hwnd, &mut rect) };
+                let border = resize_border(hwnd);
+                if y < rect.top + border {
+                    return if x < rect.left + 2 * border {
+                        HTTOPLEFT
+                    } else if x >= rect.right - 2 * border {
+                        HTTOPRIGHT
+                    } else {
+                        HTTOP
+                    } as LRESULT;
+                }
+            }
+            if in_caption(hwnd, x, y) { HTCAPTION as LRESULT } else { hit }
+        }
+        _ => default(),
     }
 }
 
@@ -58,14 +209,20 @@ pub fn cursor_position(window: &Window) -> Option<(i32, i32)> {
     ok.then_some((point.x, point.y))
 }
 
+/// Монитор окна и его рабочая область (без панели задач): x, y, ширина, высота в физических пикселях.
+pub fn monitor_bounds(window: &Window) -> Option<([i32; 4], [i32; 4])> {
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..unsafe { std::mem::zeroed() } };
+    let ok = unsafe {
+        let monitor = MonitorFromWindow(hwnd(window), MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(monitor, &mut info) != 0
+    };
+    let bounds = |r: windows_sys::Win32::Foundation::RECT| [r.left, r.top, r.right - r.left, r.bottom - r.top];
+    ok.then(|| (bounds(info.rcMonitor), bounds(info.rcWork)))
+}
+
 /// Ждёт следующую композицию DWM: ровный шаг кадров анимации.
 pub fn wait_for_compositor() {
     unsafe { DwmFlush() };
-}
-
-/// Забирает клавиатуру у страницы: без этого ввод идёт в дочернее окно CEF.
-pub fn focus_shell(window: &Window) {
-    unsafe { SetFocus(hwnd(window)) };
 }
 
 /// Системный шрифт для письменности, которой нет во встроенных шрифтах egui.

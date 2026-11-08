@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Видео во весь экран</title>
+<style>
+  body { margin: 0; font: 15px system-ui; background: #f4f4f4; }
+  p { margin: 24px 40px; }
+  #player { position: absolute; left: 120px; top: 90px; width: 560px; height: 315px; background: #000; cursor: pointer; }
+  #player video { width: 100%; height: 100%; }
+  #player:fullscreen { width: 100%; height: 100%; }
+</style>
+<p>Клик по видео — во весь экран, Esc — обратно. Видео 4:3 в плеере 16:9 (поля по бокам).</p>
+<div id="player"><video muted autoplay></video></div>
+<script>
+  const canvas = Object.assign(document.createElement('canvas'), { width: 640, height: 480 });
+  const g = canvas.getContext('2d');
+  let n = 0;
+  (function draw() {
+    g.fillStyle = `hsl(${n % 360} 70% 45%)`; g.fillRect(0, 0, 640, 480);
+    g.fillStyle = '#fff'; g.font = 'bold 120px system-ui'; g.textAlign = 'center';
+    g.fillText(String(n++).padStart(4, '0'), 320, 280);
+    g.strokeStyle = '#fff'; g.lineWidth = 8; g.strokeRect(4, 4, 632, 472);
+    requestAnimationFrame(draw);
+  })();
+  const video = document.querySelector('video');
+  video.srcObject = canvas.captureStream(60);
+  document.getElementById('player').onclick = (e) => e.currentTarget.requestFullscreen();
+</script>

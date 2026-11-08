@@ -1,4 +1,4 @@
-# OSR prototype check (--pilot-osr): typing, <select> popup, wheel, Ctrl+S, hover overlay.
+# Page input check: typing, <select> popup, wheel, Ctrl+S, hover overlay.
 # Moves the real cursor and clicks inside Pilot's page, then puts the cursor back.
 param(
     [string]$Page    = "file:///E:/Projects/browser/scripts/osr-test.html",
@@ -13,7 +13,7 @@ $env:PILOT_FRAME_LOG = $Frames
 $saved = New-Object W+POINT
 [W]::GetCursorPos([ref]$saved) | Out-Null
 
-Start-Pilot @("--pilot-osr", "--url=$Page", "--pilot-profile=$Profile") $Out 6
+Start-Pilot @("--url=$Page", "--pilot-profile=$Profile") $Out 6
 try {
     Step "1-start" 0
     Click 400 50;                          Start-Sleep -Milliseconds 300
