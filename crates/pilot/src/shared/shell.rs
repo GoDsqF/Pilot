@@ -8,7 +8,7 @@ use super::gpu::Gpu;
 use super::osr::{self, Keyboard};
 use super::platform;
 use super::session::Store;
-use super::ui::{BACKGROUND, FlipBlock, FlipLayers, PageFit, PageGeometry, PageLayers, Sidebar, Tuning, VideoZoom, WindowFrame, ZoomLayers, resolve_input};
+use super::ui::{BACKGROUND, SIDEBAR_WIDTH, FlipBlock, FlipLayers, PageFit, PageGeometry, PageLayers, Sidebar, Tuning, VideoZoom, WindowFrame, ZoomLayers, resolve_input};
 use super::video::{self, Layout, VideoRect};
 use cef::{
     CefString, CompositionUnderline, ImplBrowser as _, ImplBrowserHost as _, MouseButtonType, MouseEvent,
@@ -471,6 +471,8 @@ pub struct Shell {
     /// Под какой размер Chromium раскладывает страницу (в переходе Ctrl+S — итоговый).
     layout_area: egui::Rect,
     morph: Option<Morph>,
+    /// На прошлом кадре тянули край сайдбара (`ui::PageGeometry::sidebar_drag`).
+    sidebar_drag: bool,
     zoom: Option<Zoom>,
     resize: Option<Resize>,
     /// Где видео на страницах вкладок (`video`), последний замер.
@@ -532,6 +534,7 @@ impl Shell {
             page_area: egui::Rect::NOTHING,
             layout_area: egui::Rect::NOTHING,
             morph: None,
+            sidebar_drag: false,
             zoom: None,
             resize: None,
             videos: HashMap::new(),
@@ -931,6 +934,9 @@ impl Shell {
         self.started = true;
         let session = self.session.load();
         self.sidebar.set_collapsed(session.sidebar_collapsed);
+        if let Some(width) = session.sidebar_width {
+            self.sidebar.set_width(width);
+        }
         self.engine.restore(session, |url| resolve_input(url).as_deref() == Some(url));
         self.load_favicons();
         match Engine::url_switch() {
@@ -960,6 +966,7 @@ impl Shell {
             // Сессия — удобство: ошибка записи не должна ронять браузер.
             let mut session = self.engine.session();
             session.sidebar_collapsed = self.sidebar.is_collapsed();
+            session.sidebar_width = Some(self.sidebar.width()).filter(|width| *width != SIDEBAR_WIDTH);
             let _ = self.session.save(&session);
         }
     }
@@ -1210,7 +1217,8 @@ impl Shell {
                     let texture = gfx.page_texture(PageSlot::View, after);
                     stack.push((texture, alpha, fit(after)));
                     let sharp = alpha * tuning.sharpen_at(morph.progress);
-                    crisp = (sharp > 0.0 && !morph.by_width).then_some((texture, morph.final_rect, sharp));
+                    // Пока тянут край сайдбара, итоговой области ещё нет: только растянутый кадр.
+                    crisp = (sharp > 0.0 && !morph.by_width && !self.sidebar_drag).then_some((texture, morph.final_rect, sharp));
                 }
                 stack
             }
@@ -1300,6 +1308,7 @@ impl Shell {
             dnd.set_zone(dnd::Zone { page: area, sidebar: self.sidebar.visible_rect(), scale });
         }
         let animating = self.sidebar.is_animating(gfx.ctx()) || self.zoom.is_some() || self.resize.is_some();
+        self.track_sidebar_drag(&geometry);
         self.layout_area = self.morph_layout(&geometry, scale);
         let slow_motion = self.sidebar.tuning().slow_motion;
         if let Some(resize) = &self.resize {
@@ -1354,6 +1363,25 @@ impl Shell {
         }
         for command in commands {
             self.command(command);
+        }
+    }
+
+    /// Край сайдбара тянут: на ходу живой кадр прежней раскладки растянут по странице
+    /// (`Morph` с пройденным путём), отпустили — он же снимок «до», новая раскладка проявляется.
+    fn track_sidebar_drag(&mut self, geometry: &PageGeometry) {
+        if geometry.sidebar_drag && self.morph.is_none() {
+            let frame = self.engine.osr().zip(self.engine.active()).and_then(|(osr, tab)| osr.frame(tab));
+            self.morph = frame.map(Morph::new);
+        }
+        if !geometry.sidebar_drag && self.sidebar_drag {
+            if let Some(morph) = &mut self.morph {
+                morph.reverse(&self.sidebar.tuning());
+            }
+        }
+        self.sidebar_drag = geometry.sidebar_drag;
+        if self.sidebar.take_width_changed() {
+            self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
+            self.request_redraw();
         }
     }
 

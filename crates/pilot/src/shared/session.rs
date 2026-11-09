@@ -32,6 +32,8 @@ pub struct Session {
     pub active: Option<usize>,
     #[serde(default)]
     pub sidebar_collapsed: bool,
+    #[serde(default)]
+    pub sidebar_width: Option<f32>,
 }
 
 impl Session {
@@ -41,6 +43,7 @@ impl Session {
             tabs,
             active,
             sidebar_collapsed: false,
+            sidebar_width: None,
         }
     }
 }

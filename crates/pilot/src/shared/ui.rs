@@ -33,7 +33,11 @@ const LAUNCHER_ROW: f32 = 38.0;
 /// Сколько открытых вкладок подсказывать.
 const LAUNCHER_TABS: usize = 5;
 const LAUNCHER_FILL: Color32 = Color32::from_rgb(40, 40, 45);
-const SIDEBAR_WIDTH: f32 = 260.0;
+pub const SIDEBAR_WIDTH: f32 = 260.0;
+const SIDEBAR_MIN_WIDTH: f32 = 200.0;
+const SIDEBAR_MAX_WIDTH: f32 = 480.0;
+/// За правый край сайдбара (внутри его поля) он тянется по ширине.
+const SIDEBAR_GRIP: f32 = 6.0;
 const SIDEBAR_PADDING: f32 = 10.0;
 const DEV_PANEL_HEIGHT: f32 = 150.0;
 const HOVER_HIDE_DELAY: f64 = 0.3;
@@ -73,6 +77,10 @@ pub struct Sidebar {
     maximized: bool,
     /// Верхняя строка и её кнопки на этом кадре: пустые места строки — заголовок окна.
     caption: Option<(Rect, Vec<Rect>)>,
+    width: f32,
+    /// Тянут за край: ширина до начала, страница пока разложена под неё.
+    width_drag: Option<f32>,
+    width_changed: bool,
 }
 
 /// Параметры анимации сайдбара; с `--pilot-dev` крутятся на лету.
@@ -132,6 +140,8 @@ pub struct PageGeometry {
     pub to: Rect,
     /// Переход Ctrl+S: пройденная доля пути, 0…1.
     pub progress: Option<f32>,
+    /// Сайдбар тянут за край: страница едет за ним, а раскладывается один раз — когда отпустят.
+    pub sidebar_drag: bool,
 }
 
 /// Как снимок страницы ложится в её область.
@@ -604,7 +614,20 @@ impl Sidebar {
         if let Some(slow) = std::env::var("PILOT_SLOW_MOTION").ok().and_then(|value| value.parse::<f32>().ok()) {
             tuning.slow_motion = slow.clamp(0.1, 20.0);
         }
-        Self { dev, tuning, ..Default::default() }
+        Self { dev, tuning, width: SIDEBAR_WIDTH, ..Default::default() }
+    }
+
+    pub fn width(&self) -> f32 {
+        self.width
+    }
+
+    pub fn set_width(&mut self, width: f32) {
+        self.width = width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+    }
+
+    /// Ширину поменяли (отпустили край): пора сохранить сессию.
+    pub fn take_width_changed(&mut self) -> bool {
+        std::mem::take(&mut self.width_changed)
     }
 
     pub fn tuning(&self) -> Tuning {
@@ -749,7 +772,7 @@ impl Sidebar {
                     self.page_pointer(ui, full, page_layers);
                 }
             }
-            return PageGeometry { visible: full, to: full, progress: None };
+            return PageGeometry { visible: full, to: full, progress: None, sidebar_drag: false };
         }
         let Some(zoom) = &page_layers.zoom else {
             let Some(frame) = &page_layers.window else {
@@ -786,7 +809,8 @@ impl Sidebar {
         commands: &mut Vec<Command>,
     ) -> PageGeometry {
         let now = ui.input(|input| input.time);
-        let edge_at = |hidden: f32| emath::lerp(full.left() + SIDEBAR_WIDTH..=full.left() + PAGE_MARGIN, hidden);
+        let width = self.width;
+        let edge_at = |hidden: f32| emath::lerp(full.left() + width..=full.left() + PAGE_MARGIN, hidden);
         self.track_hover(ui, full.left(), edge_at(self.sidebar_hidden(now)), now);
         let duration = self.tuning.slide_seconds();
         self.dock.set_target(if self.collapsed { 1.0 } else { 0.0 }, now, duration);
@@ -804,23 +828,30 @@ impl Sidebar {
         // страницы, не трогая её.
         let sidebar_hidden = self.sidebar_hidden(now);
         let bar = Rect::from_min_size(full.min, vec2(full.width(), BAR_HEIGHT));
-        let page_in = |full: Rect, hidden: f32| {
-            let edge = emath::lerp(full.left() + SIDEBAR_WIDTH..=full.left() + PAGE_MARGIN, hidden);
+        let page_in_at = |full: Rect, hidden: f32, width: f32| {
+            let edge = emath::lerp(full.left() + width..=full.left() + PAGE_MARGIN, hidden);
             Rect::from_min_max(
                 pos2(edge, full.top() + BAR_HEIGHT),
                 pos2(full.right() - PAGE_MARGIN, full.bottom() - PAGE_MARGIN),
             )
         };
+        let page_in = |full: Rect, hidden: f32| page_in_at(full, hidden, width);
         let page = page_in(full, self.dock.value(now));
         let resizing = resize.is_some();
         let (final_full, resize_progress) = resize.map_or((full, None), |(to, progress)| (to, Some(progress)));
         // Заголовка у окна нет: за пустые места интерфейса окно тащат и разворачивают. Кнопки
         // и вкладки добавлены позже и перехватывают нажатия сами.
         let chrome = (!self.fullscreen && !resizing).then(|| ui.interact(full, Id::unique("window-chrome"), Sense::click_and_drag()));
+        // Пока тянут край закреплённого сайдбара, Chromium держит прежнюю ширину страницы.
+        let docked = !self.collapsed && !self.dock.is_moving(now);
+        let held = self.width_drag.filter(|_| docked && !resizing);
         let geometry = PageGeometry {
             visible: page,
-            to: page_in(final_full, self.dock.target()),
-            progress: resize_progress.or_else(|| self.dock.is_moving(now).then(|| self.dock.eased(now))),
+            to: page_in_at(final_full, self.dock.target(), held.unwrap_or(width)),
+            progress: resize_progress
+                .or_else(|| self.dock.is_moving(now).then(|| self.dock.eased(now)))
+                .or(held.map(|_| 1.0)),
+            sidebar_drag: held.is_some(),
         };
         paint_page(ui, page, page_layers, PAGE_CORNER);
 
@@ -857,6 +888,9 @@ impl Sidebar {
         }
 
         self.page_pointer(ui, page, page_layers);
+        if let Some(rect) = self.visible.filter(|_| !resizing && !self.is_moving(now)) {
+            self.width_grip(ui, rect, full);
+        }
         if empty_hint && view.tabs.is_empty() {
             ui.painter().text(
                 page.center(),
@@ -894,6 +928,34 @@ impl Sidebar {
         }
     }
 
+    /// Край сайдбара: тянуть — ширина, двойной щелчок — обычная ширина.
+    fn width_grip(&mut self, ui: &egui::Ui, sidebar: Rect, full: Rect) {
+        let grip = Rect::from_x_y_ranges(sidebar.right() - SIDEBAR_GRIP..=sidebar.right(), sidebar.y_range());
+        let response = ui.interact(grip, Id::unique("sidebar-grip"), Sense::click_and_drag());
+        if response.hovered() || response.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if response.double_clicked() {
+            self.width = SIDEBAR_WIDTH;
+            self.width_changed = true;
+            return;
+        }
+        if response.drag_started() {
+            self.width_drag = Some(self.width);
+        }
+        if response.dragged() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                // Страница не уже половины окна.
+                let max = (full.width() / 2.0).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+                self.width = (pos.x - full.left() + SIDEBAR_GRIP / 2.0).clamp(SIDEBAR_MIN_WIDTH, max).round();
+            }
+        }
+        if self.width_drag.is_some() && !response.dragged() {
+            self.width_drag = None;
+            self.width_changed = true;
+        }
+    }
+
     fn sidebar_hidden(&self, now: f64) -> f32 {
         self.dock.value(now).min(self.peek.value(now))
     }
@@ -904,7 +966,10 @@ impl Sidebar {
 
     /// Точка занята интерфейсом (сайдбар, меню egui), а не страницей.
     pub fn covers(&self, ctx: &egui::Context, pos: egui::Pos2) -> bool {
-        self.visible.is_some_and(|rect| rect.contains(pos)) || self.launcher.is_some() || Popup::is_any_open(ctx)
+        self.visible.is_some_and(|rect| rect.contains(pos))
+            || self.launcher.is_some()
+            || self.width_drag.is_some()
+            || Popup::is_any_open(ctx)
     }
 
     /// Наведение на левый край выдвигает свёрнутый сайдбар; уход мыши прячет с задержкой.
