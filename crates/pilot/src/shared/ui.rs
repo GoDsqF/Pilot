@@ -861,7 +861,7 @@ impl Sidebar {
         self.visible = None;
         if sidebar_hidden < 1.0 {
             let rect = Rect::from_min_max(
-                pos2(edge_at(sidebar_hidden) - SIDEBAR_WIDTH, bar.bottom()),
+                pos2(edge_at(sidebar_hidden) - width, bar.bottom()),
                 pos2(edge_at(sidebar_hidden), full.bottom()),
             );
             if rect.right() > page.left() {
