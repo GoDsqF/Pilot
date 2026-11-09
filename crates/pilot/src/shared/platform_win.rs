@@ -45,6 +45,9 @@ thread_local! {
     /// Развернуть/восстановить от системы (двойной клик по заголовку, Win+↑, меню окна): окно
     /// меняет размер само, с переходом (`Shell::toggle_maximize`).
     static ON_MAXIMIZE: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+    /// Окно тащат (системный цикл перемещения): `is_moving`, по окончании — обработчик.
+    static MOVING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ON_MOVE_END: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
     /// Верхняя строка интерфейса и её кнопки, клиентские физические пиксели.
     static CAPTION: std::cell::RefCell<Option<(egui::Rect, Vec<egui::Rect>)>> = const { std::cell::RefCell::new(None) };
 }
@@ -53,6 +56,16 @@ thread_local! {
 /// `None` — заголовка нет (полноэкранный режим).
 pub fn set_caption(caption: Option<(egui::Rect, Vec<egui::Rect>)>) {
     CAPTION.with(|current| *current.borrow_mut() = caption);
+}
+
+/// Окно тащат за заголовок (и развёрнутое при этом встаёт в рамку, а на другом мониторе может
+/// развернуться снова): страницу на это время не перестраиваем.
+pub fn is_moving() -> bool {
+    MOVING.with(std::cell::Cell::get)
+}
+
+pub fn on_move_end(handler: impl Fn() + 'static) {
+    ON_MOVE_END.with(|current| *current.borrow_mut() = Some(Box::new(handler)));
 }
 
 pub fn on_maximize_request(handler: impl Fn() + 'static) {
@@ -164,6 +177,14 @@ unsafe extern "system" fn frame_proc(
             let result = default();
             // Сверху рамки нет. У развёрнутого окна края за экраном — отступаем и сверху.
             params.rgrc[0].top = top + if is_zoomed(hwnd) { resize_border(hwnd) } else { 0 };
+            result
+        }
+        // Цикл перемещения идёт внутри обработки SC_MOVE и кончается, когда окно отпустили.
+        WM_SYSCOMMAND if (wparam & 0xFFF0) as u32 == SC_MOVE => {
+            MOVING.with(|moving| moving.set(true));
+            let result = default();
+            MOVING.with(|moving| moving.set(false));
+            ON_MOVE_END.with(|handler| handler.borrow().as_ref().map(|handler| handler()));
             result
         }
         WM_SYSCOMMAND if has_caption(hwnd) && unsafe { IsIconic(hwnd) } == 0 => {

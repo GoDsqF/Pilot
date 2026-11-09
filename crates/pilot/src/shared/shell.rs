@@ -481,6 +481,8 @@ pub struct Shell {
     morph: Option<Morph>,
     /// На прошлом кадре тянули край сайдбара (`ui::PageGeometry::sidebar_drag`).
     sidebar_drag: bool,
+    /// Окно тащат: область страницы до начала, Chromium держит раскладку под неё.
+    move_hold: Option<egui::Rect>,
     zoom: Option<Zoom>,
     resize: Option<Resize>,
     /// Где видео на страницах вкладок (`video`), последний замер.
@@ -546,6 +548,7 @@ impl Shell {
             layout_area: egui::Rect::NOTHING,
             morph: None,
             sidebar_drag: false,
+            move_hold: None,
             zoom: None,
             resize: None,
             videos: HashMap::new(),
@@ -1350,6 +1353,7 @@ impl Shell {
         }
         let animating = self.sidebar.is_animating(gfx.ctx()) || self.zoom.is_some() || self.resize.is_some();
         self.track_sidebar_drag(&geometry);
+        let geometry = self.hold_while_moving(geometry);
         self.layout_area = self.morph_layout(&geometry, scale);
         let slow_motion = self.sidebar.tuning().slow_motion;
         if let Some(resize) = &self.resize {
@@ -1391,7 +1395,9 @@ impl Shell {
             let anim = u8::from(animating);
             let px = |value: f32| (value * scale).round() as i32;
             let (x, w, layout) = (px(area.min.x), px(area.width()), px(self.layout_area.width()));
-            let _ = writeln!(log, "{micros} anim={anim} x={x} w={w} lw={layout} work={work}us");
+            // Номер кадра страницы: перерисовки бывают и без новых кадров (окно тащат).
+            let serial = self.engine.osr().zip(self.engine.active()).and_then(|(osr, tab)| osr.frame(tab)).map_or(0, |frame| frame.serial);
+            let _ = writeln!(log, "{micros} anim={anim} x={x} w={w} lw={layout} work={work}us page={serial}");
         }
         if animating {
             // В анимации ждём композитор (~1 кадр экрана): иначе кадры идут чаще экрана впустую.
@@ -1424,6 +1430,37 @@ impl Shell {
             self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
             self.request_redraw();
         }
+    }
+
+    /// Окно тащат: развёрнутое при этом встаёт в рамку, на другом мониторе может развернуться
+    /// снова — каждая перестройка тяжёлой страницы (YouTube) подвешивает её. Пока тащат, Chromium
+    /// держит прежнюю раскладку, живой кадр масштабирован по ширине страницы (`Morph`, как у
+    /// развернуть/восстановить); отпустили — перестройка одна, и только если размер другой.
+    fn hold_while_moving(&mut self, mut geometry: PageGeometry) -> PageGeometry {
+        let moving = platform::is_moving() && self.fullscreen.is_none() && self.zoom.is_none() && self.resize.is_none();
+        if !moving {
+            if self.move_hold.take().is_some() {
+                if let Some(morph) = &mut self.morph {
+                    morph.reverse(&self.sidebar.tuning());
+                }
+            }
+            return geometry;
+        }
+        let hold = *self.move_hold.get_or_insert(self.layout_area);
+        if !hold.is_positive() {
+            return geometry;
+        }
+        let same = (hold.size() - geometry.visible.size()).length() < 0.5;
+        if same && self.morph.is_none() {
+            return geometry;
+        }
+        if self.morph.is_none() {
+            let frame = self.engine.osr().zip(self.engine.active()).and_then(|(osr, tab)| osr.frame(tab));
+            self.morph = frame.map(|frame| Morph { by_width: true, ..Morph::new(frame) });
+        }
+        geometry.to = egui::Rect::from_min_size(geometry.visible.min, hold.size());
+        geometry.progress = Some(1.0);
+        geometry
     }
 
     /// Под какой размер просить Chromium: в переходе — сразу итоговый, перестройка одна.
@@ -1646,6 +1683,10 @@ impl ApplicationHandler<AppEvent> for Shell {
         platform::on_maximize_request(move || {
             let _ = proxy.send_event(AppEvent::Command(Command::ToggleMaximize));
         });
+        let proxy = self.proxy.clone();
+        platform::on_move_end(move || {
+            let _ = proxy.send_event(AppEvent::MoveEnded);
+        });
         self.gfx = Some(gfx);
         // Скрытое окно не получает WM_PAINT: первый кадр рисуем напрямую, он же его покажет.
         self.redraw();
@@ -1749,7 +1790,7 @@ impl ApplicationHandler<AppEvent> for Shell {
                     gfx.window().request_redraw();
                 }
             }
-            AppEvent::PageFrame => self.request_redraw(),
+            AppEvent::PageFrame | AppEvent::MoveEnded => self.request_redraw(),
             AppEvent::Tooltip(tab, text) => self.set_tooltip(tab, text),
             AppEvent::Fullscreen(tab, true) if self.engine.active() == Some(tab) => self.enter_fullscreen(tab),
             AppEvent::Fullscreen(tab, true) => {
