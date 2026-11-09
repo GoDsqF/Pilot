@@ -1,6 +1,7 @@
 //! Интерфейс на egui: сайдбар с адресной строкой и вкладками. С CEF говорит только через `Command`.
 
 use super::engine::{Command, PageState, TabId, TabInfo, TabsView};
+use super::history::{self, History};
 use super::{keys, platform};
 use egui::text::{CCursorRange, LayoutJob, TextWrapping};
 use egui::{
@@ -32,6 +33,7 @@ const LAUNCHER_FIELD: f32 = 50.0;
 const LAUNCHER_ROW: f32 = 38.0;
 /// Сколько открытых вкладок подсказывать.
 const LAUNCHER_TABS: usize = 5;
+const LAUNCHER_HISTORY: usize = 5;
 const LAUNCHER_FILL: Color32 = Color32::from_rgb(40, 40, 45);
 pub const SIDEBAR_WIDTH: f32 = 260.0;
 const SIDEBAR_MIN_WIDTH: f32 = 200.0;
@@ -711,6 +713,7 @@ impl Sidebar {
         &mut self,
         ui: &mut egui::Ui,
         view: &TabsView,
+        history: &History,
         empty_hint: bool,
         page_layers: &PageLayers,
         commands: &mut Vec<Command>,
@@ -734,7 +737,7 @@ impl Sidebar {
         if self.launcher.is_some() {
             // Строка сверху — не заголовок окна: клик мимо панели её закрывает.
             self.caption = None;
-            self.launcher(ui, view, commands);
+            self.launcher(ui, view, history, commands);
         }
         geometry
     }
@@ -1073,7 +1076,7 @@ impl Sidebar {
     /// Панель новой вкладки по центру окна, как в Arc: поле ввода и подсказки под ним —
     /// открыть адрес, искать, перейти на уже открытую вкладку. Стрелки/Tab выбирают, Enter —
     /// выполнить, Esc или клик мимо — закрыть.
-    fn launcher(&mut self, ui: &mut egui::Ui, view: &TabsView, commands: &mut Vec<Command>) {
+    fn launcher(&mut self, ui: &mut egui::Ui, view: &TabsView, history: &History, commands: &mut Vec<Command>) {
         let Self { launcher: Some(launcher), icons, .. } = self else {
             return;
         };
@@ -1123,7 +1126,7 @@ impl Sidebar {
                     launcher.selected = 0;
                 }
 
-                let items = suggestions(&launcher.query, view);
+                let items = suggestions(&launcher.query, view, history);
                 let count = items.len();
                 if count > 0 {
                     if next {
@@ -1175,7 +1178,7 @@ impl Sidebar {
                             }
                         },
                     }
-                    let detail = ui.painter().layout_no_wrap(item.detail.to_owned(), FontId::proportional(12.5), weak);
+                    let detail = ui.painter().layout_no_wrap(item.detail.clone(), FontId::proportional(12.5), weak);
                     let detail_x = rect.right() - 12.0 - detail.size().x;
                     let title_x = rect.left() + 36.0;
                     let title = ui.painter().layout_job(single_line(&item.title, detail_x - 16.0 - title_x, strong));
@@ -1537,26 +1540,26 @@ enum Glyph {
 struct Suggestion {
     glyph: Glyph,
     title: String,
-    detail: &'static str,
+    detail: String,
     command: Command,
 }
 
-/// Подсказки панели новой вкладки: адрес или поиск, затем открытые вкладки с этим текстом.
-fn suggestions(query: &str, view: &TabsView) -> Vec<Suggestion> {
+/// Подсказки панели новой вкладки: адрес или поиск, открытые вкладки с этим текстом, история.
+fn suggestions(query: &str, view: &TabsView, history: &History) -> Vec<Suggestion> {
     let text = query.trim();
     let mut items = Vec::new();
     let open = |url: String| Command::Open { url, background: false, opener: None };
     let search = |text: &str| Suggestion {
         glyph: Glyph::Icon(Icon::Search),
         title: text.to_owned(),
-        detail: "Поиск DuckDuckGo",
+        detail: "Поиск DuckDuckGo".to_owned(),
         command: open(format!("{SEARCH_URL}{}", percent_encode(text))),
     };
     match resolve_input(text) {
         None => return items,
         Some(url) if url.starts_with(SEARCH_URL) => items.push(search(text)),
         Some(url) => {
-            items.push(Suggestion { glyph: Glyph::Icon(Icon::Forward), title: url.clone(), detail: "Открыть", command: open(url) });
+            items.push(Suggestion { glyph: Glyph::Icon(Icon::Forward), title: url.clone(), detail: "Открыть".to_owned(), command: open(url) });
             items.push(search(text));
         }
     }
@@ -1567,9 +1570,22 @@ fn suggestions(query: &str, view: &TabsView) -> Vec<Suggestion> {
     items.extend(view.tabs.iter().filter(matches).take(LAUNCHER_TABS).map(|tab| Suggestion {
         glyph: Glyph::Tab(tab.id),
         title: tab_title(&tab.page).to_owned(),
-        detail: "Перейти на вкладку",
+        detail: "Перейти на вкладку".to_owned(),
         command: Command::Select(tab.id),
     }));
+    // Уже открытые адреса подсказаны вкладками.
+    let hits = history.search(text, LAUNCHER_HISTORY + view.tabs.len());
+    items.extend(
+        hits.into_iter()
+            .filter(|entry| !view.tabs.iter().any(|tab| tab.page.url == entry.url))
+            .take(LAUNCHER_HISTORY)
+            .map(|entry| Suggestion {
+                glyph: Glyph::Icon(Icon::History),
+                title: if entry.title.is_empty() { entry.url.clone() } else { entry.title.clone() },
+                detail: history::host(&entry.url).trim_start_matches("www.").to_owned(),
+                command: open(entry.url.clone()),
+            }),
+    );
     items
 }
 
@@ -1581,6 +1597,7 @@ enum Icon {
     Reload,
     Stop,
     Search,
+    History,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1691,6 +1708,12 @@ fn paint_icon(ui: &egui::Ui, c: Pos2, icon: Icon, color: Color32) {
             let out = Vec2::angled(end);
             painter.add(Shape::convex_polygon(vec![tip + along * 4.2, tip - out * 3.6, tip + out * 3.6], color, Stroke::NONE));
         }
+        Icon::History => {
+            painter.circle_stroke(c, 6.0, Stroke::new(1.4, color));
+            let thin = Stroke::new(1.4, color);
+            painter.line_segment([c, c + vec2(0.0, -3.8)], thin);
+            painter.line_segment([c, c + vec2(2.8, 1.6)], thin);
+        }
         Icon::Search => {
             let lens = c + vec2(-1.5, -1.5);
             painter.circle_stroke(lens, 4.5, stroke);
@@ -1758,7 +1781,7 @@ fn percent_encode(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Tuning, resolve_input, suggestions};
+    use super::{History, Tuning, resolve_input, suggestions};
     use crate::shared::engine::{Command, PageState, TabInfo, TabsView};
 
     #[test]
@@ -1773,7 +1796,11 @@ mod tests {
             tabs: vec![tab(1, "https://example.com/", "Example Domain"), tab(2, "https://rust-lang.org/", "Rust")],
             active: Some(1),
         };
-        let commands = |query| suggestions(query, &view).into_iter().map(|item| item.command).collect::<Vec<_>>();
+        let mut history = History::default();
+        history.visit("https://example.com/");
+        history.visit("https://www.rust-lang.org/learn");
+        history.retitle("https://www.rust-lang.org/learn", "Learn Rust");
+        let commands = |query| suggestions(query, &view, &history).into_iter().map(|item| item.command).collect::<Vec<_>>();
         let open = |url: &str| Command::Open { url: url.into(), background: false, opener: None };
         assert!(commands("   ").is_empty());
         assert_eq!(commands("rust book"), [open("https://duckduckgo.com/?q=rust%20book")]);
@@ -1781,7 +1808,7 @@ mod tests {
             commands("example.com"),
             [open("https://example.com"), open("https://duckduckgo.com/?q=example.com"), Command::Select(1)]
         );
-        assert_eq!(commands("RUST")[1..], [Command::Select(2)]);
+        assert_eq!(commands("RUST")[1..], [Command::Select(2), open("https://www.rust-lang.org/learn")]);
     }
 
     #[test]

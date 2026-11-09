@@ -5,6 +5,7 @@ use super::engine::{self, AppEvent, Command, Engine, TabId};
 use super::favicons::Favicons;
 use super::gfx::{Gfx, PageSlot};
 use super::gpu::Gpu;
+use super::history::History;
 use super::osr::{self, Keyboard};
 use super::platform;
 use super::session::Store;
@@ -50,6 +51,13 @@ fn screen_bounds(window: &Window, scale: f32) -> Option<(osr::Bounds, osr::Bound
 
 fn utf16_len(text: &str) -> u32 {
     text.encode_utf16().count() as u32
+}
+
+/// Что история уже знает о вкладке.
+struct Seen {
+    url: String,
+    title: String,
+    sleeping: bool,
 }
 
 /// Видна ли вкладка: размер страницы общий, скрытые Chromium не рисует.
@@ -493,6 +501,8 @@ pub struct Shell {
     title: String,
     session: Store,
     favicons: Favicons,
+    history: History,
+    visited: HashMap<TabId, Seen>,
     save_at: Option<Instant>,
     /// `PILOT_FRAME_LOG=<файл>`: время, положение страницы и работа каждого кадра.
     frame_log: Option<std::fs::File>,
@@ -518,6 +528,7 @@ impl Shell {
         proxy: EventLoopProxy<AppEvent>,
         session: Store,
         favicons: Favicons,
+        history: History,
         gpu: Gpu,
         dev: bool,
         keyboard: Arc<Keyboard>,
@@ -550,6 +561,8 @@ impl Shell {
             title: String::new(),
             session,
             favicons,
+            history,
+            visited: HashMap::new(),
             save_at: None,
             frame_log: std::env::var_os("PILOT_FRAME_LOG").and_then(|path| std::fs::File::create(path).ok()),
             focus_in_shell: false,
@@ -962,6 +975,7 @@ impl Shell {
 
     fn save_session(&mut self) {
         self.save_at = None;
+        self.history.save();
         if !self.engine.is_exiting() {
             // Сессия — удобство: ошибка записи не должна ронять браузер.
             let mut session = self.engine.session();
@@ -1112,6 +1126,7 @@ impl Shell {
         self.place_pages();
         let placed = &self.placed;
         self.videos.retain(|id, _| placed.contains_key(id));
+        self.record_history();
         self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
         let Some(gfx) = &self.gfx else {
             return;
@@ -1128,6 +1143,31 @@ impl Shell {
             self.title = title;
         }
         gfx.window().request_redraw();
+    }
+
+    /// Новый адрес во вкладке или проснувшаяся вкладка — посещение; заголовок приходит позже,
+    /// его дописываем.
+    fn record_history(&mut self) {
+        let view = self.engine.view();
+        self.visited.retain(|id, _| view.tabs.iter().any(|tab| tab.id == *id));
+        for tab in &view.tabs {
+            let page = &tab.page;
+            let seen = self.visited.entry(tab.id).or_insert_with(|| Seen { url: String::new(), title: String::new(), sleeping: true });
+            let woke = seen.sleeping && !tab.sleeping;
+            seen.sleeping = tab.sleeping;
+            if seen.url != page.url || woke {
+                // Заголовок пока от прежней страницы.
+                seen.url = page.url.clone();
+                seen.title.clear();
+                if !tab.sleeping && engine::is_web_url(&page.url) {
+                    self.history.visit(&page.url);
+                }
+            }
+            if !tab.sleeping && !page.loading && seen.title != page.title {
+                seen.title = page.title.clone();
+                self.history.retitle(&page.url, &page.title);
+            }
+        }
     }
 
     fn page_layers(&mut self) -> Option<PageLayers> {
@@ -1287,12 +1327,13 @@ impl Shell {
         let view = self.engine.view();
         self.sidebar.set_maximized(gfx.window().is_maximized());
         let sidebar = &mut self.sidebar;
+        let history = &self.history;
         let empty_hint = self.started;
         let mut commands = Vec::new();
         let mut geometry = None;
         gfx.run(
             |ui| {
-                geometry = Some(sidebar.show(ui, &view, empty_hint, &layers, &mut commands));
+                geometry = Some(sidebar.show(ui, &view, history, empty_hint, &layers, &mut commands));
             },
             page_ime,
         );

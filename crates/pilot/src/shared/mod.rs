@@ -9,6 +9,7 @@ pub mod engine;
 pub mod favicons;
 pub mod gfx;
 pub mod gpu;
+pub mod history;
 pub mod keys;
 pub mod osr;
 #[cfg_attr(target_os = "windows", path = "platform_win.rs")]
@@ -116,7 +117,8 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
     {
         let store = session::Store::new(profile.join("session.json"));
         let favicons = favicons::Favicons::new(profile.join("Favicons"));
-        let mut shell = shell::Shell::new(engine, proxy, store, favicons, gpu, dev, keyboard);
+        let history = history::History::load(profile.join("history.json"));
+        let mut shell = shell::Shell::new(engine, proxy, store, favicons, history, gpu, dev, keyboard);
         event_loop.run_app(&mut shell).expect("event loop failed");
     }
 
