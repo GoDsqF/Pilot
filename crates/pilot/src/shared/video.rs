@@ -94,6 +94,17 @@ const SCRIPT: &str = r#"(() => {
   globalThis.pilotLayoutAfter = () => ({
     vw: innerWidth, vh: innerHeight, b: blocks.map((el) => (el.isConnected ? box(el) : null)),
   });
+  // Звук: вкладку, где он играет, не убирают в архив. Только элементы `<video>`/`<audio>`
+  // главного фрейма — Web Audio и встроенные плееры отсюда не видны.
+  let sound = false;
+  const hearing = () => {
+    let now = false;
+    for (const m of document.querySelectorAll('video, audio'))
+      if (!m.paused && !m.ended && !m.muted && m.volume > 0) { now = true; break; }
+    if (now !== sound) { sound = now; send(now ? 'sound:1' : 'sound:0'); }
+  };
+  for (const type of ['play', 'playing', 'pause', 'ended', 'volumechange', 'emptied'])
+    addEventListener(type, hearing, options);
   addEventListener('pointerdown', () => snap(false), options);
   addEventListener('keydown', () => snap(false), options);
   addEventListener('blur', (event) => { if (event.target === window) snap(true); }, options);
@@ -253,7 +264,9 @@ wrap_dev_tools_message_observer! {
                 }
             }
             if message["method"] == "Runtime.bindingCalled" {
-                if let Some(video) = parse(&message["params"]) {
+                if let Some(sound) = parse_sound(&message["params"]) {
+                    let _ = self.proxy.send_event(AppEvent::Sound(self.tab, sound));
+                } else if let Some(video) = parse(&message["params"]) {
                     let _ = self.proxy.send_event(AppEvent::Video(self.tab, video));
                 }
             } else if let Some(error) = message.get("error") {
@@ -281,6 +294,18 @@ struct Measured {
     a: f32,
     vw: f32,
     vh: f32,
+}
+
+fn parse_sound(params: &serde_json::Value) -> Option<bool> {
+    let called = BindingCalled::deserialize(params).ok()?;
+    if called.name != BINDING {
+        return None;
+    }
+    match called.payload.as_str() {
+        "sound:1" => Some(true),
+        "sound:0" => Some(false),
+        _ => None,
+    }
 }
 
 /// `None` — сообщение не наше или негодное; `Some(None)` — видео на странице нет.

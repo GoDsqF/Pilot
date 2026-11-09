@@ -9,13 +9,14 @@ use super::history::History;
 use super::osr::{self, Keyboard};
 use super::platform;
 use super::session::Store;
+use super::tidy::{self, Archive, Clock};
 use super::ui::{BACKGROUND, SIDEBAR_WIDTH, FlipBlock, FlipLayers, PageFit, PageGeometry, PageLayers, Sidebar, Tuning, VideoZoom, WindowFrame, ZoomLayers, resolve_input};
 use super::video::{self, Layout, VideoRect};
 use cef::{
     CefString, CompositionUnderline, ImplBrowser as _, ImplBrowserHost as _, MouseButtonType, MouseEvent,
     PaintElementType, Range, do_message_loop_work,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -542,6 +543,17 @@ pub struct Shell {
     favicons: Favicons,
     history: History,
     visited: HashMap<TabId, Seen>,
+    /// Умная очистка (`tidy`): часы использования, когда были на каких сайтах, архив, срок.
+    clock: Clock,
+    sites: HashMap<String, u64>,
+    archive: Archive,
+    archive_store: Store<Archive>,
+    settings: tidy::Settings,
+    settings_store: Store<tidy::Settings>,
+    tidy_at: Instant,
+    /// Вкладки со звуком и с камерой/микрофоном: их не убираем.
+    sounding: HashSet<TabId>,
+    capturing: HashSet<TabId>,
     save_at: Option<Instant>,
     /// `PILOT_FRAME_LOG=<файл>`: время, положение страницы и работа каждого кадра.
     frame_log: Option<std::fs::File>,
@@ -566,6 +578,8 @@ impl Shell {
         engine: Arc<Engine>,
         proxy: EventLoopProxy<AppEvent>,
         session: Store,
+        archive_store: Store<Archive>,
+        settings_store: Store<tidy::Settings>,
         favicons: Favicons,
         history: History,
         gpu: Gpu,
@@ -603,6 +617,15 @@ impl Shell {
             favicons,
             history,
             visited: HashMap::new(),
+            clock: Clock::new(0),
+            sites: HashMap::new(),
+            archive: Archive::default(),
+            archive_store,
+            settings: tidy::Settings::default(),
+            settings_store,
+            tidy_at: Instant::now() + tidy::tick(),
+            sounding: HashSet::new(),
+            capturing: HashSet::new(),
             save_at: None,
             frame_log: std::env::var_os("PILOT_FRAME_LOG").and_then(|path| std::fs::File::create(path).ok()),
             focus_in_shell: false,
@@ -988,7 +1011,14 @@ impl Shell {
 
     fn start(&mut self) {
         self.started = true;
-        let session = self.session.load();
+        let mut session = self.session.load();
+        self.clock = Clock::new(session.clock);
+        self.sites = std::mem::take(&mut session.sites);
+        self.settings = self.settings_store.load();
+        self.archive = self.archive_store.load();
+        self.archive.prune(tidy::unix_now());
+        // Первая проверка вскоре после старта: вкладки могли устареть ещё в прошлый раз.
+        self.tidy_at = Instant::now() + tidy::FIRST_TICK;
         self.sidebar.set_collapsed(session.sidebar_collapsed);
         if let Some(width) = session.sidebar_width {
             self.sidebar.set_width(width);
@@ -1024,8 +1054,48 @@ impl Shell {
             let mut session = self.engine.session();
             session.sidebar_collapsed = self.sidebar.is_collapsed();
             session.sidebar_width = Some(self.sidebar.width()).filter(|width| *width != SIDEBAR_WIDTH);
+            session.clock = self.clock.now();
+            session.sites = self.sites.clone();
             let _ = self.session.save(&session);
         }
+        let _ = self.archive_store.save(&self.archive);
+        let _ = self.settings_store.save(&self.settings);
+    }
+
+    /// Отметка часов: активная вкладка и её сайт используются сейчас.
+    fn touch(&mut self) -> u64 {
+        let now = self.clock.now();
+        self.engine.tick(now);
+        let view = self.engine.view();
+        if let Some(page) = view.active_page().filter(|page| engine::is_web_url(&page.url)) {
+            self.sites.insert(tidy::site(&page.url).to_owned(), now);
+        }
+        now
+    }
+
+    /// Давно не открытые вкладки — в архив (`tidy::stale`).
+    fn tidy(&mut self) {
+        self.tidy_at = Instant::now() + tidy::tick();
+        let now = self.touch();
+        tidy::prune_sites(&mut self.sites, now);
+        if self.settings.tidy_hours == 0 || self.fullscreen.is_some() {
+            return;
+        }
+        let view = self.engine.view();
+        let after = u64::from(self.settings.tidy_hours) * tidy::hour();
+        let keep = |id: TabId| view.active == Some(id) || self.sounding.contains(&id) || self.capturing.contains(&id);
+        let stale = tidy::stale(&view.tabs, &self.sites, now, after, keep);
+        if stale.is_empty() {
+            return;
+        }
+        let at = tidy::unix_now();
+        for tab in view.tabs.iter().filter(|tab| stale.contains(&tab.id)) {
+            if engine::is_web_url(&tab.page.url) {
+                self.archive.add(&tab.page.url, &tab.page.title, at);
+            }
+            self.engine.discard(tab.id);
+        }
+        self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
     }
 
     fn command(&mut self, command: Command) {
@@ -1102,6 +1172,11 @@ impl Shell {
                 self.engine.toggle_pin();
                 self.on_tabs_changed();
             }
+            Command::SetTidyHours(hours) => {
+                self.settings.tidy_hours = hours;
+                self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
+                self.request_redraw();
+            }
             Command::ReopenClosed => {
                 if let Some(url) = self.engine.reopen_url() {
                     self.open_tab(&url, false, None);
@@ -1169,6 +1244,10 @@ impl Shell {
         self.place_pages();
         let placed = &self.placed;
         self.videos.retain(|id, _| placed.contains_key(id));
+        // Без страницы нет ни звука, ни камеры.
+        self.sounding.retain(|id| placed.contains_key(id));
+        self.capturing.retain(|id| placed.contains_key(id));
+        self.touch();
         self.record_history();
         self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
         let Some(gfx) = &self.gfx else {
@@ -1204,6 +1283,9 @@ impl Shell {
                 seen.title.clear();
                 if !tab.sleeping && engine::is_web_url(&page.url) {
                     self.history.visit(&page.url);
+                    if self.archive.forget(&page.url) {
+                        self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
+                    }
                 }
             }
             if !tab.sleeping && !page.loading && seen.title != page.title {
@@ -1390,18 +1472,28 @@ impl Shell {
         self.sidebar.set_maximized(gfx.window().is_maximized());
         let sidebar = &mut self.sidebar;
         let history = &self.history;
+        let archive = &self.archive;
+        let tidy_hours = self.settings.tidy_hours;
         let empty_hint = self.started;
         let mut commands = Vec::new();
         let mut geometry = None;
         gfx.run(
             |ui| {
-                geometry = Some(sidebar.show(ui, &view, history, empty_hint, &layers, &mut commands));
+                geometry = Some(sidebar.show(ui, &view, history, archive, tidy_hours, empty_hint, &layers, &mut commands));
             },
             page_ime,
         );
         let Some(geometry) = geometry else {
             return;
         };
+        let missing = self.sidebar.take_missing_icons();
+        if !missing.is_empty() {
+            for url in &missing {
+                let image = self.favicons.load(url).and_then(|png| engine::decode_favicon(&png));
+                self.sidebar.set_site_icon(gfx.ctx(), url, image);
+            }
+            gfx.window().request_redraw();
+        }
         let scale = gfx.ctx().pixels_per_point();
         let px = |rect: &egui::Rect| egui::Rect::from_min_max((rect.min.to_vec2() * scale).to_pos2(), (rect.max.to_vec2() * scale).to_pos2());
         platform::set_caption(self.sidebar.caption().map(|(bar, holes)| (px(bar), holes.iter().map(px).collect())));
@@ -1909,6 +2001,20 @@ impl ApplicationHandler<AppEvent> for Shell {
             AppEvent::Video(tab, None) => {
                 self.videos.remove(&tab);
             }
+            AppEvent::Sound(tab, on) => {
+                if on && self.placed.contains_key(&tab) {
+                    self.sounding.insert(tab);
+                } else {
+                    self.sounding.remove(&tab);
+                }
+            }
+            AppEvent::MediaAccess(tab, on) => {
+                if on && self.placed.contains_key(&tab) {
+                    self.capturing.insert(tab);
+                } else {
+                    self.capturing.remove(&tab);
+                }
+            }
             AppEvent::StartDrag => self.drag_from_page(),
             AppEvent::Cursor(tab, icon) => {
                 if self.engine.active() == Some(tab) {
@@ -1939,6 +2045,9 @@ impl ApplicationHandler<AppEvent> for Shell {
             self.next_repaint = None;
             self.request_redraw();
         }
+        if self.started && now >= self.tidy_at {
+            self.tidy();
+        }
         if self.save_at.is_some_and(|at| now >= at) {
             self.save_session();
         }
@@ -1952,7 +2061,7 @@ impl ApplicationHandler<AppEvent> for Shell {
                 self.request_redraw();
             }
         }
-        let wake = [self.next_repaint, self.save_at, self.gpu_loss_at]
+        let wake = [self.next_repaint, self.save_at, self.gpu_loss_at, Some(self.tidy_at)]
             .into_iter()
             .flatten()
             .fold(self.next_pump, Instant::min);

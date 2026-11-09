@@ -17,6 +17,7 @@ pub mod platform;
 pub mod resources;
 pub mod session;
 pub mod shell;
+pub mod tidy;
 pub mod ui;
 pub mod video;
 
@@ -116,9 +117,11 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
 
     {
         let store = session::Store::new(profile.join("session.json"));
+        let archive = session::Store::new(profile.join("archive.json"));
+        let settings = session::Store::new(profile.join("settings.json"));
         let favicons = favicons::Favicons::new(profile.join("Favicons"));
         let history = history::History::load(profile.join("history.json"));
-        let mut shell = shell::Shell::new(engine, proxy, store, favicons, history, gpu, dev, keyboard);
+        let mut shell = shell::Shell::new(engine, proxy, store, archive, settings, favicons, history, gpu, dev, keyboard);
         event_loop.run_app(&mut shell).expect("event loop failed");
     }
 

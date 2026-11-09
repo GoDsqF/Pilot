@@ -2,6 +2,7 @@
 
 use super::engine::{Command, PageState, TabId, TabInfo, TabsView};
 use super::history::{self, History};
+use super::tidy::{self, Archive, Archived};
 use super::{keys, platform};
 use egui::text::{CCursorRange, LayoutJob, TextWrapping};
 use egui::{
@@ -58,7 +59,13 @@ pub struct Sidebar {
     editing: bool,
     /// Панель новой вкладки по центру окна (Ctrl+T), как в Arc.
     launcher: Option<Launcher>,
+    /// Панель архива по центру окна (кнопка внизу сайдбара).
+    archive_open: bool,
+    archive_count: usize,
     icons: HashMap<TabId, TextureHandle>,
+    /// Значки сайтов архива с диска (`favicons`); `None` — значка нет.
+    site_icons: HashMap<String, Option<TextureHandle>>,
+    missing_icons: Vec<String>,
     drag: Option<TabId>,
     collapsed: bool,
     /// Выдвинут наведением на левый край, держится, пока мышь над ним.
@@ -640,11 +647,24 @@ impl Sidebar {
 
     pub fn focus_address(&mut self) {
         self.launcher = None;
+        self.archive_open = false;
         self.focus_requested = true;
     }
 
     pub fn start_new_tab(&mut self) {
+        self.archive_open = false;
         self.launcher = Some(Launcher::default());
+    }
+
+    /// Адреса архива, чьих значков сайтов ещё нет: загрузить с диска (`set_site_icon`).
+    pub fn take_missing_icons(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.missing_icons)
+    }
+
+    pub fn set_site_icon(&mut self, ctx: &egui::Context, url: &str, image: Option<ColorImage>) {
+        let site = history::host(url).to_owned();
+        let texture = image.map(|image| ctx.load_texture(format!("site-{site}"), image, TextureOptions::LINEAR));
+        self.site_icons.insert(site, texture);
     }
 
     /// Клавиатура ушла странице: egui об этом не знает, отпускаем поле сами.
@@ -652,6 +672,7 @@ impl Sidebar {
         self.release_requested = true;
         self.editing = false;
         self.launcher = None;
+        self.archive_open = false;
     }
 
     pub fn toggle(&mut self) {
@@ -695,7 +716,7 @@ impl Sidebar {
 
     /// Клавиатура у интерфейса: адресная строка или панель новой вкладки.
     pub fn is_editing(&self) -> bool {
-        self.editing || self.launcher.is_some()
+        self.editing || self.launcher.is_some() || self.archive_open
     }
 
     pub fn set_icon(&mut self, ctx: &egui::Context, tab: TabId, image: Option<ColorImage>) {
@@ -716,6 +737,8 @@ impl Sidebar {
         ui: &mut egui::Ui,
         view: &TabsView,
         history: &History,
+        archive: &Archive,
+        tidy_hours: u32,
         empty_hint: bool,
         page_layers: &PageLayers,
         commands: &mut Vec<Command>,
@@ -735,11 +758,15 @@ impl Sidebar {
             });
         });
         self.icons.retain(|id, _| view.tabs.iter().any(|tab| tab.id == *id));
+        self.archive_count = archive.tabs.len();
         let geometry = self.layout(ui, view, empty_hint, page_layers, commands);
         if self.launcher.is_some() {
             // Строка сверху — не заголовок окна: клик мимо панели её закрывает.
             self.caption = None;
-            self.launcher(ui, view, history, commands);
+            self.launcher(ui, view, history, archive, commands);
+        } else if self.archive_open {
+            self.caption = None;
+            self.archive_panel(ui, archive, tidy_hours, commands);
         }
         geometry
     }
@@ -973,6 +1000,7 @@ impl Sidebar {
     pub fn covers(&self, ctx: &egui::Context, pos: egui::Pos2) -> bool {
         self.visible.is_some_and(|rect| rect.contains(pos))
             || self.launcher.is_some()
+            || self.archive_open
             || self.width_drag.is_some()
             || Popup::is_any_open(ctx)
     }
@@ -1063,13 +1091,21 @@ impl Sidebar {
             ui.colored_label(Color32::LIGHT_RED, format!("Не загрузилось: {error}"));
             ui.add_space(8.0);
         }
-        let tabs_height = ui.available_height() - if self.dev { DEV_PANEL_HEIGHT } else { 0.0 };
+        let tabs_height = ui.available_height() - TAB_HEIGHT - 4.0 - if self.dev { DEV_PANEL_HEIGHT } else { 0.0 };
         ScrollArea::vertical()
             .auto_shrink(false)
             // Пустое место под вкладками тащит окно, а не прокрутку.
             .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR | egui::scroll_area::ScrollSource::MOUSE_WHEEL)
             .max_height(tabs_height.max(0.0))
             .show(ui, |ui| self.tab_list(ui, view, commands));
+        ui.add_space(4.0);
+        if archive_row(ui, self.archive_open, self.archive_count) {
+            self.archive_open = !self.archive_open;
+            self.launcher = None;
+            if !self.archive_open {
+                commands.push(Command::FocusPage);
+            }
+        }
         if self.dev {
             dev_panel(ui, &mut self.tuning);
         }
@@ -1078,7 +1114,7 @@ impl Sidebar {
     /// Панель новой вкладки по центру окна, как в Arc: поле ввода и подсказки под ним —
     /// открыть адрес, искать, перейти на уже открытую вкладку. Стрелки/Tab выбирают, Enter —
     /// выполнить, Esc или клик мимо — закрыть.
-    fn launcher(&mut self, ui: &mut egui::Ui, view: &TabsView, history: &History, commands: &mut Vec<Command>) {
+    fn launcher(&mut self, ui: &mut egui::Ui, view: &TabsView, history: &History, archive: &Archive, commands: &mut Vec<Command>) {
         let Self { launcher: Some(launcher), icons, .. } = self else {
             return;
         };
@@ -1128,7 +1164,7 @@ impl Sidebar {
                     launcher.selected = 0;
                 }
 
-                let items = suggestions(&launcher.query, view, history);
+                let items = suggestions(&launcher.query, view, history, archive);
                 let count = items.len();
                 if count > 0 {
                     if next {
@@ -1210,6 +1246,90 @@ impl Sidebar {
             self.launcher = None;
         } else if close {
             self.launcher = None;
+            commands.push(Command::FocusPage);
+        }
+    }
+
+    /// Архив по центру окна: срок очистки и убранные вкладки, клик — вернуть вкладку.
+    fn archive_panel(&mut self, ui: &mut egui::Ui, archive: &Archive, tidy_hours: u32, commands: &mut Vec<Command>) {
+        let escape = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+        let full = ui.max_rect();
+        let width = LAUNCHER_WIDTH.min(full.width() - 32.0);
+        let top = full.top() + (full.height() * 0.12).max(BAR_HEIGHT + 16.0);
+        let bottom = (full.bottom() - 24.0).max(top + 160.0);
+        let left = full.center().x - width / 2.0;
+        let padding = vec2(18.0, 16.0);
+        let mut close = escape;
+        let mut chosen = None;
+        let now = tidy::unix_now();
+        let Self { site_icons, missing_icons, .. } = self;
+
+        egui::Area::new(Id::unique("archive"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(full.min)
+            .constrain(false)
+            .show(ui.ctx(), |ui| {
+                let backdrop = ui.allocate_rect(full, Sense::click());
+                ui.painter().rect_filled(full, 0, Color32::from_black_alpha(70));
+                let shadow = ui.painter().add(Shape::Noop);
+                let background = ui.painter().add(Shape::Noop);
+                let inner = Rect::from_min_max(pos2(left, top), pos2(left + width, bottom)).shrink2(padding);
+                let mut body = ui.new_child(UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
+                body.label(RichText::new("Архив").size(17.0).strong());
+                body.add_space(8.0);
+                body.label("Убирать сюда вкладки, которые не открывали:");
+                body.add_space(4.0);
+                body.horizontal_wrapped(|ui| {
+                    for (hours, label) in tidy::CHOICES {
+                        if ui.selectable_label(tidy_hours == hours, label).clicked() && tidy_hours != hours {
+                            commands.push(Command::SetTidyHours(hours));
+                        }
+                    }
+                });
+                body.add_space(4.0);
+                body.label(
+                    RichText::new(
+                        "Считается время, пока Pilot открыт. Закреплённые, текущая и вкладки со звуком остаются; \
+                         вкладки сайта, на котором вы недавно были, — тоже.",
+                    )
+                    .size(12.0)
+                    .weak(),
+                );
+                body.add_space(10.0);
+                let y = body.cursor().top();
+                body.painter().hline(inner.x_range(), y, Stroke::new(1.0, Color32::from_gray(56)));
+                body.add_space(8.0);
+                if archive.tabs.is_empty() {
+                    body.label(RichText::new("Пока пусто.").weak());
+                } else {
+                    ScrollArea::vertical().auto_shrink([false, true]).show(&mut body, |ui| {
+                        for (index, tab) in archive.tabs.iter().enumerate() {
+                            if archive_entry(ui, tab, now, site_icons, missing_icons) {
+                                chosen = Some(index);
+                            }
+                        }
+                    });
+                }
+
+                let panel = Rect::from_min_max(pos2(left, top), pos2(left + width, body.min_rect().bottom() + padding.y));
+                let corner = egui::CornerRadius::same(12);
+                let blur = egui::Shadow { offset: [0, 8], blur: 32, spread: 0, color: Color32::from_black_alpha(140) };
+                ui.painter().set(shadow, blur.as_shape(panel, corner));
+                ui.painter().set(
+                    background,
+                    egui::epaint::RectShape::new(panel, corner, LAUNCHER_FILL, Stroke::new(1.0, Color32::from_gray(62)), egui::StrokeKind::Inside),
+                );
+                if backdrop.clicked() && !backdrop.interact_pointer_pos().is_some_and(|pos| panel.contains(pos)) {
+                    close = true;
+                }
+            });
+
+        if let Some(index) = chosen {
+            let url = archive.tabs[index].url.clone();
+            commands.push(Command::Open { url, background: false, opener: None });
+            self.archive_open = false;
+        } else if close {
+            self.archive_open = false;
             commands.push(Command::FocusPage);
         }
     }
@@ -1481,6 +1601,73 @@ fn new_tab_row(ui: &mut egui::Ui, pending: bool) -> bool {
     response.clicked()
 }
 
+/// Кнопка архива внизу сайдбара: коробка и сколько в ней вкладок.
+fn archive_row(ui: &mut egui::Ui, open: bool, count: usize) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), TAB_HEIGHT), Sense::click());
+    if open || response.hovered() {
+        ui.painter().rect_filled(rect, 8.0, TAB_HOVERED);
+    }
+    let color = ui.visuals().weak_text_color();
+    let center = pos2(rect.left() + 10.0 + ICON_SIZE / 2.0, rect.center().y);
+    paint_icon(ui, center, Icon::Archive, color);
+    ui.painter().text(
+        pos2(center.x + ICON_SIZE / 2.0 + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        "Архив",
+        FontId::proportional(14.0),
+        color,
+    );
+    if count > 0 {
+        ui.painter().text(
+            pos2(rect.right() - 10.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            count.to_string(),
+            FontId::proportional(12.5),
+            color,
+        );
+    }
+    response.clicked()
+}
+
+/// Строка архива: значок сайта, заголовок, сайт и когда убрана.
+fn archive_entry(
+    ui: &mut egui::Ui,
+    tab: &Archived,
+    now: u64,
+    site_icons: &HashMap<String, Option<TextureHandle>>,
+    missing_icons: &mut Vec<String>,
+) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), LAUNCHER_ROW), Sense::click());
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 8.0, TAB_ACTIVE);
+    }
+    let site = history::host(&tab.url);
+    let glyph = pos2(rect.left() + 16.0, rect.center().y);
+    let weak = ui.visuals().weak_text_color();
+    let strong = ui.visuals().strong_text_color();
+    match site_icons.get(site) {
+        Some(Some(texture)) => {
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            ui.painter().image(texture.id(), Rect::from_center_size(glyph, Vec2::splat(ICON_SIZE)), uv, Color32::WHITE);
+        }
+        known => {
+            if known.is_none() && !missing_icons.contains(&tab.url) {
+                missing_icons.push(tab.url.clone());
+            }
+            paint_icon(ui, glyph, Icon::History, weak);
+        }
+    }
+    let detail = format!("{} · {}", site.trim_start_matches("www."), tidy::ago(tab.at, now));
+    let detail = ui.painter().layout_no_wrap(detail, FontId::proportional(12.5), weak);
+    let detail_x = rect.right() - 12.0 - detail.size().x;
+    let title_x = rect.left() + 36.0;
+    let title = if tab.title.is_empty() { &tab.url } else { &tab.title };
+    let title = ui.painter().layout_job(single_line(title, detail_x - 16.0 - title_x, strong));
+    ui.painter().galley(pos2(title_x, rect.center().y - title.size().y / 2.0), title, strong);
+    ui.painter().galley(pos2(detail_x, rect.center().y - detail.size().y / 2.0), detail, weak);
+    response.clicked()
+}
+
 fn tab_title(page: &PageState) -> &str {
     if !page.title.is_empty() {
         &page.title
@@ -1547,7 +1734,7 @@ struct Suggestion {
 }
 
 /// Подсказки панели новой вкладки: адрес или поиск, открытые вкладки с этим текстом, история.
-fn suggestions(query: &str, view: &TabsView, history: &History) -> Vec<Suggestion> {
+fn suggestions(query: &str, view: &TabsView, history: &History, archive: &Archive) -> Vec<Suggestion> {
     let text = query.trim();
     let mut items = Vec::new();
     let open = |url: String| Command::Open { url, background: false, opener: None };
@@ -1584,7 +1771,11 @@ fn suggestions(query: &str, view: &TabsView, history: &History) -> Vec<Suggestio
             .map(|entry| Suggestion {
                 glyph: Glyph::Icon(Icon::History),
                 title: if entry.title.is_empty() { entry.url.clone() } else { entry.title.clone() },
-                detail: history::host(&entry.url).trim_start_matches("www.").to_owned(),
+                detail: if archive.contains(&entry.url) {
+                    "Из архива".to_owned()
+                } else {
+                    history::host(&entry.url).trim_start_matches("www.").to_owned()
+                },
                 command: open(entry.url.clone()),
             }),
     );
@@ -1600,6 +1791,7 @@ enum Icon {
     Stop,
     Search,
     History,
+    Archive,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1716,6 +1908,13 @@ fn paint_icon(ui: &egui::Ui, c: Pos2, icon: Icon, color: Color32) {
             painter.line_segment([c, c + vec2(0.0, -3.8)], thin);
             painter.line_segment([c, c + vec2(2.8, 1.6)], thin);
         }
+        Icon::Archive => {
+            // Коробка: крышка шире ящика, на ящике — ручка.
+            let thin = Stroke::new(1.3, color);
+            painter.rect_stroke(Rect::from_center_size(c + vec2(0.0, -4.0), vec2(13.0, 3.5)), 1.0, thin, egui::StrokeKind::Middle);
+            painter.rect_stroke(Rect::from_center_size(c + vec2(0.0, 2.0), vec2(11.0, 8.0)), 1.0, thin, egui::StrokeKind::Middle);
+            painter.line_segment([c + vec2(-2.0, 0.5), c + vec2(2.0, 0.5)], thin);
+        }
         Icon::Search => {
             let lens = c + vec2(-1.5, -1.5);
             painter.circle_stroke(lens, 4.5, stroke);
@@ -1793,6 +1992,7 @@ mod tests {
             page: PageState { url: url.into(), title: title.into(), ..Default::default() },
             pinned: false,
             sleeping: false,
+            used: 0,
         };
         let view = TabsView {
             tabs: vec![tab(1, "https://example.com/", "Example Domain"), tab(2, "https://rust-lang.org/", "Rust")],
@@ -1802,7 +2002,8 @@ mod tests {
         history.visit("https://example.com/");
         history.visit("https://www.rust-lang.org/learn");
         history.retitle("https://www.rust-lang.org/learn", "Learn Rust");
-        let commands = |query| suggestions(query, &view, &history).into_iter().map(|item| item.command).collect::<Vec<_>>();
+        let archive = super::Archive::default();
+        let commands = |query| suggestions(query, &view, &history, &archive).into_iter().map(|item| item.command).collect::<Vec<_>>();
         let open = |url: &str| Command::Open { url: url.into(), background: false, opener: None };
         assert!(commands("   ").is_empty());
         assert_eq!(commands("rust book"), [open("https://duckduckgo.com/?q=rust%20book")]);

@@ -1,7 +1,9 @@
 //! Сессия: вкладки между запусками, файл `session.json` в папке профиля.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::collections::HashMap;
 use std::fs;
+use std::marker::PhantomData;
 use std::path::PathBuf;
 
 const VERSION: u32 = 1;
@@ -20,6 +22,9 @@ pub struct SavedTab {
     pub title: String,
     #[serde(default)]
     pub pin: Option<Pin>,
+    /// Когда была активной в последний раз, по часам `Session::clock` (`tidy`).
+    #[serde(default)]
+    pub used: u64,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -34,6 +39,12 @@ pub struct Session {
     pub sidebar_collapsed: bool,
     #[serde(default)]
     pub sidebar_width: Option<f32>,
+    /// Секунды, пока Pilot открыт и компьютер не спит (`tidy::Clock`).
+    #[serde(default)]
+    pub clock: u64,
+    /// Сайт → когда на нём были в последний раз, по тем же часам.
+    #[serde(default)]
+    pub sites: HashMap<String, u64>,
 }
 
 impl Session {
@@ -44,44 +55,49 @@ impl Session {
             active,
             sidebar_collapsed: false,
             sidebar_width: None,
+            clock: 0,
+            sites: HashMap::new(),
         }
     }
 }
 
-pub struct Store {
+/// JSON-файл в профиле: сессия, архив, настройки.
+pub struct Store<T = Session> {
     path: PathBuf,
     saved: String,
+    kind: PhantomData<T>,
 }
 
-impl Store {
+impl<T: Serialize + DeserializeOwned + Default> Store<T> {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
             saved: String::new(),
+            kind: PhantomData,
         }
     }
 
-    /// Битый файл не теряем молча: откладываем в `.bad` и начинаем с пустой сессии.
-    pub fn load(&mut self) -> Session {
+    /// Битый файл не теряем молча: откладываем в `.bad` и начинаем с пустого.
+    pub fn load(&mut self) -> T {
         let Ok(text) = fs::read_to_string(&self.path) else {
-            return Session::default();
+            return T::default();
         };
         // BOM оставляют Блокнот и PowerShell 5: файл правили руками, он не битый.
         match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
-            Ok(session) => {
+            Ok(value) => {
                 self.saved = text;
-                session
+                value
             }
             Err(_) => {
                 let _ = fs::rename(&self.path, self.path.with_extension("json.bad"));
-                Session::default()
+                T::default()
             }
         }
     }
 
-    /// Пишет, только если сессия изменилась. Через временный файл: сбой не оставит половину.
-    pub fn save(&mut self, session: &Session) -> std::io::Result<()> {
-        let text = serde_json::to_string_pretty(session).map_err(std::io::Error::other)?;
+    /// Пишет, только если содержимое изменилось. Через временный файл: сбой не оставит половину.
+    pub fn save(&mut self, value: &T) -> std::io::Result<()> {
+        let text = serde_json::to_string_pretty(value).map_err(std::io::Error::other)?;
         if text == self.saved {
             return Ok(());
         }
@@ -114,8 +130,9 @@ mod tests {
                     url: "https://a.io/".into(),
                     title: "A \"quoted\"\n".into(),
                     pin: Some(Pin { url: "https://a.io/".into(), title: "A".into() }),
+                    used: 7,
                 },
-                SavedTab { url: "https://b.io/".into(), title: String::new(), pin: None },
+                SavedTab { url: "https://b.io/".into(), title: String::new(), pin: None, used: 0 },
             ],
             Some(1),
         );

@@ -43,6 +43,8 @@ pub enum Command {
     },
     Pin(TabId, bool),
     TogglePin,
+    /// Через сколько часов использования убирать вкладки в архив; 0 — не убирать.
+    SetTidyHours(u32),
     ToggleSidebar,
     /// `None` — активная.
     Close(Option<TabId>),
@@ -89,6 +91,10 @@ pub enum AppEvent {
     SharedTexturesFailed,
     /// Значок страницы и он же в PNG (для `favicons`); `None` — у страницы значка нет.
     Favicon(TabId, Option<(egui::ColorImage, Vec<u8>)>),
+    /// Играет ли звук на странице вкладки (`video`): такую не убираем в архив.
+    Sound(TabId, bool),
+    /// Страница пользуется камерой или микрофоном.
+    MediaAccess(TabId, bool),
     /// Где видео на странице (`video::VideoRect`); `None` — видео нет.
     Video(TabId, Option<super::video::VideoRect>),
     /// Сообщения DevTools для страницы вкладки (замер видео, `video`).
@@ -115,6 +121,8 @@ pub struct TabInfo {
     pub pinned: bool,
     /// Без страницы: восстановлена из сессии или выгружена. Проснётся при выборе.
     pub sleeping: bool,
+    /// Когда была активной в последний раз (`tidy::Clock`).
+    pub used: u64,
 }
 
 #[derive(Default)]
@@ -141,10 +149,11 @@ struct Tab {
     pin: Option<Pin>,
     /// Подписка на сообщения замера видео (`video::attach`), живёт со страницей.
     video_probe: Option<Registration>,
+    used: u64,
 }
 
 impl Tab {
-    fn new(id: TabId, url: &str, title: &str, pin: Option<Pin>) -> Self {
+    fn new(id: TabId, url: &str, title: &str, pin: Option<Pin>, used: u64) -> Self {
         Self {
             id,
             page: PageState {
@@ -158,6 +167,7 @@ impl Tab {
             restarting: false,
             pin,
             video_probe: None,
+            used,
         }
     }
 
@@ -174,6 +184,8 @@ struct Tabs {
     next_id: TabId,
     closed: Vec<String>,
     exiting: bool,
+    /// Часы использования на последней отметке (`Engine::tick`).
+    clock: u64,
 }
 
 impl Tabs {
@@ -309,6 +321,7 @@ impl Engine {
                     page: tab.page.clone(),
                     pinned: tab.pin.is_some(),
                     sleeping: tab.sleeping(),
+                    used: tab.used,
                 })
                 .collect(),
             active: tabs.active,
@@ -362,6 +375,7 @@ impl Engine {
                 url: tab.page.url.clone(),
                 title: tab.page.title.clone(),
                 pin: tab.pin.clone(),
+                used: tab.used,
             })
             .collect();
         let active = tabs.active.and_then(|id| tabs.position(id));
@@ -380,7 +394,7 @@ impl Engine {
             let pin = saved.pin.filter(|pin| allowed(&pin.url));
             // В порядке сессии, а не как новые вкладки (те встают сверху).
             let at = if pin.is_some() { tabs.pinned_count() } else { tabs.list.len() };
-            tabs.list.insert(at, Tab::new(id, &saved.url, &saved.title, pin));
+            tabs.list.insert(at, Tab::new(id, &saved.url, &saved.title, pin, saved.used));
             if session.active == Some(index) {
                 active = Some(id);
             }
@@ -395,7 +409,8 @@ impl Engine {
         let mut tabs = self.tabs();
         tabs.exiting = false;
         let id = tabs.allocate_id();
-        tabs.insert(Tab::new(id, url, "", None), opener);
+        let used = tabs.clock;
+        tabs.insert(Tab::new(id, url, "", None, used), opener);
         if !background || tabs.active.is_none() {
             tabs.active = Some(id);
         }
@@ -458,6 +473,11 @@ impl Engine {
     pub fn select(&self, id: TabId) {
         let mut tabs = self.tabs();
         if tabs.position(id).is_some() {
+            // Уходим с вкладки — она использована до этой минуты.
+            let (clock, previous) = (tabs.clock, tabs.active);
+            if let Some(tab) = previous.and_then(|previous| tabs.get_mut(previous)) {
+                tab.used = clock;
+            }
             tabs.active = Some(id);
         }
         drop(tabs);
@@ -553,6 +573,36 @@ impl Engine {
         drop(tabs);
         if let Some(host) = browser.and_then(|browser| browser.host()) {
             host.close_browser(0);
+        }
+    }
+
+    /// Отметка часов использования: активная вкладка используется сейчас.
+    pub fn tick(&self, now: u64) {
+        let mut tabs = self.tabs();
+        tabs.clock = now;
+        if let Some(id) = tabs.active {
+            if let Some(tab) = tabs.get_mut(id) {
+                tab.used = now;
+            }
+        }
+    }
+
+    /// Убрать в архив: закрыть без вопросов `onbeforeunload` — вкладку никто не смотрит.
+    pub fn discard(&self, id: TabId) {
+        let mut tabs = self.tabs();
+        let Some(tab) = tabs.get_mut(id).filter(|tab| tab.pin.is_none()) else {
+            return;
+        };
+        if tab.sleeping() {
+            tabs.remove(id);
+            drop(tabs);
+            return self.notify(AppEvent::TabClosed);
+        }
+        tab.close_requested = true;
+        let browser = tab.browser.clone();
+        drop(tabs);
+        if let Some(host) = browser.and_then(|browser| browser.host()) {
+            host.close_browser(1);
         }
     }
 
@@ -886,6 +936,10 @@ wrap_display_handler! {
             let text = text.map(|text| text.to_string()).unwrap_or_default();
             self.engine.notify(AppEvent::Tooltip(self.tab, text));
             1
+        }
+
+        fn on_media_access_change(&self, _browser: Option<&mut Browser>, video: c_int, audio: c_int) {
+            self.engine.notify(AppEvent::MediaAccess(self.tab, video != 0 || audio != 0));
         }
 
         fn on_fullscreen_mode_change(&self, _browser: Option<&mut Browser>, fullscreen: c_int) {
