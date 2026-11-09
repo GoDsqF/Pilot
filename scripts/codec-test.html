@@ -1,0 +1,6 @@
+<!doctype html><meta charset="utf-8"><title>codecs</title>
+<body style="font:20px monospace;background:#fff;color:#000;padding:20px"><pre id=o></pre>
+<script>
+const t=['video/mp4; codecs="avc1.4d401f"','audio/mp4; codecs="mp4a.40.2"','video/webm; codecs="vp9"','audio/webm; codecs="opus"','video/mp4; codecs="av01.0.05M.08"','video/mp4; codecs="hev1.1.6.L93.B0"'];
+document.getElementById('o').textContent=t.map(x=>(MediaSource.isTypeSupported(x)?'YES ':'NO  ')+x).join('\n')+'\n\n'+navigator.userAgent;
+</script>
