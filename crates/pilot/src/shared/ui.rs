@@ -1220,6 +1220,11 @@ impl Sidebar {
             self.drag = None;
         }
         let dragging = self.drag.is_some();
+        // Новые вкладки встают сверху обычных — кнопка над всеми вкладками.
+        if new_tab_row(ui, self.launcher.is_some()) {
+            commands.push(Command::NewTab);
+        }
+        ui.add_space(4.0);
         let mut rows = Vec::new();
         for tab in view.tabs.iter().filter(|tab| tab.pinned) {
             rows.push((true, self.tab_row(ui, tab, view.active == Some(tab.id), commands)));
@@ -1239,9 +1244,6 @@ impl Sidebar {
         });
         for tab in view.tabs.iter().filter(|tab| !tab.pinned) {
             rows.push((false, self.tab_row(ui, tab, view.active == Some(tab.id), commands)));
-        }
-        if new_tab_row(ui, self.launcher.is_some()) {
-            commands.push(Command::NewTab);
         }
         if let Some(divider) = divider {
             self.drop_target(ui, &rows, divider, commands);
@@ -1309,7 +1311,9 @@ impl Sidebar {
         let text_pos = pos2(text_left, rect.center().y - galley.size().y / 2.0);
         ui.painter().galley(text_pos, galley, color);
 
-        let mut close = response.middle_clicked();
+        // Колесо по закреплённой — открепить, по обычной — закрыть.
+        let middle = response.middle_clicked();
+        let mut close = middle && !tab.pinned;
         if show_close {
             let button = ui.interact(close_rect, Id::unique(("close-tab", tab.id)), Sense::click());
             if button.hovered() {
@@ -1326,7 +1330,9 @@ impl Sidebar {
             close |= button.clicked();
         }
         tab_menu(&response, tab, commands);
-        if close {
+        if middle && tab.pinned {
+            commands.push(Command::Pin(tab.id, false));
+        } else if close {
             commands.push(Command::Close(Some(tab.id)));
         } else if response.clicked() {
             commands.push(Command::Select(tab.id));

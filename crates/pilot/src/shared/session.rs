@@ -63,7 +63,8 @@ impl Store {
         let Ok(text) = fs::read_to_string(&self.path) else {
             return Session::default();
         };
-        match serde_json::from_str(&text) {
+        // BOM оставляют Блокнот и PowerShell 5: файл правили руками, он не битый.
+        match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
             Ok(session) => {
                 self.saved = text;
                 session

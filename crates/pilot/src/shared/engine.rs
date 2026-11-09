@@ -85,7 +85,8 @@ pub enum AppEvent {
     GpuLost(u64),
     /// Общие текстуры не открываются: страницы пересоздаём с кадрами в памяти.
     SharedTexturesFailed,
-    Favicon(TabId, Option<egui::ColorImage>),
+    /// Значок страницы и он же в PNG (для `favicons`); `None` — у страницы значка нет.
+    Favicon(TabId, Option<(egui::ColorImage, Vec<u8>)>),
     /// Где видео на странице (`video::VideoRect`); `None` — видео нет.
     Video(TabId, Option<super::video::VideoRect>),
     /// Сообщения DevTools для страницы вкладки (замер видео, `video`).
@@ -199,7 +200,7 @@ impl Tabs {
         } else {
             opener
                 .and_then(|opener| self.position(opener))
-                .map_or(self.list.len(), |index| (index + 1).max(pinned))
+                .map_or(pinned, |index| (index + 1).max(pinned))
         };
         self.list.insert(index, tab);
         id
@@ -375,7 +376,9 @@ impl Engine {
             }
             let id = tabs.allocate_id();
             let pin = saved.pin.filter(|pin| allowed(&pin.url));
-            tabs.insert(Tab::new(id, &saved.url, &saved.title, pin), None);
+            // В порядке сессии, а не как новые вкладки (те встают сверху).
+            let at = if pin.is_some() { tabs.pinned_count() } else { tabs.list.len() };
+            tabs.list.insert(at, Tab::new(id, &saved.url, &saved.title, pin));
             if session.active == Some(index) {
                 active = Some(id);
             }
@@ -385,7 +388,7 @@ impl Engine {
         self.notify(AppEvent::TabsChanged);
     }
 
-    /// Новая вкладка встаёт под `opener` (ссылки) или в конец списка. Страницы ещё нет: см. `wake`.
+    /// Новая вкладка встаёт под `opener` (ссылки) или первой среди обычных. Страницы ещё нет: см. `wake`.
     pub fn add(&self, url: &str, background: bool, opener: Option<TabId>) -> TabId {
         let mut tabs = self.tabs();
         tabs.exiting = false;
@@ -741,6 +744,22 @@ fn favicon_pixels(image: &Image) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_unmultiplied(size, &pixels))
 }
 
+fn favicon_png(image: &Image) -> Option<Vec<u8>> {
+    let (mut width, mut height) = (0, 0);
+    let png = image.as_png(2.0, 1, Some(&mut width), Some(&mut height))?;
+    let mut bytes = vec![0; png.size()];
+    (png.data(Some(&mut bytes), 0) == bytes.len()).then_some(bytes)
+}
+
+/// Значок из `favicons` (PNG с диска) — через декодер Chromium, как и значки страниц.
+pub fn decode_favicon(png: &[u8]) -> Option<egui::ColorImage> {
+    let image = image_create()?;
+    if image.add_png(2.0, Some(png)) == 0 {
+        return None;
+    }
+    favicon_pixels(&image)
+}
+
 wrap_app! {
     pub struct PilotApp {
         engine: Arc<Engine>,
@@ -908,8 +927,12 @@ wrap_download_image_callback! {
             _http_status_code: c_int,
             image: Option<&mut Image>,
         ) {
-            if let Some(pixels) = image.and_then(|image| favicon_pixels(image)) {
-                self.engine.notify(AppEvent::Favicon(self.tab, Some(pixels)));
+            let Some(image) = image else {
+                return;
+            };
+            if let Some(pixels) = favicon_pixels(image) {
+                let png = favicon_png(image);
+                self.engine.notify(AppEvent::Favicon(self.tab, Some((pixels, png.unwrap_or_default()))));
             }
         }
     }

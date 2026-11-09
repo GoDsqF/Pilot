@@ -1,7 +1,8 @@
 //! Окно приложения: цикл событий winit, насос CEF, отрисовка и ввод для страницы.
 
 use super::dnd::{self, Dnd};
-use super::engine::{AppEvent, Command, Engine, TabId};
+use super::engine::{self, AppEvent, Command, Engine, TabId};
+use super::favicons::Favicons;
 use super::gfx::{Gfx, PageSlot};
 use super::gpu::Gpu;
 use super::osr::{self, Keyboard};
@@ -489,6 +490,7 @@ pub struct Shell {
     placed: HashMap<TabId, Placement>,
     title: String,
     session: Store,
+    favicons: Favicons,
     save_at: Option<Instant>,
     /// `PILOT_FRAME_LOG=<файл>`: время, положение страницы и работа каждого кадра.
     frame_log: Option<std::fs::File>,
@@ -513,6 +515,7 @@ impl Shell {
         engine: Arc<Engine>,
         proxy: EventLoopProxy<AppEvent>,
         session: Store,
+        favicons: Favicons,
         gpu: Gpu,
         dev: bool,
         keyboard: Arc<Keyboard>,
@@ -543,6 +546,7 @@ impl Shell {
             placed: HashMap::new(),
             title: String::new(),
             session,
+            favicons,
             save_at: None,
             frame_log: std::env::var_os("PILOT_FRAME_LOG").and_then(|path| std::fs::File::create(path).ok()),
             focus_in_shell: false,
@@ -928,11 +932,26 @@ impl Shell {
         let session = self.session.load();
         self.sidebar.set_collapsed(session.sidebar_collapsed);
         self.engine.restore(session, |url| resolve_input(url).as_deref() == Some(url));
+        self.load_favicons();
         match Engine::url_switch() {
             Some(url) => self.open_tab(&url, false, None),
             None if self.engine.is_empty() => self.open_tab(Engine::home_url(), false, None),
             None => self.on_tabs_changed(),
         }
+    }
+
+    /// Значки восстановленных вкладок с диска: видно, какая где, до загрузки страниц.
+    fn load_favicons(&mut self) {
+        let tabs = self.engine.view().tabs;
+        if let Some(gfx) = &self.gfx {
+            for tab in &tabs {
+                let image = self.favicons.load(&tab.page.url).and_then(|png| engine::decode_favicon(&png));
+                if image.is_some() {
+                    self.sidebar.set_icon(gfx.ctx(), tab.id, image);
+                }
+            }
+        }
+        self.favicons.prune(tabs.iter().map(|tab| tab.page.url.as_str()));
     }
 
     fn save_session(&mut self) {
@@ -1648,7 +1667,14 @@ impl ApplicationHandler<AppEvent> for Shell {
                     self.focus_page();
                 }
             }
-            AppEvent::Favicon(tab, image) => {
+            AppEvent::Favicon(tab, icon) => {
+                let (image, png) = icon.unzip();
+                if let Some(png) = png.filter(|png| !png.is_empty()) {
+                    let view = self.engine.view();
+                    if let Some(tab) = view.tabs.iter().find(|info| info.id == tab) {
+                        self.favicons.save(&tab.page.url, &png);
+                    }
+                }
                 if let Some(gfx) = &self.gfx {
                     self.sidebar.set_icon(gfx.ctx(), tab, image);
                     gfx.window().request_redraw();
