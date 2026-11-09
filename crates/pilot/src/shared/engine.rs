@@ -132,6 +132,10 @@ pub enum AppEvent {
     /// Значок страницы и он же в PNG (для `favicons`); `None` — у страницы значка нет.
     Favicon(TabId, Option<(egui::ColorImage, Vec<u8>)>),
     PageMenu(PageMenu),
+    /// Вкладка уходит на новый адрес: скриптлеты блокировщика для него (`None` — никаких).
+    Scriptlet(TabId, Option<String>),
+    /// DevTools зарегистрировал скрипт нового документа вкладки: его номер.
+    ScriptletAdded(TabId, String),
     /// Блокировщик отклонил запрос страницы вкладки (`shield`).
     Blocked(TabId),
     /// Скрипт замера встал в документ вкладки: можно отдать ему стили скрытия рекламы.
@@ -1212,6 +1216,25 @@ wrap_request_handler! {
     }
 
     impl RequestHandler {
+        // До запроса главного документа: скриптлеты для нового адреса успеют встать раньше
+        // его скриптов (`Page.addScriptToEvaluateOnNewDocument`).
+        fn on_before_browse(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _user_gesture: c_int,
+            _is_redirect: c_int,
+        ) -> c_int {
+            if frame.is_some_and(|frame| frame.is_main() != 0) {
+                if let Some(request) = request {
+                    let url = CefString::from(&request.url()).to_string();
+                    self.engine.notify(AppEvent::Scriptlet(self.tab, super::shield::scriptlet(&url)));
+                }
+            }
+            0
+        }
+
         fn resource_request_handler(
             &self,
             _browser: Option<&mut Browser>,

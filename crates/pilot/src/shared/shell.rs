@@ -563,6 +563,8 @@ pub struct Shell {
     capturing: HashSet<TabId>,
     /// Вкладки с общими правилами скрытия: исключения страницы (`shield::Cosmetic::generic`).
     cosmetic: HashMap<TabId, HashSet<String>>,
+    /// Скрипт нового документа вкладки (скриптлеты блокировщика): номер у DevTools.
+    scriptlets: HashMap<TabId, String>,
     save_at: Option<Instant>,
     /// `PILOT_FRAME_LOG=<файл>`: время, положение страницы и работа каждого кадра.
     frame_log: Option<std::fs::File>,
@@ -636,6 +638,7 @@ impl Shell {
             sounding: HashSet::new(),
             capturing: HashSet::new(),
             cosmetic: HashMap::new(),
+            scriptlets: HashMap::new(),
             save_at: None,
             frame_log: std::env::var_os("PILOT_FRAME_LOG").and_then(|path| std::fs::File::create(path).ok()),
             focus_in_shell: false,
@@ -1330,6 +1333,7 @@ impl Shell {
         self.sounding.retain(|id| placed.contains_key(id));
         self.capturing.retain(|id| placed.contains_key(id));
         self.cosmetic.retain(|id, _| placed.contains_key(id));
+        self.scriptlets.retain(|id, _| placed.contains_key(id));
         self.touch();
         self.record_history();
         self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
@@ -2077,6 +2081,17 @@ impl ApplicationHandler<AppEvent> for Shell {
             }
             AppEvent::DevTools(tab, messages) => self.send_dev_tools_all(tab, messages),
             AppEvent::World(tab) => self.apply_cosmetic(tab),
+            AppEvent::Scriptlet(tab, source) => {
+                let old = self.scriptlets.remove(&tab);
+                let messages = video::scriptlet_messages(old.as_deref(), source.as_deref());
+                self.send_dev_tools_all(tab, messages);
+            }
+            AppEvent::ScriptletAdded(tab, identifier) => {
+                // Два перехода подряд: прежний скрипт, если успел встать, — снять.
+                if let Some(old) = self.scriptlets.insert(tab, identifier) {
+                    self.send_dev_tools_all(tab, video::scriptlet_messages(Some(&old), None));
+                }
+            }
             AppEvent::PageMenu(menu) => {
                 if self.engine.active() == Some(menu.tab) && self.fullscreen.is_none() {
                     // Клавиатура — меню (Esc), после выбора вернётся странице.

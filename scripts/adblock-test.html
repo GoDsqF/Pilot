@@ -17,5 +17,7 @@ setTimeout(() => {
   document.getElementById('later').innerHTML = '<div class="ad-banner-300x250" id="late" style="height:60px;background:#fcc">LATE AD (.ad-banner-300x250)</div>';
 }, 1500);
 const hidden = (id) => { const el = document.getElementById(id); return el ? getComputedStyle(el).display === 'none' : 'none-yet'; };
-setInterval(() => { document.title = `script=${state} generic=${hidden('generic')} late=${hidden('late')}`; }, 300);
+// Scriptlet test (user.txt: adtest.example##+js(set-constant, pilotScriptlet, true)): set before this script runs.
+const scriptlet = window.pilotScriptlet === true;
+setInterval(() => { document.title = `script=${state} generic=${hidden('generic')} late=${hidden('late')} scriptlet=${scriptlet}`; }, 300);
 </script>

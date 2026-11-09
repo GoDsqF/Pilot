@@ -220,6 +220,26 @@ pub fn layout_request(tab: TabId, after: bool) -> Option<String> {
     Some(message(id, "Runtime.evaluate", params))
 }
 
+/// Скрипты новых документов (скриптлеты блокировщика): номера отдельно от прочих (DevTools
+/// принимает только 32-битные).
+const ID_SCRIPTLET: i64 = 1 << 30;
+static NEXT_SCRIPTLET: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(ID_SCRIPTLET);
+
+/// Снять прежний скрипт нового документа (`old` — его номер у DevTools) и поставить `source`.
+/// Ставится в главный мир и выполняется в каждом новом документе вкладки раньше его скриптов.
+pub fn scriptlet_messages(old: Option<&str>, source: Option<&str>) -> Vec<String> {
+    let next = || NEXT_SCRIPTLET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut messages = Vec::new();
+    if let Some(identifier) = old {
+        messages.push(message(next(), "Page.removeScriptToEvaluateOnNewDocument", serde_json::json!({ "identifier": identifier })));
+    }
+    if let Some(source) = source {
+        messages.push(message(next(), "Page.enable", serde_json::json!({})));
+        messages.push(message(next(), "Page.addScriptToEvaluateOnNewDocument", serde_json::json!({ "source": source })));
+    }
+    messages
+}
+
 /// Выполнить выражение в мире скрипта замера вкладки (стили блокировщика).
 pub fn evaluate(tab: TabId, expression: &str) -> Option<String> {
     let params = serde_json::json!({ "expression": expression, "contextId": context(tab)? });
@@ -306,6 +326,14 @@ wrap_dev_tools_message_observer! {
             if let Some(id @ (ID_LAYOUT_BEFORE | ID_LAYOUT_AFTER)) = id {
                 if let Some(layout) = parse_layout(&message["result"]["result"]["value"]) {
                     let _ = self.proxy.send_event(AppEvent::Layout(self.tab, id == ID_LAYOUT_AFTER, layout));
+                }
+                return 1;
+            }
+            if id.is_some_and(|id| id >= ID_SCRIPTLET) {
+                if let Some(identifier) = message["result"]["identifier"].as_str() {
+                    let _ = self.proxy.send_event(AppEvent::ScriptletAdded(self.tab, identifier.to_owned()));
+                } else if let Some(error) = message.get("error") {
+                    eprintln!("[pilot] adblock: scriptlet: {error}");
                 }
                 return 1;
             }

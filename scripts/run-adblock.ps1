@@ -1,6 +1,6 @@
 # Built-in ad blocker (shield.rs). Fresh profile: lists download (~6 MB) and the engine builds, then
 # a test page on a local server (WSL: python3 -m http.server 8765 in scripts) tries an ad script and
-# shows ad blocks. Expected title: script=blocked generic=true late=true. Posted input only.
+# shows ad blocks. Expected title: script=blocked generic=true late=true scriptlet=true. Posted input only.
 param(
     [string]$Profile = "E:\Projects\browser\target\test-profile-adblock",
     [string]$Out     = "E:\Projects\browser\scripts\adblock",
@@ -17,12 +17,23 @@ try {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     Start-Pilot @("--pilot-profile=$Profile", "--url=about:blank") $Out 3 "$Out.log"
     # Lists and engine: wait for engine.dat.
+    while (-not (Test-Path "$Profile\Shield\resources.json") -and $sw.Elapsed.TotalSeconds -lt 120) { Start-Sleep -Milliseconds 500 }
+    Start-Sleep -Seconds 3
     while (-not (Test-Path "$Profile\Shield\engine.dat") -and $sw.Elapsed.TotalSeconds -lt 120) { Start-Sleep -Milliseconds 500 }
     Write-Host ("engine ready after {0:N1} s" -f $sw.Elapsed.TotalSeconds)
     Stop-Pilot
-    if ($SiteOff) { '{ "adblock": true, "adblock_off": ["adtest.example"] }' | Set-Content -Encoding UTF8 "$Profile\settings.json" }
+    'adtest.example##+js(set-constant, pilotScriptlet, true)' | Set-Content -Encoding ASCII "$Profile\Shield\user.txt"
+    Remove-Item "$Profile\Shield\engine.dat" -ErrorAction SilentlyContinue
+    $off = if ($SiteOff) { '["adtest.example"]' } else { '[]' }
+    "{ `"adblock`": true, `"adblock_off`": $off }" | Set-Content -Encoding UTF8 "$Profile\settings.json"
+    # Engine rebuilt with user.txt before the page tab is created (first start builds it).
+    Start-Pilot @("--pilot-profile=$Profile", "--url=about:blank") $Out 5 "$Out-1b.log"
+    Stop-Pilot
     Start-Pilot @("--pilot-profile=$Profile", "--url=$Page", "--host-resolver-rules=`"MAP adtest.example 127.0.0.1`"", "--no-proxy-server") $Out 6 "$Out-2.log"
     Step "1-page" 0
+    # Reload: the engine is surely loaded now (scriptlets on the first page race with startup).
+    Post-Key 0x74
+    Step "1b-reload" 3000
     # Shield button: left of the window buttons (3 x 40 + gap 8 + half of 50, DIP).
     Add-Type 'using System; using System.Runtime.InteropServices; public static class Client { [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; } [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r); }' -ErrorAction SilentlyContinue
     $s = Get-PilotScale

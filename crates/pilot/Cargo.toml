@@ -38,6 +38,8 @@ serde_json = "1"
 psl = "2"
 # Блокировщик рекламы и трекеров (adblock-rust из Brave, MPL-2.0). Без `single-thread`: движок
 # опрашивается из потока сети CEF. Версия закреплена: обновлять осознанно.
+# Скриптлеты в формате ресурсов движка (base64).
+base64 = "0.22"
 adblock = { version = "=0.13.3", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 winit = "0.30"
 

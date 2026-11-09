@@ -59,13 +59,18 @@ impl Clock {
 /// Сайт для очистки — регистрируемый домен: `mail.google.com` и `docs.google.com` — один сайт,
 /// `a.github.io` и `b.github.io` — разные (список публичных суффиксов).
 pub fn site(url: &str) -> &str {
+    let host = hostname(url);
+    psl::domain_str(host).unwrap_or(host)
+}
+
+/// Хост адреса без пользователя и порта.
+pub fn hostname(url: &str) -> &str {
     let authority = history::host(url);
     let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
-    let host = match host.strip_prefix('[') {
+    match host.strip_prefix('[') {
         Some(ipv6) => ipv6.split(']').next().unwrap_or_default(),
         None => host.split(':').next().unwrap_or_default(),
-    };
-    psl::domain_str(host).unwrap_or(host)
+    }
 }
 
 /// Вкладки, которые пора убрать: не закреплены, не `keep` (активная, со звуком, с камерой) и ни

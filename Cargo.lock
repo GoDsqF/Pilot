@@ -2277,6 +2277,7 @@ name = "pilot"
 version = "0.0.1"
 dependencies = [
  "adblock",
+ "base64 0.22.1",
  "cef",
  "egui",
  "egui-wgpu",
