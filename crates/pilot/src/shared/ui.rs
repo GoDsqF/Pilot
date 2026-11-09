@@ -242,6 +242,8 @@ pub struct VideoZoom {
     pub before: Rect,
     pub after: Rect,
     pub land: Rect,
+    /// Пройденная доля пути видео (при выходе оно ждёт, пока известно место плеера).
+    pub flight: f32,
 }
 
 /// Самый большой прямоугольник с отношением сторон `aspect` в `rect`, по центру.
@@ -295,7 +297,7 @@ fn paint_video_zoom(ui: &egui::Ui, zoom: &ZoomLayers, to: Rect, corners: (f32, f
     if let Some((after, _, _)) = zoom.after {
         paint_texture(ui, after, to_page, full, zoom.after_page, corners.1);
     }
-    let rect = lerp_rect(sub_rect(from_page, video.before), sub_rect(to_page, video.land), zoom.progress);
+    let rect = lerp_rect(sub_rect(from_page, video.before), sub_rect(to_page, video.land), video.flight);
     // Снимок под живым кадром непрозрачен: два полупрозрачных слоя поверх чёрного темнее обоих.
     let after_alpha = zoom.after.map_or(0.0, |(_, _, alpha)| alpha);
     paint_texture(ui, before, rect, video.before, if after_alpha < 1.0 { 1.0 } else { 0.0 }, 0.0);

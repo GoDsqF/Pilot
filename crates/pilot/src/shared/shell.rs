@@ -288,7 +288,15 @@ struct Zoom {
     settled_at: Option<Instant>,
     /// Выход: первый замер новой раскладки — с него видно, где живое видео, и летит уже оно.
     fresh_at: Option<Instant>,
+    /// Когда видео полетело. При выходе — когда известно, куда (`aim`): сразу после выхода сайт
+    /// ещё держит плеер во всю страницу, и полёт туда, а потом на место выглядел как два полёта.
+    flight_start: Option<Instant>,
+    /// Выход: место плеера по последнему годному замеру.
+    aim: Option<egui::Rect>,
 }
+
+/// Сколько ждать места плеера при выходе, прежде чем лететь на прежнее (до входа).
+const AIM_WAIT: Duration = Duration::from_millis(200);
 
 /// Сколько тишины в замерах считать, что сайт перестроил плеер, и сколько ждать без замеров.
 const LAYOUT_QUIET: Duration = Duration::from_millis(180);
@@ -328,7 +336,10 @@ impl Zoom {
         before: osr::Frame,
         video: Option<VideoRect>,
     ) -> Self {
+        let start = Instant::now();
         Self {
+            flight_start: (entering || video.is_none()).then_some(start),
+            aim: None,
             tab,
             video,
             entering,
@@ -337,7 +348,7 @@ impl Zoom {
             before,
             after: None,
             target: 0,
-            start: Instant::now(),
+            start,
             landing: None,
             settled_at: None,
             fresh_at: None,
@@ -346,8 +357,32 @@ impl Zoom {
 
     /// Доля времени перехода, без замедления к концу.
     fn linear(&self, now: Instant, slow_motion: f32) -> f32 {
+        ((now - self.start).as_secs_f32() / self.duration(slow_motion)).clamp(0.0, 1.0)
+    }
+
+    fn duration(&self, slow_motion: f32) -> f32 {
         let duration = if self.video.is_some() { VIDEO_ZOOM_DURATION } else { ZOOM_DURATION };
-        ((now - self.start).as_secs_f32() / (duration.as_secs_f32() * slow_motion)).clamp(0.0, 1.0)
+        duration.as_secs_f32() * slow_motion
+    }
+
+    /// Доля пути видео по времени.
+    fn flight_linear(&self, now: Instant, slow_motion: f32) -> f32 {
+        self.flight_start.map_or(0.0, |start| (now.saturating_duration_since(start).as_secs_f32() / self.duration(slow_motion)).clamp(0.0, 1.0))
+    }
+
+    fn flight(&self, now: Instant, slow_motion: f32) -> f32 {
+        egui::emath::easing::cubic_out(self.flight_linear(now, slow_motion))
+    }
+
+    /// Выход: место плеера по замеру `credible` (`None` — ещё не известно). Полёт — как только
+    /// известно, или, не дождавшись, на прежнее место.
+    fn aim_at(&mut self, credible: Option<egui::Rect>, now: Instant, slow_motion: f32) {
+        if credible.is_some() {
+            self.aim = credible;
+        }
+        if self.flight_start.is_none() && (credible.is_some() || now > self.start + AIM_WAIT.mul_f32(slow_motion)) {
+            self.flight_start = Some(now);
+        }
     }
 
     fn update(&mut self, latest: osr::Frame, now: Instant) {
@@ -402,6 +437,8 @@ impl Zoom {
             egui::Rect::from_min_max(from.min.lerp(to.min, t), from.max.lerp(to.max, t))
         };
         let landing = match self.landing {
+            // Видео ещё не полетело: цель меняется незаметно.
+            _ if self.flight_start.is_none() => (latest, latest, now),
             Some(landing) if landing.1 == latest => landing,
             Some(landing) => (at(landing), latest, now),
             None => (latest, latest, now),
@@ -412,7 +449,7 @@ impl Zoom {
 
     /// Страница «после» целиком: в конце пути; при выходе с видео — когда сайт перестроил плеер.
     fn page_alpha(&self, progress: f32, now: Instant, slow_motion: f32) -> f32 {
-        let alpha = self.after_alpha(progress, now, slow_motion) * smoothstep(0.6, 1.0, self.linear(now, slow_motion));
+        let alpha = self.after_alpha(progress, now, slow_motion) * smoothstep(0.6, 1.0, self.flight_linear(now, slow_motion));
         match self.settled_at.filter(|_| !self.entering && self.video.is_some()) {
             Some(settled) => alpha.min(now.saturating_duration_since(settled).as_secs_f32() / (0.1 * slow_motion)),
             None => alpha,
@@ -427,7 +464,7 @@ impl Zoom {
         } else {
             self.after_alpha(progress, now, slow_motion)
         };
-        progress >= 1.0 && (shown >= 1.0 || now - self.start > MORPH_TIMEOUT)
+        progress >= 1.0 && self.flight(now, slow_motion) >= 1.0 && (shown >= 1.0 || now - self.start > MORPH_TIMEOUT)
     }
 }
 
@@ -768,6 +805,7 @@ impl Shell {
     /// Окно меняет размер само: на это время поверх него шторка с последним кадром (`Gfx::cover`),
     /// под ней — новый размер и кадр под него. На экране всё время одна и та же картинка.
     fn swap_window(&mut self, change: impl FnOnce(&Window)) {
+        self.note("swap_window");
         let Some(gfx) = &mut self.gfx else {
             return;
         };
@@ -790,6 +828,7 @@ impl Shell {
 
     /// Окно обратно в рамку: после перехода выхода или сразу.
     fn restore_window(&mut self) {
+        self.note("restore_window");
         if self.restore.take().is_some() {
             self.swap_window(|window| window.set_fullscreen(None));
         }
@@ -799,6 +838,7 @@ impl Shell {
     /// возвращается на место, окно встаёт в рамку в конце (не при смене вкладки — там другая
     /// страница).
     fn leave_fullscreen(&mut self, animate: bool) {
+        self.note("leave_fullscreen");
         let Some(gfx) = &self.gfx else {
             return;
         };
@@ -1217,12 +1257,23 @@ impl Shell {
                 if zoom.entering {
                     let size = gfx.window().inner_size();
                     let after = fit_uv(video.aspect, size.width as f32 / size.height.max(1) as f32);
-                    VideoZoom { before: video.rect, after, land: after }
+                    VideoZoom { before: video.rect, after, land: after, flight: progress }
                 } else {
-                    // Где видео на странице сейчас (сайт его ещё двигает) — оттуда и вырезаем; садится
-                    // оно туда же, но цель переезжает плавно.
+                    // Где видео на странице сейчас (сайт его ещё двигает) — оттуда и вырезаем. Садится
+                    // оно на место плеера: замер, где плеер ещё во всю страницу (раскладка
+                    // полноэкранного режима), — не место, если до входа он таким не был.
                     let now_at = fresh.map_or(video.rect, |fresh| fresh.rect);
-                    VideoZoom { before: fit_uv(video.aspect, aspect(&zoom.before)), after: now_at, land: zoom.land(now_at, now) }
+                    let fills = |rect: egui::Rect, viewport: f32| {
+                        let full = fit_uv(video.aspect, viewport);
+                        (rect.min - full.min).length() < 0.02 && (rect.max - full.max).length() < 0.02
+                    };
+                    let credible = fresh
+                        .filter(|fresh| !fills(fresh.rect, fresh.viewport) || fills(video.rect, video.viewport))
+                        .map(|fresh| fresh.rect);
+                    zoom.aim_at(credible, now, slow_motion);
+                    let land = zoom.land(zoom.aim.unwrap_or(video.rect), now);
+                    let flight = zoom.flight(now, slow_motion);
+                    VideoZoom { before: fit_uv(video.aspect, aspect(&zoom.before)), after: now_at, land, flight }
                 }
             });
             let corner = if self.restore.is_some_and(|(_, rounded)| rounded) { WINDOW_CORNER } else { 0 };
@@ -1317,6 +1368,14 @@ impl Shell {
         Some(PageLayers { stack, crisp, popup, cursor: self.pointer.cursor, tooltip, zoom, window, flip })
     }
 
+    fn note(&mut self, text: &str) {
+        if let Some(log) = &mut self.frame_log {
+            use std::io::Write as _;
+            let micros = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_micros();
+            let _ = writeln!(log, "{micros} # {text}");
+        }
+    }
+
     fn redraw(&mut self) {
         let frame_start = Instant::now();
         let Some(layers) = self.page_layers() else {
@@ -1397,7 +1456,22 @@ impl Shell {
             let (x, w, layout) = (px(area.min.x), px(area.width()), px(self.layout_area.width()));
             // Номер кадра страницы: перерисовки бывают и без новых кадров (окно тащат).
             let serial = self.engine.osr().zip(self.engine.active()).and_then(|(osr, tab)| osr.frame(tab)).map_or(0, |frame| frame.serial);
-            let _ = writeln!(log, "{micros} anim={anim} x={x} w={w} lw={layout} work={work}us page={serial}");
+            let size = gfx.window().inner_size();
+            let zoom = self.zoom.as_ref().map(|zoom| {
+                let now = Instant::now();
+                let progress = zoom.progress(now, slow_motion);
+                format!(
+                    " zoom lin={:.3} flight={:.3} after={:.2} page={:.2} fresh={} settled={} land={:?}",
+                    zoom.linear(now, slow_motion),
+                    zoom.flight_linear(now, slow_motion),
+                    zoom.after_alpha(progress, now, slow_motion),
+                    zoom.page_alpha(progress, now, slow_motion),
+                    zoom.fresh_at.is_some(),
+                    zoom.settled_at.is_some_and(|at| at <= now),
+                    zoom.landing.map(|l| l.1),
+                )
+            });
+            let _ = writeln!(log, "{micros} anim={anim} x={x} w={w} lw={layout} work={work}us page={serial} win={}x{}{}", size.width, size.height, zoom.unwrap_or_default());
         }
         if animating {
             // В анимации ждём композитор (~1 кадр экрана): иначе кадры идут чаще экрана впустую.
@@ -1700,6 +1774,7 @@ impl ApplicationHandler<AppEvent> for Shell {
             WindowEvent::CloseRequested => return self.on_close_requested(event_loop),
             WindowEvent::RedrawRequested => return self.redraw(),
             WindowEvent::Resized(size) => {
+                self.note(&format!("resized {}x{}", size.width, size.height));
                 if let Some(gfx) = &mut self.gfx {
                     gfx.resize(size.width, size.height);
                 }
@@ -1801,12 +1876,14 @@ impl ApplicationHandler<AppEvent> for Shell {
                 }
             }
             AppEvent::Fullscreen(tab, false) => {
+                self.note("page-fullscreen-off");
                 if self.fullscreen == Some(tab) {
                     self.leave_fullscreen(true);
                 }
             }
             AppEvent::ImeCaret => self.request_redraw(),
             AppEvent::Video(tab, Some(video)) => {
+                self.note(&format!("video {:?} vp={:.3}", video.rect, video.viewport));
                 self.videos.insert(tab, video);
             }
             AppEvent::DevTools(tab, messages) => {
