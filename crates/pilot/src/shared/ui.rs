@@ -1,8 +1,11 @@
 //! Интерфейс на egui: сайдбар с адресной строкой и вкладками. С CEF говорит только через `Command`.
 
-use super::engine::{Command, EditAction, PageMenu, PageState, TabId, TabInfo, TabsView};
+use super::engine::{ClearData, Command, EditAction, PageMenu, PageState, TabId, TabInfo, TabsView};
 use super::history::{self, History};
 use super::tidy::{self, Archive, Archived};
+use super::downloads::{self, State as DownloadState};
+use super::permissions::{self, Ask};
+use super::settings::{self, Search, Settings, Theme};
 use super::{keys, platform};
 use egui::text::{CCursorRange, LayoutJob, TextWrapping};
 use egui::{
@@ -40,6 +43,9 @@ const LAUNCHER_FILL: Color32 = Color32::from_rgb(40, 40, 45);
 /// Кнопка блокировщика: щит и место под число.
 const SHIELD_WIDTH: f32 = 50.0;
 pub const SIDEBAR_WIDTH: f32 = 260.0;
+/// Сколько секунд «Очистить…» ждёт второго нажатия.
+const CONFIRM_SECONDS: f64 = 4.0;
+const CONFIRM_DELAY: f64 = 0.4;
 const SIDEBAR_MIN_WIDTH: f32 = 200.0;
 const SIDEBAR_MAX_WIDTH: f32 = 480.0;
 /// За правый край сайдбара (внутри его поля) он тянется по ширине.
@@ -52,7 +58,6 @@ const PAGE_CORNER: u8 = 8;
 const TOOLTIP_WIDTH: f32 = 400.0;
 /// Подсказка под курсором, как у системных: ниже и правее острия.
 const TOOLTIP_OFFSET: Vec2 = vec2(12.0, 20.0);
-const SEARCH_URL: &str = "https://duckduckgo.com/?q=";
 
 #[derive(Default)]
 pub struct Sidebar {
@@ -62,9 +67,16 @@ pub struct Sidebar {
     editing: bool,
     /// Панель новой вкладки по центру окна (Ctrl+T), как в Arc.
     launcher: Option<Launcher>,
-    /// Панель архива по центру окна (кнопка внизу сайдбара).
-    archive_open: bool,
+    /// Панель по центру окна: архив или настройки (кнопки внизу сайдбара).
+    panel: Option<Panel>,
+    /// Вопрос активной страницы о разрешении и где он на этом кадре.
+    ask: Option<Ask>,
+    ask_rect: Option<Rect>,
+    /// «Очистить…» в настройках ждёт второго нажатия: что и с какого времени.
+    confirm: Option<(ClearData, f64)>,
     archive_count: usize,
+    /// Кнопка загрузок: `None` — ничего не идёт, иначе общая доля (`NAN` — размер неизвестен).
+    downloads_progress: Option<f32>,
     /// Блокировщик для активной вкладки: кнопка в верхней строке.
     shield: ShieldView,
     /// Меню правого клика по странице: что под курсором и где (точки egui).
@@ -656,12 +668,12 @@ impl Sidebar {
 
     pub fn focus_address(&mut self) {
         self.launcher = None;
-        self.archive_open = false;
+        self.panel = None;
         self.focus_requested = true;
     }
 
     pub fn start_new_tab(&mut self) {
-        self.archive_open = false;
+        self.panel = None;
         self.launcher = Some(Launcher::default());
     }
 
@@ -694,7 +706,23 @@ impl Sidebar {
         self.release_requested = true;
         self.editing = false;
         self.launcher = None;
-        self.archive_open = false;
+        self.panel = None;
+    }
+
+    pub fn set_ask(&mut self, ask: Option<Ask>) {
+        self.ask = ask;
+    }
+
+    pub fn open_downloads(&mut self) {
+        self.launcher = None;
+        self.page_menu = None;
+        self.panel = Some(Panel::Downloads);
+    }
+
+    pub fn open_settings(&mut self) {
+        self.launcher = None;
+        self.page_menu = None;
+        self.panel = Some(Panel::Settings);
     }
 
     pub fn toggle(&mut self) {
@@ -738,7 +766,7 @@ impl Sidebar {
 
     /// Клавиатура у интерфейса: адресная строка или панель новой вкладки.
     pub fn is_editing(&self) -> bool {
-        self.editing || self.launcher.is_some() || self.archive_open
+        self.editing || self.launcher.is_some() || self.panel.is_some()
     }
 
     pub fn set_icon(&mut self, ctx: &egui::Context, tab: TabId, image: Option<ColorImage>) {
@@ -760,7 +788,8 @@ impl Sidebar {
         view: &TabsView,
         history: &History,
         archive: &Archive,
-        tidy_hours: u32,
+        settings: &Settings,
+        downloads: &downloads::List,
         empty_hint: bool,
         page_layers: &PageLayers,
         commands: &mut Vec<Command>,
@@ -781,14 +810,25 @@ impl Sidebar {
         });
         self.icons.retain(|id, _| view.tabs.iter().any(|tab| tab.id == *id));
         self.archive_count = archive.tabs.len();
+        self.downloads_progress = downloads_progress(downloads);
         let geometry = self.layout(ui, view, empty_hint, page_layers, commands);
         if self.launcher.is_some() {
             // Строка сверху — не заголовок окна: клик мимо панели её закрывает.
             self.caption = None;
             self.launcher(ui, view, history, archive, commands);
-        } else if self.archive_open {
+        } else if let Some(panel) = self.panel {
             self.caption = None;
-            self.archive_panel(ui, archive, tidy_hours, commands);
+            match panel {
+                Panel::Archive => self.archive_panel(ui, archive, settings.tidy_hours, commands),
+                Panel::Settings => self.settings_panel(ui, settings, commands),
+                Panel::Downloads => self.downloads_panel(ui, downloads, commands),
+            }
+        }
+        self.ask_rect = None;
+        if !self.fullscreen && self.panel.is_none() && self.launcher.is_none() {
+            if let Some(ask) = self.ask.clone() {
+                self.ask_rect = Some(ask_card(ui, &ask, commands));
+            }
         }
         if self.page_menu.is_some() {
             self.page_menu(ui, view, commands);
@@ -1026,7 +1066,8 @@ impl Sidebar {
     pub fn covers(&self, ctx: &egui::Context, pos: egui::Pos2) -> bool {
         self.visible.is_some_and(|rect| rect.contains(pos))
             || self.launcher.is_some()
-            || self.archive_open
+            || self.panel.is_some()
+            || self.ask_rect.is_some_and(|rect| rect.contains(pos))
             || self.page_menu.is_some()
             || self.width_drag.is_some()
             || Popup::is_any_open(ctx)
@@ -1132,11 +1173,30 @@ impl Sidebar {
             .max_height(tabs_height.max(0.0))
             .show(ui, |ui| self.tab_list(ui, view, commands));
         ui.add_space(4.0);
-        if archive_row(ui, self.archive_open, self.archive_count) {
-            self.archive_open = !self.archive_open;
+        let (archive, downloads, settings) = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let archive = archive_row(ui, self.panel == Some(Panel::Archive), self.archive_count, ui.available_width() - 2.0 * (TAB_HEIGHT + 4.0));
+                let downloads = downloads_button(ui, self.panel == Some(Panel::Downloads), self.downloads_progress);
+                (archive, downloads, settings_button(ui, self.panel == Some(Panel::Settings)))
+            })
+            .inner;
+        let toggle = if archive {
+            Some(Panel::Archive)
+        } else if downloads {
+            Some(Panel::Downloads)
+        } else if settings {
+            Some(Panel::Settings)
+        } else {
+            None
+        };
+        if let Some(panel) = toggle {
             self.launcher = None;
-            if !self.archive_open {
+            if self.panel == Some(panel) {
+                self.panel = None;
                 commands.push(Command::FocusPage);
+            } else {
+                self.panel = Some(panel);
             }
         }
         if self.dev {
@@ -1358,83 +1418,227 @@ impl Sidebar {
     /// Архив по центру окна: срок очистки и убранные вкладки, клик — вернуть вкладку.
     fn archive_panel(&mut self, ui: &mut egui::Ui, archive: &Archive, tidy_hours: u32, commands: &mut Vec<Command>) {
         let escape = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
-        let full = ui.max_rect();
-        let width = LAUNCHER_WIDTH.min(full.width() - 32.0);
-        let top = full.top() + (full.height() * 0.12).max(BAR_HEIGHT + 16.0);
-        let bottom = (full.bottom() - 24.0).max(top + 160.0);
-        let left = full.center().x - width / 2.0;
-        let padding = vec2(18.0, 16.0);
-        let mut close = escape;
         let mut chosen = None;
         let now = tidy::unix_now();
         let Self { site_icons, missing_icons, .. } = self;
-
-        egui::Area::new(Id::unique("archive"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(full.min)
-            .constrain(false)
-            .show(ui.ctx(), |ui| {
-                let backdrop = ui.allocate_rect(full, Sense::click());
-                ui.painter().rect_filled(full, 0, Color32::from_black_alpha(70));
-                let shadow = ui.painter().add(Shape::Noop);
-                let background = ui.painter().add(Shape::Noop);
-                let inner = Rect::from_min_max(pos2(left, top), pos2(left + width, bottom)).shrink2(padding);
-                let mut body = ui.new_child(UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
-                body.label(RichText::new("Архив").size(17.0).strong());
-                body.add_space(8.0);
-                body.label("Убирать сюда вкладки, которые не открывали:");
-                body.add_space(4.0);
-                body.horizontal_wrapped(|ui| {
-                    for (hours, label) in tidy::CHOICES {
-                        if ui.selectable_label(tidy_hours == hours, label).clicked() && tidy_hours != hours {
-                            commands.push(Command::SetTidyHours(hours));
+        let outside = center_panel(ui, "archive", |body| {
+            body.label(RichText::new("Архив").size(17.0).strong());
+            body.add_space(8.0);
+            tidy_choice(body, tidy_hours, commands);
+            body.add_space(10.0);
+            let y = body.cursor().top();
+            body.painter().hline(body.max_rect().x_range(), y, Stroke::new(1.0, Color32::from_gray(56)));
+            body.add_space(8.0);
+            if archive.tabs.is_empty() {
+                body.label(RichText::new("Пока пусто.").weak());
+            } else {
+                ScrollArea::vertical().auto_shrink([false, true]).show(body, |ui| {
+                    for (index, tab) in archive.tabs.iter().enumerate() {
+                        if archive_entry(ui, tab, now, site_icons, missing_icons) {
+                            chosen = Some(index);
                         }
                     }
                 });
-                body.add_space(4.0);
-                body.label(
-                    RichText::new(
-                        "Считается время, пока Pilot открыт. Закреплённые, текущая и вкладки со звуком остаются; \
-                         вкладки сайта, на котором вы недавно были, — тоже.",
-                    )
-                    .size(12.0)
-                    .weak(),
-                );
-                body.add_space(10.0);
-                let y = body.cursor().top();
-                body.painter().hline(inner.x_range(), y, Stroke::new(1.0, Color32::from_gray(56)));
-                body.add_space(8.0);
-                if archive.tabs.is_empty() {
-                    body.label(RichText::new("Пока пусто.").weak());
-                } else {
-                    ScrollArea::vertical().auto_shrink([false, true]).show(&mut body, |ui| {
-                        for (index, tab) in archive.tabs.iter().enumerate() {
-                            if archive_entry(ui, tab, now, site_icons, missing_icons) {
-                                chosen = Some(index);
-                            }
-                        }
-                    });
-                }
-
-                let panel = Rect::from_min_max(pos2(left, top), pos2(left + width, body.min_rect().bottom() + padding.y));
-                let corner = egui::CornerRadius::same(12);
-                let blur = egui::Shadow { offset: [0, 8], blur: 32, spread: 0, color: Color32::from_black_alpha(140) };
-                ui.painter().set(shadow, blur.as_shape(panel, corner));
-                ui.painter().set(
-                    background,
-                    egui::epaint::RectShape::new(panel, corner, LAUNCHER_FILL, Stroke::new(1.0, Color32::from_gray(62)), egui::StrokeKind::Inside),
-                );
-                if backdrop.clicked() && !backdrop.interact_pointer_pos().is_some_and(|pos| panel.contains(pos)) {
-                    close = true;
-                }
-            });
-
+            }
+        });
         if let Some(index) = chosen {
             let url = archive.tabs[index].url.clone();
             commands.push(Command::Open { url, background: false, opener: None });
-            self.archive_open = false;
-        } else if close {
-            self.archive_open = false;
+            self.panel = None;
+        } else if escape || outside {
+            self.panel = None;
+            commands.push(Command::FocusPage);
+        }
+    }
+
+    /// Загрузки по центру окна: куда сохраняются, список (новые сверху) с ходом и действиями.
+    fn downloads_panel(&mut self, ui: &mut egui::Ui, list: &downloads::List, commands: &mut Vec<Command>) {
+        let escape = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+        let folder = downloads::current_folder();
+        let outside = center_panel(ui, "downloads", |body| {
+            body.horizontal(|ui| {
+                ui.label(RichText::new("Загрузки").size(17.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if list.items.iter().any(|item| item.state != DownloadState::Active) && ui.button("Очистить список").clicked() {
+                        commands.push(Command::ClearDownloads);
+                    }
+                    if ui.button("Открыть папку").clicked() {
+                        commands.push(Command::OpenFile(folder.clone()));
+                    }
+                });
+            });
+            note(body, &format!("Сохраняются в {} — сменить в настройках.", folder.display()));
+            body.add_space(8.0);
+            let y = body.cursor().top();
+            body.painter().hline(body.max_rect().x_range(), y, Stroke::new(1.0, Color32::from_gray(56)));
+            body.add_space(8.0);
+            if list.items.is_empty() {
+                body.label(RichText::new("Пока ничего не загружали.").weak());
+                return;
+            }
+            ScrollArea::vertical().auto_shrink([false, true]).show(body, |ui| {
+                for item in &list.items {
+                    download_row(ui, item, commands);
+                }
+            });
+        });
+        if escape || outside {
+            self.panel = None;
+            commands.push(Command::FocusPage);
+        }
+    }
+
+    /// Настройки по центру окна. Каждая меняет что-то сразу (кроме масштаба по умолчанию).
+    fn settings_panel(&mut self, ui: &mut egui::Ui, settings: &Settings, commands: &mut Vec<Command>) {
+        let escape = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+        let now = ui.input(|input| input.time);
+        if self.confirm.is_some_and(|(_, since)| now - since > CONFIRM_SECONDS) {
+            self.confirm = None;
+        }
+        let mut next = settings.clone();
+        let mut confirm = self.confirm;
+        let outside = center_panel(ui, "settings", |body| {
+            body.label(RichText::new("Настройки").size(17.0).strong());
+            body.add_space(6.0);
+            let y = body.cursor().top();
+            body.painter().hline(body.max_rect().x_range(), y, Stroke::new(1.0, Color32::from_gray(56)));
+            body.add_space(2.0);
+            ScrollArea::vertical().auto_shrink([false, true]).show(body, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+
+                section(ui, "Поиск");
+                ui.label("Поисковик в адресной строке и в панели новой вкладки:");
+                ui.horizontal_wrapped(|ui| {
+                    for search in Search::ALL {
+                        ui.selectable_value(&mut next.search, search, search.name());
+                    }
+                });
+
+                section(ui, "Запуск");
+                ui.radio_value(&mut next.restore_tabs, true, "Открывать вкладки прошлого раза");
+                ui.radio_value(&mut next.restore_tabs, false, "Только закреплённые, остальные — в архив");
+
+                section(ui, "Вкладки");
+                tidy_choice(ui, settings.tidy_hours, commands);
+
+                section(ui, "Вид");
+                ui.label("Тема сайтов:");
+                ui.horizontal_wrapped(|ui| {
+                    for (theme, label) in Theme::ALL {
+                        ui.selectable_value(&mut next.site_theme, theme, label);
+                    }
+                });
+                note(ui, "Сайты, которые умеют светлую и тёмную тему, покажут выбранную.");
+                ui.add_space(4.0);
+                ui.label("Масштаб страниц:");
+                ui.horizontal_wrapped(|ui| {
+                    for zoom in settings::ZOOMS {
+                        ui.selectable_value(&mut next.zoom, zoom, format!("{zoom}%"));
+                    }
+                });
+                note(ui, "Применится после перезапуска Pilot. Для одного сайта — Ctrl+=, Ctrl+− и Ctrl+0.");
+
+                section(ui, "Блокировщик рекламы");
+                ui.checkbox(&mut next.adblock, "Блокировать рекламу и трекеры");
+                if settings.adblock_off.is_empty() {
+                    note(ui, "Выключить на одном сайте — щит справа в верхней строке.");
+                } else {
+                    ui.label("Выключен на сайтах:");
+                    let mut keep = Vec::new();
+                    for site in &settings.adblock_off {
+                        ui.horizontal(|ui| {
+                            ui.label(site);
+                            if !ui.small_button("Включить").clicked() {
+                                keep.push(site.clone());
+                            }
+                        });
+                    }
+                    next.adblock_off = keep;
+                }
+
+                section(ui, "Загрузки");
+                let folder = downloads::current_folder();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Сохранять в");
+                    ui.label(RichText::new(folder.display().to_string()).strong());
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Изменить…").clicked() {
+                        commands.push(Command::ChooseDownloadFolder);
+                    }
+                    if ui.button("Открыть папку").clicked() {
+                        commands.push(Command::OpenFile(folder.clone()));
+                    }
+                    if !settings.download_folder.is_empty() && ui.button("Системная «Загрузки»").clicked() {
+                        next.download_folder.clear();
+                    }
+                });
+
+                section(ui, "Разрешения сайтов");
+                if settings.site_permissions.is_empty() {
+                    note(ui, "Сайты ещё не спрашивали камеру, местоположение и прочее.");
+                }
+                for (origin, kinds) in &settings.site_permissions {
+                    ui.label(RichText::new(permissions::display(origin)).strong());
+                    for (key, &allowed) in kinds {
+                        let Some(kind) = permissions::Kind::by_key(key) else {
+                            continue;
+                        };
+                        ui.horizontal(|ui| {
+                            ui.allocate_ui_with_layout(vec2(170.0, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.set_min_width(170.0);
+                                ui.add(egui::Label::new(capitalized(kind.name)).truncate());
+                            });
+                            let mut choice = allowed;
+                            ui.selectable_value(&mut choice, true, "Разрешено");
+                            ui.selectable_value(&mut choice, false, "Запрещено");
+                            if choice != allowed {
+                                commands.push(Command::SetPermission { origin: origin.clone(), kind: kind.key, allow: Some(choice) });
+                            }
+                            if ui.small_button("Забыть").on_hover_text("Спросить снова в следующий раз").clicked() {
+                                commands.push(Command::SetPermission { origin: origin.clone(), kind: kind.key, allow: None });
+                            }
+                        });
+                    }
+                }
+
+                section(ui, "Приватность");
+                ui.checkbox(&mut next.block_third_party_cookies, "Блокировать сторонние cookies");
+                note(ui, "Сайты не узнают вас на других сайтах. Редко ломает вход через чужие окна.");
+                ui.checkbox(&mut next.do_not_track, "Просить сайты не отслеживать (Do Not Track)");
+                ui.add_space(6.0);
+                for (kind, label, warning) in [
+                    (ClearData::History, "Очистить историю", "Точно очистить историю?"),
+                    (ClearData::Cache, "Очистить кэш", "Точно очистить кэш?"),
+                    (ClearData::Cookies, "Удалить cookies и данные сайтов", "Выйти со всех сайтов и удалить данные?"),
+                ] {
+                    let asking = confirm.is_some_and(|(asked, _)| asked == kind);
+                    // Второе нажатие двойного щелчка — ещё не согласие.
+                    let settled = confirm.is_some_and(|(_, since)| now - since > CONFIRM_DELAY);
+                    let text = if asking { RichText::new(warning).color(Color32::from_rgb(240, 130, 120)) } else { RichText::new(label) };
+                    if ui.button(text).clicked() {
+                        if asking && !settled {
+                        } else if asking {
+                            confirm = None;
+                            commands.push(Command::ClearData(kind));
+                        } else {
+                            confirm = Some((kind, now));
+                        }
+                    }
+                }
+                ui.add_space(8.0);
+            });
+        });
+        if confirm.is_some() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(CONFIRM_SECONDS));
+        }
+        self.confirm = confirm;
+        if next != *settings {
+            commands.push(Command::UpdateSettings(Box::new(next)));
+        }
+        if escape || outside {
+            self.panel = None;
+            self.confirm = None;
             commands.push(Command::FocusPage);
         }
     }
@@ -1759,7 +1963,7 @@ fn page_menu_items(menu: &PageMenu, page: &PageState) -> Vec<MenuItem> {
         items.push(action("Копировать", true, vec![Command::Edit(EditAction::Copy)]));
         let short: String = selection.chars().take(24).collect();
         let label = if short.len() < selection.len() { format!("Искать «{short}…»") } else { format!("Искать «{short}»") };
-        let url = format!("{SEARCH_URL}{}", percent_encode(&selection.chars().take(400).collect::<String>()));
+        let url = format!("{}{}", settings::search().query_url(), percent_encode(&selection.chars().take(400).collect::<String>()));
         items.push(action(&label, true, vec![open(&url, false)]));
         items.push(MenuItem::Separator);
     }
@@ -1824,9 +2028,194 @@ fn shield_button(ui: &mut egui::Ui, rect: Rect, shield: &ShieldView, commands: &
     });
 }
 
+/// Панель по центру окна поверх затемнения (архив, настройки): рамка с тенью по высоте
+/// содержимого. `true` — клик мимо панели.
+fn center_panel(ui: &mut egui::Ui, id: &str, add_body: impl FnOnce(&mut egui::Ui)) -> bool {
+    let full = ui.max_rect();
+    let width = LAUNCHER_WIDTH.min(full.width() - 32.0);
+    let top = full.top() + (full.height() * 0.12).max(BAR_HEIGHT + 16.0);
+    let bottom = (full.bottom() - 24.0).max(top + 160.0);
+    let left = full.center().x - width / 2.0;
+    let padding = vec2(18.0, 16.0);
+    let mut outside = false;
+    egui::Area::new(Id::unique(id))
+        .order(egui::Order::Foreground)
+        .fixed_pos(full.min)
+        .constrain(false)
+        .show(ui.ctx(), |ui| {
+            let backdrop = ui.allocate_rect(full, Sense::click());
+            ui.painter().rect_filled(full, 0, Color32::from_black_alpha(70));
+            let shadow = ui.painter().add(Shape::Noop);
+            let background = ui.painter().add(Shape::Noop);
+            let inner = Rect::from_min_max(pos2(left, top), pos2(left + width, bottom)).shrink2(padding);
+            let mut body = ui.new_child(UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
+            add_body(&mut body);
+            let panel = Rect::from_min_max(pos2(left, top), pos2(left + width, body.min_rect().bottom() + padding.y));
+            let corner = egui::CornerRadius::same(12);
+            let blur = egui::Shadow { offset: [0, 8], blur: 32, spread: 0, color: Color32::from_black_alpha(140) };
+            ui.painter().set(shadow, blur.as_shape(panel, corner));
+            ui.painter().set(
+                background,
+                egui::epaint::RectShape::new(panel, corner, LAUNCHER_FILL, Stroke::new(1.0, Color32::from_gray(62)), egui::StrokeKind::Inside),
+            );
+            outside = backdrop.clicked() && !backdrop.interact_pointer_pos().is_some_and(|pos| panel.contains(pos));
+        });
+    outside
+}
+
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(12.0);
+    ui.label(RichText::new(title).size(14.5).strong());
+}
+
+fn note(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).size(12.0).weak());
+}
+
+/// Срок очистки вкладок: в архиве и в настройках.
+fn tidy_choice(ui: &mut egui::Ui, tidy_hours: u32, commands: &mut Vec<Command>) {
+    ui.label("Убирать в архив вкладки, которые не открывали:");
+    ui.horizontal_wrapped(|ui| {
+        for (hours, label) in tidy::CHOICES {
+            if ui.selectable_label(tidy_hours == hours, label).clicked() && tidy_hours != hours {
+                commands.push(Command::SetTidyHours(hours));
+            }
+        }
+    });
+    note(
+        ui,
+        "Считается время, пока Pilot открыт. Закреплённые, текущая и вкладки со звуком остаются; \
+         вкладки сайта, на котором вы недавно были, — тоже.",
+    );
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// Вопрос страницы о разрешении: карточка под адресом в верхней строке, как у Chrome.
+/// «Разрешить», «Запретить» запоминаются для сайта; крестик — закрыть, спросят снова.
+fn ask_card(ui: &mut egui::Ui, ask: &Ask, commands: &mut Vec<Command>) -> Rect {
+    const WIDTH: f32 = 360.0;
+    let full = ui.max_rect();
+    let at = pos2(full.center().x - WIDTH / 2.0, full.top() + BAR_HEIGHT + 6.0);
+    let area = egui::Area::new(Id::unique("permission-ask")).order(egui::Order::Foreground).fixed_pos(at).show(ui.ctx(), |ui| {
+        egui::Frame::popup(ui.style()).fill(LAUNCHER_FILL).corner_radius(10).inner_margin(14).show(ui, |ui| {
+            ui.set_width(WIDTH - 28.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(permissions::display(&ask.origin)).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new("✕").frame(false)).on_hover_text("Спросить в следующий раз").clicked() {
+                        commands.push(Command::AnswerPermission(ask.id, None));
+                    }
+                });
+            });
+            ui.label(format!("просит доступ: {}", ask.what()));
+            ui.add_space(6.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(egui::Button::new(RichText::new("Разрешить").strong()).min_size(vec2(96.0, 26.0))).clicked() {
+                    commands.push(Command::AnswerPermission(ask.id, Some(true)));
+                }
+                if ui.add(egui::Button::new("Запретить").min_size(vec2(96.0, 26.0))).clicked() {
+                    commands.push(Command::AnswerPermission(ask.id, Some(false)));
+                }
+            });
+        });
+    });
+    area.response.rect
+}
+
+/// Строка загрузки: имя, состояние, полоса хода; щелчок по готовой — открыть файл.
+fn download_row(ui: &mut egui::Ui, item: &downloads::Download, commands: &mut Vec<Command>) {
+    ui.horizontal(|ui| {
+        ui.set_min_height(44.0);
+        let (icon, _) = ui.allocate_exact_size(Vec2::splat(ICON_SIZE + 8.0), Sense::hover());
+        let color = if item.state == DownloadState::Done { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
+        paint_icon(ui, icon.center(), Icon::Download, color);
+        let actions = 190.0;
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width() - actions);
+            let name = ui.add(egui::Label::new(RichText::new(item.name()).color(color)).truncate().sense(Sense::click()));
+            if item.state == DownloadState::Done && name.on_hover_text(item.path.display().to_string()).clicked() {
+                commands.push(Command::OpenFile(item.path.clone()));
+            }
+            ui.label(RichText::new(item.status()).size(12.0).weak());
+            if item.state == DownloadState::Active {
+                let bar = egui::ProgressBar::new(item.progress().unwrap_or(0.0)).desired_height(3.0).animate(item.progress().is_none());
+                ui.add(bar);
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match item.state {
+            DownloadState::Active => {
+                if ui.button("Отменить").clicked() {
+                    commands.push(Command::CancelDownload(item.id));
+                }
+            }
+            DownloadState::Done => {
+                if ui.button("В папке").clicked() {
+                    commands.push(Command::ShowFile(item.path.clone()));
+                }
+                if ui.button("Открыть").clicked() {
+                    commands.push(Command::OpenFile(item.path.clone()));
+                }
+            }
+            DownloadState::Canceled | DownloadState::Failed => {}
+        });
+    });
+}
+
+/// Общий ход идущих загрузок для кнопки; `NAN` — у какой-то размер неизвестен.
+fn downloads_progress(list: &downloads::List) -> Option<f32> {
+    let (mut received, mut total, mut unknown, mut any) = (0i64, 0i64, false, false);
+    for item in list.active() {
+        any = true;
+        unknown |= item.total <= 0;
+        received += item.received;
+        total += item.total.max(0);
+    }
+    any.then(|| if unknown || total == 0 { f32::NAN } else { (received as f32 / total as f32).clamp(0.0, 1.0) })
+}
+
+/// Кнопка загрузок между архивом и настройками; пока идут — дуга хода вокруг.
+fn downloads_button(ui: &mut egui::Ui, open: bool, progress: Option<f32>) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(TAB_HEIGHT), Sense::click());
+    if open || response.hovered() {
+        ui.painter().rect_filled(rect, 8.0, TAB_HOVERED);
+    }
+    let active = progress.is_some();
+    let color = if active { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
+    paint_icon(ui, rect.center(), Icon::Download, color);
+    if let Some(progress) = progress {
+        let radius = TAB_HEIGHT / 2.0 - 3.0;
+        let (start, sweep) = if progress.is_nan() {
+            // Размер неизвестен: дуга бежит по кругу.
+            let time = ui.input(|input| input.time) as f32;
+            (time * TAU, 0.25 * TAU)
+        } else {
+            (-TAU / 4.0, progress * TAU)
+        };
+        let points: Vec<Pos2> = (0..=32).map(|step| rect.center() + radius * Vec2::angled(start + sweep * step as f32 / 32.0)).collect();
+        ui.painter().circle_stroke(rect.center(), radius, Stroke::new(2.0, Color32::from_gray(56)));
+        ui.painter().add(Shape::line(points, Stroke::new(2.0, Color32::from_rgb(90, 160, 250))));
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(if progress.is_nan() { 16 } else { 250 }));
+    }
+    response.on_hover_text("Загрузки").clicked()
+}
+
+/// Шестерёнка справа от архива: окно настроек.
+fn settings_button(ui: &mut egui::Ui, open: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(TAB_HEIGHT), Sense::click());
+    if open || response.hovered() {
+        ui.painter().rect_filled(rect, 8.0, TAB_HOVERED);
+    }
+    paint_icon(ui, rect.center(), Icon::Gear, ui.visuals().weak_text_color());
+    response.on_hover_text("Настройки (Ctrl+,)").clicked()
+}
+
 /// Кнопка архива внизу сайдбара: коробка и сколько в ней вкладок.
-fn archive_row(ui: &mut egui::Ui, open: bool, count: usize) -> bool {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), TAB_HEIGHT), Sense::click());
+fn archive_row(ui: &mut egui::Ui, open: bool, count: usize, width: f32) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, TAB_HEIGHT), Sense::click());
     if open || response.hovered() {
         ui.painter().rect_filled(rect, 8.0, TAB_HOVERED);
     }
@@ -1964,12 +2353,12 @@ fn suggestions(query: &str, view: &TabsView, history: &History, archive: &Archiv
     let search = |text: &str| Suggestion {
         glyph: Glyph::Icon(Icon::Search),
         title: text.to_owned(),
-        detail: "Поиск DuckDuckGo".to_owned(),
-        command: open(format!("{SEARCH_URL}{}", percent_encode(text))),
+        detail: format!("Поиск {}", settings::search().name()),
+        command: open(format!("{}{}", settings::search().query_url(), percent_encode(text))),
     };
     match resolve_input(text) {
         None => return items,
-        Some(url) if url.starts_with(SEARCH_URL) => items.push(search(text)),
+        Some(url) if url.starts_with(settings::search().query_url()) => items.push(search(text)),
         Some(url) => {
             items.push(Suggestion { glyph: Glyph::Icon(Icon::Forward), title: url.clone(), detail: "Открыть".to_owned(), command: open(url) });
             items.push(search(text));
@@ -2016,6 +2405,15 @@ enum Icon {
     History,
     Archive,
     Shield,
+    Gear,
+    Download,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Panel {
+    Archive,
+    Downloads,
+    Settings,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2153,6 +2551,24 @@ fn paint_icon(ui: &egui::Ui, c: Pos2, icon: Icon, color: Color32) {
             painter.rect_stroke(Rect::from_center_size(c + vec2(0.0, 2.0), vec2(11.0, 8.0)), 1.0, thin, egui::StrokeKind::Middle);
             painter.line_segment([c + vec2(-2.0, 0.5), c + vec2(2.0, 0.5)], thin);
         }
+        Icon::Download => {
+            // Стрелка вниз в лоток.
+            let thin = Stroke::new(1.5, color);
+            painter.line_segment([c + vec2(0.0, -6.5), c + vec2(0.0, 2.5)], thin);
+            painter.line_segment([c + vec2(-3.5, -1.0), c + vec2(0.0, 2.5)], thin);
+            painter.line_segment([c + vec2(3.5, -1.0), c + vec2(0.0, 2.5)], thin);
+            painter.add(Shape::line(vec![c + vec2(-6.0, 3.0), c + vec2(-6.0, 6.0), c + vec2(6.0, 6.0), c + vec2(6.0, 3.0)], thin));
+        }
+        Icon::Gear => {
+            // Восемь зубцов вокруг кольца.
+            let thin = Stroke::new(1.4, color);
+            painter.circle_stroke(c, 4.6, thin);
+            painter.circle_stroke(c, 1.8, thin);
+            for tooth in 0..8 {
+                let along = Vec2::angled(tooth as f32 * TAU / 8.0);
+                painter.line_segment([c + along * 4.6, c + along * 7.0], Stroke::new(2.2, color));
+            }
+        }
         Icon::Search => {
             let lens = c + vec2(-1.5, -1.5);
             painter.circle_stroke(lens, 4.5, stroke);
@@ -2180,7 +2596,7 @@ pub fn resolve_input(input: &str) -> Option<String> {
             return Some(format!("{scheme}://{text}"));
         }
     }
-    Some(format!("{SEARCH_URL}{}", percent_encode(text)))
+    Some(format!("{}{}", settings::search().query_url(), percent_encode(text)))
 }
 
 fn scheme_for_host(text: &str) -> Option<&'static str> {

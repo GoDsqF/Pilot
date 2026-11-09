@@ -240,6 +240,22 @@ pub fn scriptlet_messages(old: Option<&str>, source: Option<&str>) -> Vec<String
     messages
 }
 
+/// Сообщение DevTools без ответа, который нам нужен (номера — из счёта скриптлетов).
+pub fn devtools_command(method: &str, params: serde_json::Value) -> String {
+    message(NEXT_SCRIPTLET.fetch_add(1, std::sync::atomic::Ordering::Relaxed), method, params)
+}
+
+/// Тема для `prefers-color-scheme` страницы; «как в системе» — снять подмену.
+pub fn color_scheme_message(theme: super::settings::Theme) -> String {
+    use super::settings::Theme;
+    let value = match theme {
+        Theme::System => "",
+        Theme::Light => "light",
+        Theme::Dark => "dark",
+    };
+    devtools_command("Emulation.setEmulatedMedia", serde_json::json!({ "features": [{ "name": "prefers-color-scheme", "value": value }] }))
+}
+
 /// Выполнить выражение в мире скрипта замера вкладки (стили блокировщика).
 pub fn evaluate(tab: TabId, expression: &str) -> Option<String> {
     let params = serde_json::json!({ "expression": expression, "contextId": context(tab)? });

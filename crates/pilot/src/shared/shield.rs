@@ -490,8 +490,10 @@ fn off_for(page_url: &str) -> bool {
 }
 
 /// Запрос страницы: блокировать? `page_url` — адрес вкладки, `frame_url` — документа, который
-/// просит (для своих и чужих сайтов в правилах). Сетевой поток CEF.
-pub fn check(url: &str, page_url: &str, frame_url: &str, resource: ResourceType) -> bool {
+/// просит (для своих и чужих сайтов в правилах), `method` — GET, POST… (правила `method=`).
+/// Сетевой поток CEF. Заблокированное у самого сайта и его данные (не картинки и скрипты
+/// рекламных серверов) — в журнал: так видно, что блокировщик сломал на странице.
+pub fn check(url: &str, page_url: &str, frame_url: &str, resource: ResourceType, method: &str) -> bool {
     let Some(kind) = kind(resource) else {
         return false;
     };
@@ -502,7 +504,15 @@ pub fn check(url: &str, page_url: &str, frame_url: &str, resource: ResourceType)
         return false;
     };
     let source = if kind == "sub_frame" || !frame_url.starts_with("http") { page_url } else { frame_url };
-    adblock::request::Request::new(url, source, kind, "get").is_ok_and(|request| rules.check_network_request(&request).should_block())
+    let method = if method.is_empty() { "get" } else { method };
+    let Ok(request) = adblock::request::Request::new(url, source, kind, method) else {
+        return false;
+    };
+    let block = rules.check_network_request(&request).should_block();
+    if block && (!request.is_third_party || matches!(kind, "xmlhttprequest" | "media" | "websocket" | "other")) {
+        crate::log!("adblock: blocked {method} {kind} {}", url.chars().take(160).collect::<String>());
+    }
+    block
 }
 
 pub fn note_blocked(tab: TabId) {
@@ -642,6 +652,27 @@ mod tests {
         }
     }
 
+    /// Какие правила режут запросы: списки из `PILOT_ADBLOCK_SHIELD`, запросы из `PILOT_ADBLOCK_URLS`
+    /// (строки `метод тип адрес`, страница — `PILOT_ADBLOCK_URL`).
+    #[test]
+    #[ignore]
+    fn eval_urls() {
+        let dir = PathBuf::from(std::env::var("PILOT_ADBLOCK_SHIELD").unwrap());
+        let page = std::env::var("PILOT_ADBLOCK_URL").unwrap();
+        let mut set = FilterSet::new(true);
+        for (file, _) in LISTS {
+            set.add_filter_list(fs::read_to_string(dir.join(file)).unwrap(), options(file));
+        }
+        let rules = Rules::new_with_filter_set(set);
+        for line in fs::read_to_string(std::env::var("PILOT_ADBLOCK_URLS").unwrap()).unwrap().lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(method), Some(kind), Some(url)) = (parts.next(), parts.next(), parts.next()) else { continue };
+            let request = adblock::request::Request::new(url, &page, kind, method).unwrap();
+            let result = rules.check_network_request(&request);
+            println!("{} {method} {kind} {url}\n    filter={:?} exception={:?} redirect={:?}", if result.should_block() { "BLOCK" } else { "ok   " }, result.filter, result.exception, result.redirect);
+        }
+    }
+
     #[test]
     fn rules_block_and_hide() {
         let mut set = FilterSet::new(false);
@@ -649,17 +680,17 @@ mod tests {
         install(Rules::new_with_filter_set(set));
         configure(true, &[]);
         let script = ResourceType::from(sys::cef_resource_type_t::RT_SCRIPT);
-        assert!(check("https://ads.example/x.js", "https://news.io/", "https://news.io/", script));
-        assert!(!check("https://ads.example/ok.js", "https://news.io/", "https://news.io/", script));
-        assert!(!check("https://cdn.io/x.js", "https://news.io/", "https://news.io/", script));
+        assert!(check("https://ads.example/x.js", "https://news.io/", "https://news.io/", script, "GET"));
+        assert!(!check("https://ads.example/ok.js", "https://news.io/", "https://news.io/", script, "GET"));
+        assert!(!check("https://cdn.io/x.js", "https://news.io/", "https://news.io/", script, "GET"));
         let main = ResourceType::from(sys::cef_resource_type_t::RT_MAIN_FRAME);
-        assert!(!check("https://ads.example/", "https://ads.example/", "", main), "pages the person opens");
+        assert!(!check("https://ads.example/", "https://ads.example/", "", main, "GET"), "pages the person opens");
         let page = cosmetic("https://www.news.io/a").unwrap();
         assert_eq!(page.css, ".promo{display:none!important}\n");
         let generic = generic_css(&["ad-banner".to_owned(), "text".to_owned()], &[], &page.generic.unwrap());
         assert_eq!(generic, ".ad-banner{display:none!important}\n");
         configure(true, &["news.io".to_owned()]);
-        assert!(!check("https://ads.example/x.js", "https://news.io/", "https://news.io/", script), "site turned off");
+        assert!(!check("https://ads.example/x.js", "https://news.io/", "https://news.io/", script, "GET"), "site turned off");
         assert!(cosmetic("https://news.io/").is_none());
         configure(true, &[]);
     }

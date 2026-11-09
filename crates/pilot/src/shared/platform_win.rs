@@ -359,3 +359,78 @@ pub fn key_message(msg: *const core::ffi::c_void) -> Option<KeyMessage> {
 pub fn translate_message(msg: *const core::ffi::c_void) {
     unsafe { TranslateMessage(msg as *const MSG) };
 }
+
+/// Системная папка «Загрузки» (её можно перенести — спрашиваем Windows, а не собираем путь).
+pub fn downloads_dir() -> PathBuf {
+    use windows::Win32::UI::Shell::{FOLDERID_Downloads, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    unsafe {
+        match SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None) {
+            Ok(path) => {
+                let dir = PathBuf::from(String::from_utf16_lossy(path.as_wide()));
+                windows::Win32::System::Com::CoTaskMemFree(Some(path.0 as *const _));
+                dir
+            }
+            Err(_) => std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default().join("Downloads"),
+        }
+    }
+}
+
+/// Открыть файл программой по умолчанию (как двойной щелчок в Проводнике).
+pub fn open_path(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let wide = |text: &std::ffi::OsStr| text.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let file = wide(path.as_os_str());
+    let verb = wide(std::ffi::OsStr::new("open"));
+    unsafe {
+        ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+    }
+}
+
+/// Проводник с выделенным файлом; файла нет — его папка.
+pub fn show_in_folder(path: &Path) {
+    use std::os::windows::process::CommandExt;
+    let mut explorer = std::process::Command::new("explorer.exe");
+    if path.exists() {
+        explorer.raw_arg(format!("/select,\"{}\"", path.display()));
+    } else if let Some(dir) = path.parent() {
+        explorer.arg(dir);
+    }
+    let _ = explorer.spawn();
+}
+
+/// Окно выбора папки Windows поверх `window` (своим потоком: страницы не замирают). Ответ —
+/// в `done`, из того потока; `None` — отменили.
+pub fn pick_folder(window: &Window, title: &str, start: &Path, done: impl FnOnce(Option<PathBuf>) + Send + 'static) {
+    let owner = hwnd(window) as isize;
+    let title = title.to_owned();
+    let start = start.to_owned();
+    std::thread::spawn(move || done(pick_folder_now(owner, &title, &start)));
+}
+
+fn pick_folder_now(owner: isize, title: &str, start: &Path) -> Option<PathBuf> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize};
+    use windows::Win32::UI::Shell::{
+        FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    };
+    use windows::core::HSTRING;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let result = (|| -> windows::core::Result<PathBuf> {
+            let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
+            dialog.SetTitle(&HSTRING::from(title))?;
+            if let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(start.as_os_str()), None) {
+                let _ = dialog.SetFolder(&folder);
+            }
+            dialog.Show(Some(HWND(owner as *mut _)))?;
+            let path = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let chosen = PathBuf::from(String::from_utf16_lossy(path.as_wide()));
+            CoTaskMemFree(Some(path.0 as *const _));
+            Ok(chosen)
+        })();
+        CoUninitialize();
+        result.ok()
+    }
+}

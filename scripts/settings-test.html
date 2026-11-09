@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>settings</title>
+<style>
+  body { font: 20px sans-serif; background: #fff; color: #000; }
+  @media (prefers-color-scheme: dark) { body { background: #222; color: #eee; } }
+</style>
+<p id="out"></p>
+<script>
+  function show() {
+    const theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    const text = `theme=${theme} dnt=${navigator.doNotTrack} dpr=${devicePixelRatio.toFixed(3)} ls=${localStorage.getItem('k')} ck=${document.cookie || '-'}`;
+    document.title = text;
+    document.getElementById('out').textContent = text;
+  }
+  show();
+  localStorage.setItem('k', '1');
+  document.cookie = 'c=1; max-age=86400';
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', show);
+</script>

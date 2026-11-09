@@ -1,7 +1,7 @@
 //! Окно приложения: цикл событий winit, насос CEF, отрисовка и ввод для страницы.
 
 use super::dnd::{self, Dnd};
-use super::engine::{self, AppEvent, Command, Engine, TabId};
+use super::engine::{self, AppEvent, ClearData, Command, Engine, TabId};
 use super::favicons::Favicons;
 use super::gfx::{Gfx, PageSlot};
 use super::gpu::Gpu;
@@ -9,13 +9,16 @@ use super::history::History;
 use super::osr::{self, Keyboard};
 use super::platform;
 use super::session::Store;
-use super::settings::Settings;
+use super::downloads;
+use super::permissions;
+use super::settings::{self, Settings, Theme};
 use super::shield;
 use super::tidy::{self, Archive, Clock};
 use super::ui::{BACKGROUND, SIDEBAR_WIDTH, FlipBlock, FlipLayers, PageFit, PageGeometry, PageLayers, ShieldView, Sidebar, Tuning, VideoZoom, WindowFrame, ZoomLayers, resolve_input};
 use super::video::{self, Layout, VideoRect};
 use cef::{
-    CefString, CompositionUnderline, ImplBrowser as _, ImplBrowserHost as _, MouseButtonType, MouseEvent,
+    CefString, CompositionUnderline, ImplBrowser as _, ImplBrowserHost as _, ImplCookieManager as _, ImplDictionaryValue as _,
+    ImplPreferenceManager as _, ImplRequestContext as _, ImplValue as _, MouseButtonType, MouseEvent,
     PaintElementType, Range, do_message_loop_work,
 };
 use std::collections::{HashMap, HashSet};
@@ -557,6 +560,12 @@ pub struct Shell {
     archive_store: Store<Archive>,
     settings: Settings,
     settings_store: Store<Settings>,
+    /// Настройки профиля Chromium ещё не записаны: ждём первую страницу (`apply_prefs`).
+    prefs_pending: bool,
+    downloads: downloads::List,
+    downloads_store: Store<downloads::List>,
+    /// Вопросы страниц о разрешениях, по порядку; показывается первый у активной вкладки.
+    asks: Vec<permissions::Ask>,
     tidy_at: Instant,
     /// Вкладки со звуком и с камерой/микрофоном: их не убираем.
     sounding: HashSet<TabId>,
@@ -591,6 +600,7 @@ impl Shell {
         session: Store,
         archive_store: Store<Archive>,
         settings_store: Store<Settings>,
+        downloads_store: Store<downloads::List>,
         favicons: Favicons,
         history: History,
         gpu: Gpu,
@@ -634,6 +644,10 @@ impl Shell {
             archive_store,
             settings: Settings::default(),
             settings_store,
+            prefs_pending: true,
+            asks: Vec::new(),
+            downloads: downloads::List::default(),
+            downloads_store,
             tidy_at: Instant::now() + tidy::tick(),
             sounding: HashSet::new(),
             capturing: HashSet::new(),
@@ -1029,8 +1043,24 @@ impl Shell {
         self.sites = std::mem::take(&mut session.sites);
         self.settings = self.settings_store.load();
         shield::configure(self.settings.adblock, &self.settings.adblock_off);
+        permissions::configure(&self.settings.site_permissions);
+        downloads::set_folder(std::path::Path::new(&self.settings.download_folder));
+        self.downloads = self.downloads_store.load();
+        self.downloads.after_restart();
+        self.apply_browser_settings(None);
         self.archive = self.archive_store.load();
         self.archive.prune(tidy::unix_now());
+        if !self.settings.restore_tabs {
+            // Чистый лист: остаются закреплённые, остальное не пропадает — оно в архиве.
+            let at = tidy::unix_now();
+            for tab in session.tabs.iter().filter(|tab| tab.pin.is_none()) {
+                if engine::is_web_url(&tab.url) {
+                    self.archive.add(&tab.url, &tab.title, at);
+                }
+            }
+            session.tabs.retain(|tab| tab.pin.is_some());
+            session.active = None;
+        }
         // Первая проверка вскоре после старта: вкладки могли устареть ещё в прошлый раз.
         self.tidy_at = Instant::now() + tidy::FIRST_TICK;
         self.sidebar.set_collapsed(session.sidebar_collapsed);
@@ -1074,6 +1104,7 @@ impl Shell {
         }
         let _ = self.archive_store.save(&self.archive);
         let _ = self.settings_store.save(&self.settings);
+        let _ = self.downloads_store.save(&self.downloads);
     }
 
     fn copy(&mut self, text: String, note: &str) {
@@ -1082,6 +1113,196 @@ impl Shell {
             self.sidebar.toast(note);
             gfx.window().request_redraw();
         }
+    }
+
+    /// Настройки для страниц. Поисковик — сразу; тема сайтов — каждой вкладке через DevTools
+    /// (`ColorVariant` CEF до страниц без окна не доходит); сторонние cookies, «не отслеживать»,
+    /// масштаб — в настройки профиля Chromium, когда он готов (`prefs_pending`, первая страница).
+    /// `old` — прежние: меняем только изменившееся; `None` — всё.
+    fn apply_browser_settings(&mut self, old: Option<&Settings>) {
+        settings::set_search(self.settings.search);
+        if old.is_some_and(|old| old.site_theme != self.settings.site_theme) {
+            for (tab, _) in self.engine.browsers() {
+                self.send_dev_tools_all(tab, [video::color_scheme_message(self.settings.site_theme)]);
+            }
+        }
+        if !self.prefs_pending {
+            self.prefs_pending = !self.apply_prefs(old);
+        }
+    }
+
+    /// `false` — профиль Chromium ещё не готов (нет ни одной страницы), повторить позже.
+    fn apply_prefs(&self, old: Option<&Settings>) -> bool {
+        let new = &self.settings;
+        // Контекст живой страницы: у общего (`request_context_get_global_context`) до первой
+        // страницы профиль не поднят, запись молча не проходит.
+        let Some(context) = self.engine.browsers().into_iter().find_map(|(_, browser)| browser.host()?.request_context()) else {
+            return false;
+        };
+        let changed = |field: fn(&Settings) -> u32| old.is_none_or(|old| field(old) != field(new));
+        let pref = |name: &str, set: &dyn Fn(&cef::Value)| {
+            let Some(mut value) = cef::value_create() else {
+                return;
+            };
+            set(&value);
+            // Не пустая: пустую `CefString` cef-rs передаёт нулевым указателем, и CEF сразу
+            // отвечает отказом (`error` — обязательный параметр).
+            let mut error = CefString::from(" ");
+            if context.set_preference(Some(&CefString::from(name)), Some(&mut value), Some(&mut error)) == 0 {
+                crate::log!("settings: {name}: {error}");
+            }
+        };
+        if changed(|s| u32::from(s.block_third_party_cookies)) {
+            // 1 — kBlockThirdParty, 0 — kOff (`content_settings::CookieControlsMode`).
+            pref("profile.cookie_controls_mode", &|value| {
+                value.set_int(i32::from(new.block_third_party_cookies));
+            });
+        }
+        if changed(|s| u32::from(s.do_not_track)) {
+            pref("enable_do_not_track", &|value| {
+                value.set_bool(i32::from(new.do_not_track));
+            });
+        }
+        if changed(|s| s.zoom) {
+            // Масштаб по умолчанию основного хранилища (ключ "x" — `ChromeZoomLevelPrefs::GetPartitionKey`
+            // для пустого пути). Chromium читает его при запуске: на ходу не применить без своего патча.
+            if let Some(levels) = cef::dictionary_value_create() {
+                levels.set_double(Some(&CefString::from("x")), settings::zoom_level(new.zoom));
+                pref("partition.default_zoom_level", &|value| {
+                    value.set_dictionary(Some(&mut levels.clone()));
+                });
+            }
+        }
+        true
+    }
+
+    fn update_settings(&mut self, new: Settings) {
+        let old = std::mem::replace(&mut self.settings, new);
+        self.apply_browser_settings(Some(&old));
+        downloads::set_folder(std::path::Path::new(&self.settings.download_folder));
+        if old.adblock != self.settings.adblock || old.adblock_off != self.settings.adblock_off {
+            self.adblock_changed();
+        }
+        self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
+        self.request_redraw();
+    }
+
+    /// Ответ человека: странице и в настройки; такие же вопросы того же сайта — тем же ответом.
+    fn answer_permission(&mut self, id: u64, allow: Option<bool>) {
+        let Some(index) = self.asks.iter().position(|ask| ask.id == id) else {
+            return;
+        };
+        let ask = self.asks.remove(index);
+        self.engine.answer(id, allow);
+        if let Some(allow) = allow {
+            permissions::remember(&mut self.settings.site_permissions, &ask.origin, &ask.kinds, allow);
+            permissions::configure(&self.settings.site_permissions);
+            self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
+            let (settled, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.asks)
+                .into_iter()
+                .partition(|other| other.origin == ask.origin && permissions::decided(&other.origin, &other.kinds).is_some());
+            self.asks = waiting;
+            for other in settled {
+                self.engine.answer(other.id, permissions::decided(&other.origin, &other.kinds));
+            }
+        }
+        self.show_ask();
+        self.focus_page();
+    }
+
+    /// Решение в настройках: у себя и в хранилище Chromium (иначе он ответит по-старому сам).
+    fn set_permission(&mut self, origin: &str, key: &str, allow: Option<bool>) {
+        let Some(kind) = permissions::Kind::by_key(key) else {
+            return;
+        };
+        match allow {
+            Some(allow) => permissions::remember(&mut self.settings.site_permissions, origin, &[*kind], allow),
+            None => {
+                if let Some(site) = self.settings.site_permissions.get_mut(origin) {
+                    site.remove(key);
+                    if site.is_empty() {
+                        self.settings.site_permissions.remove(origin);
+                    }
+                }
+            }
+        }
+        permissions::configure(&self.settings.site_permissions);
+        if let Some(content) = kind.content_type() {
+            let context = self.engine.browsers().into_iter().find_map(|(_, browser)| browser.host()?.request_context());
+            if let Some(context) = context {
+                let url = CefString::from(format!("{origin}/").as_str());
+                let value = match allow {
+                    Some(true) => cef::ContentSettingValues::ALLOW,
+                    Some(false) => cef::ContentSettingValues::BLOCK,
+                    None => cef::ContentSettingValues::DEFAULT,
+                };
+                context.set_content_setting(Some(&url), Some(&url), content, value);
+            }
+        }
+        self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
+        self.request_redraw();
+    }
+
+    /// Вопрос активной вкладки — в интерфейс (во весь экран не показываем: ждёт выхода).
+    fn show_ask(&mut self) {
+        let active = self.engine.active();
+        let ask = self.asks.iter().find(|ask| Some(ask.tab) == active).cloned();
+        self.sidebar.set_ask(ask);
+        self.request_redraw();
+    }
+
+    /// Вкладка ушла на другой адрес или закрыта: её вопросы остаются без ответа.
+    fn drop_asks(&mut self, keep: impl Fn(&permissions::Ask) -> bool) {
+        let (kept, dropped): (Vec<_>, Vec<_>) = std::mem::take(&mut self.asks).into_iter().partition(|ask| keep(ask));
+        self.asks = kept;
+        if !dropped.is_empty() {
+            for ask in dropped {
+                self.engine.answer(ask.id, None);
+            }
+            self.show_ask();
+        }
+    }
+
+    fn clear_data(&mut self, kind: ClearData) {
+        match kind {
+            ClearData::History => {
+                self.history.clear();
+                self.history.save();
+                self.sidebar.toast("История очищена");
+            }
+            ClearData::Cache => {
+                if let Some(context) = cef::request_context_get_global_context() {
+                    context.clear_http_cache(None);
+                }
+                self.sidebar.toast("Кэш очищен");
+            }
+            ClearData::Cookies => {
+                if let Some(cookies) = cef::cookie_manager_get_global_manager(None) {
+                    cookies.delete_cookies(None, None, None);
+                }
+                // Хранилища сайтов (localStorage, IndexedDB, Service Worker…) Chromium стирает по
+                // источникам: известные нам — из истории и открытых вкладок.
+                let view = self.engine.view();
+                let mut hosts: Vec<String> = self.history.hosts().into_iter().map(str::to_owned).collect();
+                hosts.extend(view.tabs.iter().map(|tab| super::history::host(&tab.page.url).to_owned()));
+                hosts.sort_unstable();
+                hosts.dedup();
+                let messages = hosts.iter().filter(|host| !host.is_empty()).flat_map(|host| {
+                    ["https", "http"].map(|scheme| {
+                        video::devtools_command(
+                            "Storage.clearDataForOrigin",
+                            serde_json::json!({ "origin": format!("{scheme}://{host}"), "storageTypes": "all" }),
+                        )
+                    })
+                });
+                let messages: Vec<String> = messages.collect();
+                if let Some(tab) = view.active.or_else(|| view.tabs.iter().find(|tab| !tab.sleeping).map(|tab| tab.id)) {
+                    self.send_dev_tools_all(tab, messages);
+                }
+                self.sidebar.toast("Cookies и данные сайтов удалены");
+            }
+        }
+        self.request_redraw();
     }
 
     /// Блокировщик включили или выключили: страница грузится заново, уже с новыми правилами.
@@ -1241,6 +1462,42 @@ impl Shell {
                 self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
                 self.request_redraw();
             }
+            Command::OpenSettings => {
+                if self.fullscreen.is_some() {
+                    self.exit_fullscreen(true);
+                }
+                self.sidebar.open_settings();
+                self.focus_shell();
+                self.request_redraw();
+            }
+            Command::UpdateSettings(new) => self.update_settings(*new),
+            Command::AnswerPermission(id, allow) => self.answer_permission(id, allow),
+            Command::OpenDownloads => {
+                self.sidebar.open_downloads();
+                self.focus_shell();
+                self.request_redraw();
+            }
+            Command::CancelDownload(id) => engine::cancel_download(id),
+            Command::OpenFile(path) => platform::open_path(&path),
+            Command::ShowFile(path) => platform::show_in_folder(&path),
+            Command::ClearDownloads => {
+                self.downloads.clear_finished();
+                self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
+                self.request_redraw();
+            }
+            Command::ChooseDownloadFolder => {
+                if let Some(gfx) = &self.gfx {
+                    crate::log!("downloads: folder dialog");
+                    let proxy = self.proxy.clone();
+                    platform::pick_folder(gfx.window(), "Папка загрузок", &downloads::current_folder(), move |chosen| {
+                        if let Some(path) = chosen {
+                            let _ = proxy.send_event(AppEvent::DownloadFolder(path));
+                        }
+                    });
+                }
+            }
+            Command::SetPermission { origin, kind, allow } => self.set_permission(&origin, kind, allow),
+            Command::ClearData(kind) => self.clear_data(kind),
             Command::CopyUrl => {
                 let url = self.engine.view().active_page().map(|page| page.url.clone()).unwrap_or_default();
                 if !url.is_empty() {
@@ -1340,6 +1597,9 @@ impl Shell {
         self.capturing.retain(|id| placed.contains_key(id));
         self.cosmetic.retain(|id, _| placed.contains_key(id));
         self.scriptlets.retain(|id, _| placed.contains_key(id));
+        let alive: HashSet<TabId> = self.engine.view().tabs.iter().map(|tab| tab.id).collect();
+        self.drop_asks(|ask| alive.contains(&ask.tab));
+        self.show_ask();
         self.touch();
         self.record_history();
         self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
@@ -1575,13 +1835,14 @@ impl Shell {
         let sidebar = &mut self.sidebar;
         let history = &self.history;
         let archive = &self.archive;
-        let tidy_hours = self.settings.tidy_hours;
+        let settings = &self.settings;
+        let downloads = &self.downloads;
         let empty_hint = self.started;
         let mut commands = Vec::new();
         let mut geometry = None;
         gfx.run(
             |ui| {
-                geometry = Some(sidebar.show(ui, &view, history, archive, tidy_hours, empty_hint, &layers, &mut commands));
+                geometry = Some(sidebar.show(ui, &view, history, archive, settings, downloads, empty_hint, &layers, &mut commands));
             },
             page_ime,
         );
@@ -2087,12 +2348,55 @@ impl ApplicationHandler<AppEvent> for Shell {
             }
             AppEvent::DevTools(tab, messages) => self.send_dev_tools_all(tab, messages),
             AppEvent::World(tab) => self.apply_cosmetic(tab),
+            AppEvent::Download(download) => {
+                // Подсказка — на смене состояния: началась, закончилась.
+                let note = match (self.downloads.state_of(download.id), download.state) {
+                    (None, downloads::State::Active) => Some("Загружается"),
+                    (None | Some(downloads::State::Active), downloads::State::Done) => Some("Загружено"),
+                    (None | Some(downloads::State::Active), downloads::State::Failed) => Some("Не загрузилось"),
+                    _ => None,
+                };
+                if let Some(note) = note {
+                    crate::log!("download: {note} {} ({})", download.path.display(), download.status());
+                    self.sidebar.toast(&format!("{note}: {}", download.name()));
+                }
+                let finished = download.state != downloads::State::Active;
+                self.downloads.update(download);
+                if finished {
+                    self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
+                }
+                self.request_redraw();
+            }
+            AppEvent::DownloadFolder(path) => {
+                self.settings.download_folder = path.to_string_lossy().into_owned();
+                downloads::set_folder(&path);
+                self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
+                self.request_redraw();
+            }
+            AppEvent::Permission(ask) => {
+                // Пока вопрос ждал в очереди, на него мог появиться ответ.
+                match permissions::decided(&ask.origin, &ask.kinds) {
+                    Some(allow) => self.engine.answer(ask.id, Some(allow)),
+                    None => {
+                        self.asks.push(ask);
+                        self.show_ask();
+                    }
+                }
+            }
             AppEvent::Scriptlet(tab, source) => {
+                // Переход: вопросы прежней страницы снимаются (как в Chrome).
+                self.drop_asks(|ask| ask.tab != tab);
                 let old = self.scriptlets.remove(&tab);
                 let size = source.as_ref().map_or(0, String::len);
                 crate::log!("adblock: tab {tab:?}: navigation, scriptlets {size} bytes");
-                let messages = video::scriptlet_messages(old.as_deref(), source.as_deref());
+                let mut messages = video::scriptlet_messages(old.as_deref(), source.as_deref());
+                if self.settings.site_theme != Theme::System {
+                    messages.push(video::color_scheme_message(self.settings.site_theme));
+                }
                 self.send_dev_tools_all(tab, messages);
+                if self.prefs_pending {
+                    self.prefs_pending = !self.apply_prefs(None);
+                }
             }
             AppEvent::ScriptletAdded(tab, identifier) => {
                 // Два перехода подряд: прежний скрипт, если успел встать, — снять.

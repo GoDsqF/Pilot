@@ -17,6 +17,10 @@ pub fn shortcut(ctrl: bool, shift: bool, alt: bool, key: Key) -> Option<Command>
         (true, false, false, Key::W | Key::F4) => Close(None),
         (true, false, false, Key::D) => TogglePin,
         (true, false, false, Key::S) => ToggleSidebar,
+        (true, false, false, Key::Comma) => OpenSettings,
+        (true, _, false, Key::Equals | Key::Plus) => Zoom(1),
+        (true, false, false, Key::Minus) => Zoom(-1),
+        (true, false, false, Key::Num0) => Zoom(0),
         (true, false, false, Key::Tab | Key::PageDown) => SelectOffset(1),
         (true, true, false, Key::Tab) | (true, false, false, Key::PageUp) => SelectOffset(-1),
         (true, false, false, Key::Num9) => SelectIndex(usize::MAX),
@@ -38,7 +42,11 @@ pub fn from_virtual_key(code: i32) -> Option<Key> {
         0x22 => Key::PageDown,
         0x25 => Key::ArrowLeft,
         0x27 => Key::ArrowRight,
+        0x30 | 0x60 => Key::Num0,
         0x31..=0x39 => DIGITS[(code - 0x31) as usize],
+        0x6B | 0xBB => Key::Plus,
+        0x6D | 0xBD => Key::Minus,
+        0xBC => Key::Comma,
         0x43 => Key::C,
         0x44 => Key::D,
         0x49 => Key::I,
@@ -78,6 +86,11 @@ mod tests {
         assert_eq!(shortcut(true, true, false, Key::C), Some(Command::CopyUrl));
         assert_eq!(shortcut(false, false, false, Key::F12), Some(Command::DevTools(None)));
         assert_eq!(shortcut(true, true, false, Key::I), Some(Command::DevTools(None)));
+        assert_eq!(ctrl(Key::Comma), Some(Command::OpenSettings));
+        assert_eq!(ctrl(Key::Equals), Some(Command::Zoom(1)));
+        assert_eq!(shortcut(true, true, false, Key::Plus), Some(Command::Zoom(1)), "Ctrl+Shift+= is Ctrl++");
+        assert_eq!(ctrl(Key::Minus), Some(Command::Zoom(-1)));
+        assert_eq!(ctrl(Key::Num0), Some(Command::Zoom(0)));
         assert_eq!(ctrl(Key::C), None, "Ctrl+C stays with the page");
         assert_eq!(ctrl(Key::A), None);
         assert_eq!(shortcut(false, false, false, Key::T), None);

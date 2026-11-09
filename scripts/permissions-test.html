@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>perm</title>
+<p id="out"></p>
+<script>
+  const state = { geo: 'wait', mic: 'wait' };
+  function show() {
+    const text = `geo=${state.geo} mic=${state.mic}`;
+    document.title = text;
+    document.getElementById('out').textContent = text;
+  }
+  show();
+  // Both at once: Pilot shows one card at a time, location first. Code 1 — denied; 2/3 — allowed,
+  // but no position (no location service in tests).
+  navigator.geolocation.getCurrentPosition(
+    () => { state.geo = 'ok'; show(); },
+    (e) => { state.geo = e.code === 1 ? 'denied' : 'allowed-' + e.code; show(); });
+  navigator.mediaDevices.getUserMedia({ audio: true })
+    .then((stream) => { state.mic = 'ok'; stream.getTracks().forEach((t) => t.stop()); show(); })
+    .catch((e) => { state.mic = e.name; show(); });
+</script>

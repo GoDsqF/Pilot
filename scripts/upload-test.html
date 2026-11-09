@@ -1,0 +1,11 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>upload</title>
+<style>input { position: absolute; left: 20px; top: 20px; width: 300px; height: 60px; font-size: 20px; }</style>
+<input type="file" id="f" multiple>
+<script>
+  document.getElementById('f').addEventListener('change', (e) => {
+    document.title = 'files=' + Array.from(e.target.files).map((f) => f.name + ':' + f.size).join(',');
+  });
+  document.getElementById('f').addEventListener('cancel', () => { document.title = 'files=cancel'; });
+</script>

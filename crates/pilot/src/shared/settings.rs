@@ -1,7 +1,9 @@
 //! Настройки пользователя: `settings.json` в профиле. Каждая что-то меняет в браузере.
 
+use super::permissions::Decisions;
 use super::tidy;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
@@ -14,16 +16,130 @@ pub struct Settings {
     /// Сайты (`tidy::site`), где блокировщик выключен.
     #[serde(default)]
     pub adblock_off: Vec<String>,
+    #[serde(default)]
+    pub search: Search,
+    /// При запуске — вкладки прошлого раза; иначе только закреплённые, остальные — в архив.
+    #[serde(default = "yes")]
+    pub restore_tabs: bool,
+    /// Светлая или тёмная тема для сайтов (`prefers-color-scheme`).
+    #[serde(default)]
+    pub site_theme: Theme,
+    /// Масштаб страниц по умолчанию, проценты.
+    #[serde(default = "default_zoom")]
+    pub zoom: u32,
+    #[serde(default = "yes")]
+    pub block_third_party_cookies: bool,
+    #[serde(default)]
+    pub do_not_track: bool,
+    /// Папка загрузок; пусто — системная «Загрузки».
+    #[serde(default)]
+    pub download_folder: String,
+    /// Решения о разрешениях по сайтам (`permissions`).
+    #[serde(default)]
+    pub site_permissions: Decisions,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { tidy_hours: tidy::DEFAULT_HOURS, adblock: true, adblock_off: Vec::new() }
+        Self {
+            tidy_hours: tidy::DEFAULT_HOURS,
+            adblock: true,
+            adblock_off: Vec::new(),
+            search: Search::default(),
+            restore_tabs: true,
+            site_theme: Theme::default(),
+            zoom: 100,
+            block_third_party_cookies: true,
+            do_not_track: false,
+            download_folder: String::new(),
+            site_permissions: Decisions::new(),
+        }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Search {
+    #[default]
+    DuckDuckGo,
+    Google,
+    Yandex,
+    Bing,
+    Brave,
+}
+
+impl Search {
+    pub const ALL: [Search; 5] = [Search::DuckDuckGo, Search::Google, Search::Yandex, Search::Bing, Search::Brave];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Search::DuckDuckGo => "DuckDuckGo",
+            Search::Google => "Google",
+            Search::Yandex => "Яндекс",
+            Search::Bing => "Bing",
+            Search::Brave => "Brave Search",
+        }
+    }
+
+    /// Адрес поиска: запрос дописывается в конец.
+    pub fn query_url(self) -> &'static str {
+        match self {
+            Search::DuckDuckGo => "https://duckduckgo.com/?q=",
+            Search::Google => "https://www.google.com/search?q=",
+            Search::Yandex => "https://yandex.ru/search/?text=",
+            Search::Bing => "https://www.bing.com/search?q=",
+            Search::Brave => "https://search.brave.com/search?q=",
+        }
+    }
+
+    pub fn home_url(self) -> &'static str {
+        match self {
+            Search::DuckDuckGo => "https://duckduckgo.com/",
+            Search::Google => "https://www.google.com/",
+            Search::Yandex => "https://ya.ru/",
+            Search::Bing => "https://www.bing.com/",
+            Search::Brave => "https://search.brave.com/",
+        }
+    }
+}
+
+/// Поисковик для адресной строки: читается отовсюду, где ввод превращается в адрес.
+static SEARCH: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_search(search: Search) {
+    SEARCH.store(Search::ALL.iter().position(|&s| s == search).unwrap_or(0) as u8, Ordering::Relaxed);
+}
+
+pub fn search() -> Search {
+    Search::ALL.get(usize::from(SEARCH.load(Ordering::Relaxed))).copied().unwrap_or_default()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Theme {
+    pub const ALL: [(Theme, &'static str); 3] = [(Theme::System, "Как в системе"), (Theme::Light, "Светлая"), (Theme::Dark, "Тёмная")];
+}
+
+pub const ZOOMS: [u32; 8] = [67, 75, 80, 90, 100, 110, 125, 150];
+
+/// Уровень масштаба Chromium: 1,2 в степени уровня — множитель.
+pub fn zoom_level(percent: u32) -> f64 {
+    (f64::from(percent.max(25)) / 100.0).ln() / 1.2f64.ln()
 }
 
 fn default_tidy_hours() -> u32 {
     tidy::DEFAULT_HOURS
+}
+
+fn default_zoom() -> u32 {
+    100
 }
 
 fn yes() -> bool {
@@ -38,5 +154,20 @@ mod tests {
     fn old_file_gets_defaults() {
         let settings: Settings = serde_json::from_str(r#"{"tidy_hours": 168}"#).unwrap();
         assert_eq!(settings, Settings { tidy_hours: 168, ..Settings::default() });
+    }
+
+    #[test]
+    fn search_round_trip() {
+        let settings: Settings = serde_json::from_str(r#"{"search": "yandex", "site_theme": "dark"}"#).unwrap();
+        assert_eq!(settings.search, Search::Yandex);
+        assert_eq!(settings.site_theme, Theme::Dark);
+        // Глобальный `SEARCH` не трогаем: тесты адресной строки идут параллельно.
+    }
+
+    #[test]
+    fn zoom_levels() {
+        assert_eq!(zoom_level(100), 0.0);
+        assert!((zoom_level(120) - 1.0).abs() < 1e-9);
+        assert!(zoom_level(90) < 0.0);
     }
 }

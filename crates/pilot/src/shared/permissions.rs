@@ -1,0 +1,201 @@
+//! Разрешения сайтов: камера, микрофон, местоположение, уведомления… Спрашиваем в интерфейсе
+//! (`Ask`), решение по сайту и виду храним сами (`Settings::site_permissions`) и отвечаем по нему
+//! без вопроса. Показ экрана не запоминаем: его каждый раз выбирают заново.
+
+use cef::ContentSettingTypes;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, OnceLock};
+
+/// Сайт (источник: схема, хост, порт) → вид (`Kind::key`) → разрешено ли.
+pub type Decisions = BTreeMap<String, BTreeMap<String, bool>>;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Kind {
+    pub key: &'static str,
+    pub name: &'static str,
+    /// `cef_permission_request_types_t` в запросе (`on_show_permission_prompt`).
+    prompt: u32,
+    /// `cef_media_access_permission_types_t` (`on_request_media_access_permission`).
+    media: u32,
+    /// Как Chromium хранит решение у себя: при смене в настройках правим и там.
+    content: Option<fn() -> ContentSettingTypes>,
+    remember: bool,
+}
+
+const fn kind(key: &'static str, name: &'static str, prompt: u32, media: u32, content: Option<fn() -> ContentSettingTypes>) -> Kind {
+    Kind { key, name, prompt, media, content, remember: true }
+}
+
+pub const KINDS: [Kind; 12] = [
+    kind("camera", "камера", 1 << 2, 1 << 1, Some(|| ContentSettingTypes::MEDIASTREAM_CAMERA)),
+    kind("microphone", "микрофон", 1 << 12, 1 << 0, Some(|| ContentSettingTypes::MEDIASTREAM_MIC)),
+    Kind { remember: false, ..kind("screen", "показ экрана", 0, (1 << 2) | (1 << 3), None) },
+    kind("location", "местоположение", 1 << 8, 0, Some(|| ContentSettingTypes::GEOLOCATION)),
+    kind("notifications", "уведомления", 1 << 15, 0, Some(|| ContentSettingTypes::NOTIFICATIONS)),
+    kind("clipboard", "чтение буфера обмена", 1 << 4, 0, Some(|| ContentSettingTypes::CLIPBOARD_READ_WRITE)),
+    kind("downloads", "несколько загрузок подряд", 1 << 14, 0, Some(|| ContentSettingTypes::AUTOMATIC_DOWNLOADS)),
+    kind("midi", "MIDI-устройства", 1 << 13, 0, Some(|| ContentSettingTypes::MIDI_SYSEX)),
+    kind("fonts", "шрифты компьютера", 1 << 7, 0, Some(|| ContentSettingTypes::LOCAL_FONTS)),
+    kind("windows", "окна на всех экранах", 1 << 23, 0, Some(|| ContentSettingTypes::WINDOW_MANAGEMENT)),
+    kind("idle", "когда вы за компьютером", 1 << 11, 0, Some(|| ContentSettingTypes::IDLE_DETECTION)),
+    kind("sensors", "датчики движения", 1 << 28, 0, Some(|| ContentSettingTypes::SENSORS)),
+];
+
+/// Запрос без своего вида в списке: решение не запоминаем, имя общее.
+const OTHER: Kind = Kind { key: "other", name: "особый доступ", prompt: 0, media: 0, content: None, remember: false };
+
+/// Вид узнаётся по ключу.
+impl PartialEq for Kind {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
+impl Kind {
+    pub fn by_key(key: &str) -> Option<&'static Kind> {
+        KINDS.iter().find(|kind| kind.key == key)
+    }
+
+    pub fn content_type(&self) -> Option<ContentSettingTypes> {
+        self.content.map(|content| content())
+    }
+}
+
+/// Виды в запросе страницы; незнакомые биты — один `OTHER`.
+pub fn from_prompt(mask: u32) -> Vec<Kind> {
+    let mut kinds: Vec<Kind> = KINDS.iter().filter(|kind| kind.prompt & mask != 0).copied().collect();
+    let known = KINDS.iter().fold(0, |all, kind| all | kind.prompt);
+    if mask & !known != 0 {
+        kinds.push(OTHER);
+    }
+    kinds
+}
+
+pub fn from_media(mask: u32) -> Vec<Kind> {
+    KINDS.iter().filter(|kind| kind.media & mask != 0).copied().collect()
+}
+
+/// `https://site.io:8443/` → `https://site.io:8443`: так CEF присылает источник, так и храним.
+pub fn origin(spec: &str) -> String {
+    spec.trim_end_matches('/').to_owned()
+}
+
+/// Сайт для людей: без схемы и `www.`.
+pub fn display(origin: &str) -> &str {
+    let host = origin.split_once("://").map_or(origin, |(_, rest)| rest);
+    host.strip_prefix("www.").unwrap_or(host)
+}
+
+fn decisions() -> &'static Mutex<Decisions> {
+    static DECISIONS: OnceLock<Mutex<Decisions>> = OnceLock::new();
+    DECISIONS.get_or_init(Default::default)
+}
+
+/// Решения из настроек — для ответов без вопроса (потоки CEF).
+pub fn configure(decided: &Decisions) {
+    *decisions().lock().unwrap() = decided.clone();
+}
+
+/// Ответ без вопроса: `Some(true)` — все виды разрешены, `Some(false)` — хоть один запрещён,
+/// `None` — надо спросить.
+pub fn decided(origin: &str, kinds: &[Kind]) -> Option<bool> {
+    let all = decisions().lock().unwrap();
+    let site = all.get(origin);
+    let mut allowed = true;
+    for kind in kinds {
+        match site.and_then(|site| site.get(kind.key)).filter(|_| kind.remember) {
+            Some(false) => return Some(false),
+            Some(true) => {}
+            None => allowed = false,
+        }
+    }
+    allowed.then_some(true)
+}
+
+/// Записать ответ человека (запоминаемые виды).
+pub fn remember(decided: &mut Decisions, origin: &str, kinds: &[Kind], allow: bool) {
+    let site = decided.entry(origin.to_owned()).or_default();
+    for kind in kinds.iter().filter(|kind| kind.remember) {
+        site.insert(kind.key.to_owned(), allow);
+    }
+    if site.is_empty() {
+        decided.remove(origin);
+    }
+}
+
+/// Вопрос странице, ждущий ответа в интерфейсе.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ask {
+    pub id: u64,
+    pub tab: super::engine::TabId,
+    pub origin: String,
+    pub kinds: Vec<Kind>,
+}
+
+impl Ask {
+    /// «камера и микрофон», «местоположение».
+    pub fn what(&self) -> String {
+        let names: Vec<&str> = self.kinds.iter().map(|kind| kind.name).collect();
+        match names.split_last() {
+            Some((last, [])) => (*last).to_owned(),
+            Some((last, rest)) => format!("{} и {last}", rest.join(", ")),
+            None => String::new(),
+        }
+    }
+}
+
+/// Ответить на вопрос: `id` → обратный вызов CEF. Номера — наши (у CEF свои только у запросов
+/// `on_show_permission_prompt`), общие для обоих видов запросов.
+pub enum Reply {
+    Prompt(cef::PermissionPromptCallback),
+    Media(cef::MediaAccessCallback, u32),
+}
+
+pub fn pending() -> &'static Mutex<HashMap<u64, Reply>> {
+    static PENDING: OnceLock<Mutex<HashMap<u64, Reply>>> = OnceLock::new();
+    PENDING.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kinds_from_masks() {
+        let keys = |kinds: Vec<Kind>| kinds.iter().map(|kind| kind.key).collect::<Vec<_>>();
+        assert_eq!(keys(from_prompt((1 << 2) | (1 << 12))), ["camera", "microphone"]);
+        assert_eq!(keys(from_prompt(1 << 8)), ["location"]);
+        assert_eq!(keys(from_prompt(1 << 29)), ["other"]);
+        assert_eq!(keys(from_media(3)), ["camera", "microphone"]);
+        assert_eq!(keys(from_media(8)), ["screen"]);
+    }
+
+    #[test]
+    fn decisions_answer_without_asking() {
+        let site = "https://meet.example";
+        let camera = from_media(2);
+        let both = from_media(3);
+        let mut decided = Decisions::new();
+        remember(&mut decided, site, &camera, true);
+        configure(&decided);
+        assert_eq!(super::decided(site, &camera), Some(true));
+        assert_eq!(super::decided(site, &both), None, "microphone not decided yet");
+        remember(&mut decided, site, &from_media(1), false);
+        configure(&decided);
+        assert_eq!(super::decided(site, &both), Some(false));
+        assert_eq!(super::decided("https://other.example", &camera), None);
+        let screen = from_media(8);
+        remember(&mut decided, site, &screen, true);
+        configure(&decided);
+        assert_eq!(super::decided(site, &screen), None, "screen is asked every time");
+        configure(&Decisions::new());
+    }
+
+    #[test]
+    fn names() {
+        let ask = Ask { id: 1, tab: Default::default(), origin: "https://www.meet.example".into(), kinds: from_media(3) };
+        assert_eq!(ask.what(), "камера и микрофон");
+        assert_eq!(display(&ask.origin), "meet.example");
+        assert_eq!(origin("https://a.io/"), "https://a.io");
+    }
+}

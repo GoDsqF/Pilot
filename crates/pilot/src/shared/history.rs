@@ -111,6 +111,21 @@ impl History {
         hits.into_iter().take(limit).map(|(_, _, entry)| entry).collect()
     }
 
+    /// Всё забыть (настройки → «Очистить историю»).
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.index.clear();
+        self.dirty = true;
+    }
+
+    /// Сайты из истории без повторов: чьи данные стирать при очистке.
+    pub fn hosts(&self) -> Vec<&str> {
+        let mut hosts: Vec<&str> = self.entries.iter().map(|entry| host(&entry.url)).filter(|host| !host.is_empty()).collect();
+        hosts.sort_unstable();
+        hosts.dedup();
+        hosts
+    }
+
     /// Пишет, только если что-то изменилось. Ошибки записи молча: история — удобство.
     pub fn save(&mut self) {
         if !self.dirty {

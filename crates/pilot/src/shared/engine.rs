@@ -4,13 +4,15 @@
 use super::keys;
 use super::osr::{self, Osr};
 use super::session::{Pin, SavedTab, Session};
+use super::downloads;
+use super::permissions;
+use super::settings::Settings;
 use cef::*;
 use std::ffi::c_int;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 use winit::event_loop::EventLoopProxy;
 
-const HOME_URL: &str = "https://duckduckgo.com/";
 const CLOSED_HISTORY: usize = 20;
 const FAVICON_SIZE: u32 = 64;
 
@@ -47,6 +49,25 @@ pub enum Command {
     SetTidyHours(u32),
     /// Блокировщик рекламы везде.
     SetAdblock(bool),
+    /// Окно настроек (Ctrl+,, шестерёнка внизу сайдбара).
+    OpenSettings,
+    /// Новые настройки из окна: что изменилось, то и применяется.
+    UpdateSettings(Box<Settings>),
+    ClearData(ClearData),
+    /// Ответ на вопрос страницы о разрешении (`permissions::Ask::id`); `None` — закрыть, не отвечая.
+    AnswerPermission(u64, Option<bool>),
+    /// Загрузки: панель, отменить идущую (номер Chromium), открыть файл, показать в папке,
+    /// убрать законченные из списка, выбрать папку.
+    OpenDownloads,
+    CancelDownload(u32),
+    OpenFile(std::path::PathBuf),
+    ShowFile(std::path::PathBuf),
+    ClearDownloads,
+    ChooseDownloadFolder,
+    /// Решение по сайту в настройках: `None` — забыть (спросить снова).
+    SetPermission { origin: String, kind: &'static str, allow: Option<bool> },
+    /// Масштаб страницы: 1 — крупнее, -1 — мельче, 0 — обычный (Ctrl+=, Ctrl+-, Ctrl+0).
+    Zoom(i8),
     /// Адрес активной страницы — в буфер обмена (Ctrl+Shift+C).
     CopyUrl,
     /// Инструменты разработчика (F12, Ctrl+Shift+I): `None` — активной вкладки; иначе вкладки и
@@ -81,6 +102,15 @@ pub enum Command {
     ToggleMaximize,
     CloseWindow,
     DragWindow,
+}
+
+/// Что стереть (настройки → «Приватность»).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ClearData {
+    History,
+    /// Cookies и данные сайтов: выход из всех аккаунтов.
+    Cookies,
+    Cache,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -149,6 +179,12 @@ pub enum AppEvent {
     Sound(TabId, bool),
     /// Страница пользуется камерой или микрофоном.
     MediaAccess(TabId, bool),
+    /// Загрузка началась, продвинулась или закончилась.
+    Download(super::downloads::Download),
+    /// В окне выбора выбрана папка загрузок (`platform::pick_folder`).
+    DownloadFolder(std::path::PathBuf),
+    /// Страница просит разрешение: спросить человека (`Engine::answer`).
+    Permission(super::permissions::Ask),
     /// Где видео на странице (`video::VideoRect`); `None` — видео нет.
     Video(TabId, Option<super::video::VideoRect>),
     /// Сообщения DevTools для страницы вкладки (замер видео, `video`).
@@ -353,6 +389,28 @@ impl Engine {
         let _ = self.proxy.send_event(event);
     }
 
+    /// Вопрос странице — в интерфейс; ответ придёт `answer`.
+    fn ask(&self, tab: TabId, origin: String, kinds: Vec<permissions::Kind>, reply: permissions::Reply) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        permissions::pending().lock().unwrap().insert(id, reply);
+        self.notify(AppEvent::Permission(permissions::Ask { id, tab, origin, kinds }));
+    }
+
+    /// Ответ на вопрос `id`: разрешить, запретить или `None` — закрыт без ответа (спросят снова).
+    pub fn answer(&self, id: u64, allow: Option<bool>) {
+        let Some(reply) = permissions::pending().lock().unwrap().remove(&id) else {
+            return;
+        };
+        match (reply, allow) {
+            (permissions::Reply::Prompt(callback), Some(true)) => callback.cont(PermissionRequestResult::ACCEPT),
+            (permissions::Reply::Prompt(callback), Some(false)) => callback.cont(PermissionRequestResult::DENY),
+            (permissions::Reply::Prompt(callback), None) => callback.cont(PermissionRequestResult::DISMISS),
+            (permissions::Reply::Media(callback, requested), Some(true)) => callback.cont(requested),
+            (permissions::Reply::Media(callback, _), _) => callback.cancel(),
+        }
+    }
+
     fn tabs(&self) -> MutexGuard<'_, Tabs> {
         self.tabs.lock().unwrap()
     }
@@ -406,8 +464,9 @@ impl Engine {
         self.tabs().exiting
     }
 
+    /// Первая вкладка нового профиля — главная поисковика из настроек.
     pub fn home_url() -> &'static str {
-        HOME_URL
+        super::settings::search().home_url()
     }
 
     /// `--url=…` из командной строки.
@@ -788,6 +847,16 @@ impl Engine {
             Command::Forward => browser.go_forward(),
             Command::Reload => browser.reload(),
             Command::Stop => browser.stop_load(),
+            Command::Zoom(step) => {
+                if let Some(host) = browser.host() {
+                    let command = match step {
+                        1.. => ZoomCommand::IN,
+                        0 => ZoomCommand::RESET,
+                        _ => ZoomCommand::OUT,
+                    };
+                    host.zoom(command);
+                }
+            }
             Command::Edit(action) => {
                 let Some(frame) = browser.focused_frame().or_else(|| browser.main_frame()) else {
                     return;
@@ -995,9 +1064,171 @@ wrap_client! {
             Some(PilotRequestHandler::new(self.engine.clone(), self.tab))
         }
 
+        fn download_handler(&self) -> Option<DownloadHandler> {
+            Some(PilotDownloadHandler::new(self.engine.clone(), self.tab))
+        }
+
+        fn permission_handler(&self) -> Option<PermissionHandler> {
+            Some(PilotPermissionHandler::new(self.engine.clone(), self.tab))
+        }
+
         fn render_handler(&self) -> Option<RenderHandler> {
             let osr = self.engine.osr()?.clone();
             Some(osr::render_handler(osr, self.tab))
+        }
+    }
+}
+
+// Загрузки: сразу в папку из настроек (без вопроса, как в Chrome по умолчанию), ход — в интерфейс.
+wrap_download_handler! {
+    struct PilotDownloadHandler {
+        engine: Arc<Engine>,
+        tab: TabId,
+    }
+
+    impl DownloadHandler {
+        fn can_download(&self, _browser: Option<&mut Browser>, _url: Option<&CefString>, _method: Option<&CefString>) -> c_int {
+            1
+        }
+
+        fn on_before_download(
+            &self,
+            browser: Option<&mut Browser>,
+            item: Option<&mut DownloadItem>,
+            suggested_name: Option<&CefString>,
+            callback: Option<&mut BeforeDownloadCallback>,
+        ) -> c_int {
+            let Some(callback) = callback else {
+                return 0;
+            };
+            let dir = downloads::current_folder();
+            let _ = std::fs::create_dir_all(&dir);
+            let path = downloads::target(&dir, &suggested_name.map(CefString::to_string).unwrap_or_default());
+            callback.cont(Some(&CefString::from(path.to_string_lossy().as_ref())), 0);
+            // Вкладка открыта только ради файла (ссылка в новой вкладке, адрес файла): пустую
+            // закроем, как Chrome, — но когда файл загрузится: с вкладкой CEF отменяет и загрузку.
+            if let Some(item) = item.filter(|_| browser.is_some_and(|browser| browser.has_document() == 0)) {
+                download_tabs().lock().unwrap().insert(item.id(), self.tab);
+            }
+            1
+        }
+
+        fn on_download_updated(&self, browser: Option<&mut Browser>, item: Option<&mut DownloadItem>, callback: Option<&mut DownloadItemCallback>) {
+            let Some(item) = item.filter(|item| item.is_valid() != 0) else {
+                return;
+            };
+            let text = |value: CefStringUserfree| CefString::from(&value).to_string();
+            let path = text(item.full_path());
+            let state = if item.is_complete() != 0 {
+                downloads::State::Done
+            } else if item.is_canceled() != 0 {
+                downloads::State::Canceled
+            } else if item.is_interrupted() != 0 {
+                downloads::State::Failed
+            } else {
+                downloads::State::Active
+            };
+            let mut callbacks = download_callbacks().lock().unwrap();
+            match (state, callback) {
+                (downloads::State::Active, Some(callback)) => {
+                    callbacks.insert(item.id(), callback.clone());
+                }
+                _ => {
+                    callbacks.remove(&item.id());
+                }
+            }
+            drop(callbacks);
+            if state != downloads::State::Active {
+                let tab = download_tabs().lock().unwrap().remove(&item.id());
+                let empty = browser.is_some_and(|browser| browser.has_document() == 0);
+                if let Some(tab) = tab.filter(|_| empty && self.engine.tabs().list.len() > 1) {
+                    self.engine.notify(AppEvent::Command(Command::Close(Some(tab))));
+                }
+            }
+            // До `on_before_download` пути ещё нет: такую новость пропускаем.
+            if path.is_empty() {
+                return;
+            }
+            self.engine.notify(AppEvent::Download(downloads::Download {
+                id: item.id(),
+                url: text(item.url()),
+                path: path.into(),
+                received: item.received_bytes(),
+                total: item.total_bytes(),
+                speed: item.current_speed(),
+                state,
+                at: super::tidy::unix_now(),
+            }));
+        }
+    }
+}
+
+/// Идущие загрузки: номер → чем их отменить.
+fn download_callbacks() -> &'static Mutex<std::collections::HashMap<u32, DownloadItemCallback>> {
+    static CALLBACKS: OnceLock<Mutex<std::collections::HashMap<u32, DownloadItemCallback>>> = OnceLock::new();
+    CALLBACKS.get_or_init(Default::default)
+}
+
+/// Загрузки из пустых вкладок: номер → вкладка, закрыть по окончании.
+fn download_tabs() -> &'static Mutex<std::collections::HashMap<u32, TabId>> {
+    static TABS: OnceLock<Mutex<std::collections::HashMap<u32, TabId>>> = OnceLock::new();
+    TABS.get_or_init(Default::default)
+}
+
+pub fn cancel_download(id: u32) {
+    if let Some(callback) = download_callbacks().lock().unwrap().remove(&id) {
+        callback.cancel();
+    }
+}
+
+// Камера, местоположение и прочее: решение из настроек или вопрос в интерфейсе (`permissions`).
+wrap_permission_handler! {
+    struct PilotPermissionHandler {
+        engine: Arc<Engine>,
+        tab: TabId,
+    }
+
+    impl PermissionHandler {
+        fn on_request_media_access_permission(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut MediaAccessCallback>,
+        ) -> c_int {
+            let Some(callback) = callback else {
+                return 0;
+            };
+            let origin = permissions::origin(&requesting_origin.map(CefString::to_string).unwrap_or_default());
+            let kinds = permissions::from_media(requested_permissions);
+            match permissions::decided(&origin, &kinds) {
+                Some(true) => callback.cont(requested_permissions),
+                Some(false) => callback.cancel(),
+                None => self.engine.ask(self.tab, origin, kinds, permissions::Reply::Media(callback.clone(), requested_permissions)),
+            }
+            1
+        }
+
+        fn on_show_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            _prompt_id: u64,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut PermissionPromptCallback>,
+        ) -> c_int {
+            let Some(callback) = callback else {
+                return 0;
+            };
+            let origin = permissions::origin(&requesting_origin.map(CefString::to_string).unwrap_or_default());
+            let kinds = permissions::from_prompt(requested_permissions);
+            match permissions::decided(&origin, &kinds) {
+                Some(true) => callback.cont(PermissionRequestResult::ACCEPT),
+                Some(false) => callback.cont(PermissionRequestResult::DENY),
+                None => self.engine.ask(self.tab, origin, kinds, permissions::Reply::Prompt(callback.clone())),
+            }
+            1
         }
     }
 }
@@ -1352,7 +1583,8 @@ wrap_resource_request_handler! {
                 .map(|frame| CefString::from(&frame.url()).to_string())
                 .unwrap_or_default();
             let document = frame.map(|frame| CefString::from(&frame.url()).to_string()).unwrap_or_default();
-            if super::shield::check(&url, &page, &document, resource) {
+            let method = CefString::from(&request.method()).to_string();
+            if super::shield::check(&url, &page, &document, resource, &method) {
                 super::shield::note_blocked(self.tab);
                 self.engine.notify(AppEvent::Blocked(self.tab));
                 return ReturnValue::CANCEL;
