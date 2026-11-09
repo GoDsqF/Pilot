@@ -1249,6 +1249,12 @@ impl Shell {
             }
             Command::CopyText(text) => self.copy(text, "Скопировано"),
             Command::ReloadTab(id) => self.engine.reload_tab(id),
+            Command::DevTools(target) => {
+                let target = target.map(|(id, x, y)| (id, Some((x, y)))).or_else(|| Some((self.engine.active()?, None)));
+                if let Some((id, at)) = target {
+                    self.engine.show_dev_tools(id, at);
+                }
+            }
             Command::CloseOthers(id) => self.engine.close_others(id, false),
             Command::CloseBelow(id) => self.engine.close_others(id, true),
             Command::SetAdblock(on) => {
@@ -1893,7 +1899,7 @@ impl Shell {
         let same_adapter = gpu.luid == prefer;
         let shared = gpu.shared_textures && same_adapter;
         gfx.rebuild(gpu);
-        eprintln!("[pilot] GPU recovered, shared textures: {shared}");
+        crate::log!("GPU recovered, shared textures: {shared}");
         self.morph = None;
         if let Some(osr) = self.engine.osr() {
             if osr.set_device(device, shared && osr.shared_textures()) {
@@ -2083,6 +2089,8 @@ impl ApplicationHandler<AppEvent> for Shell {
             AppEvent::World(tab) => self.apply_cosmetic(tab),
             AppEvent::Scriptlet(tab, source) => {
                 let old = self.scriptlets.remove(&tab);
+                let size = source.as_ref().map_or(0, String::len);
+                crate::log!("adblock: tab {tab:?}: navigation, scriptlets {size} bytes");
                 let messages = video::scriptlet_messages(old.as_deref(), source.as_deref());
                 self.send_dev_tools_all(tab, messages);
             }
@@ -2154,7 +2162,7 @@ impl ApplicationHandler<AppEvent> for Shell {
             AppEvent::GpuLost(generation) if Gpu::is_current(generation) => self.recover_gpu(),
             AppEvent::GpuLost(_) => {}
             AppEvent::SharedTexturesFailed => {
-                eprintln!("[pilot] shared textures unavailable, pages switch to CPU frames");
+                crate::log!("shared textures unavailable, pages switch to CPU frames");
                 self.morph = None;
                 self.engine.restart_pages();
             }
@@ -2183,7 +2191,7 @@ impl ApplicationHandler<AppEvent> for Shell {
         if self.gpu_loss_at.is_some_and(|at| now >= at) {
             self.gpu_loss_at = None;
             if let Some(gfx) = &self.gfx {
-                eprintln!("[pilot] PILOT_GPU_LOSS_AFTER: destroying the GPU device");
+                crate::log!("PILOT_GPU_LOSS_AFTER: destroying the GPU device");
                 gfx.gpu.device.destroy();
                 // Потерю wgpu замечает при обращении к устройству, как после сбоя драйвера.
                 let _ = gfx.gpu.device.poll(wgpu::PollType::Poll);

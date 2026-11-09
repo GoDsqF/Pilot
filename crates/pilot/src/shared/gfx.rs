@@ -92,7 +92,7 @@ pub struct Gfx {
 /// Настраивает поверхность окна (цепочка показа появляется здесь) и рисовальщик egui на `gpu`.
 fn configure(gpu: &Gpu, surface: &wgpu::Surface<'static>, window: &Window) -> (wgpu::SurfaceConfiguration, egui_wgpu::Renderer) {
     if !gpu.adapter.is_surface_supported(surface) {
-        eprintln!("[pilot] GPU adapter reports the window surface as unsupported");
+        crate::log!("GPU adapter reports the window surface as unsupported");
     }
     let caps = surface.get_capabilities(&gpu.adapter);
     let format = [wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Rgba8Unorm]

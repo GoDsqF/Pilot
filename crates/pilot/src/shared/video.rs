@@ -333,7 +333,7 @@ wrap_dev_tools_message_observer! {
                 if let Some(identifier) = message["result"]["identifier"].as_str() {
                     let _ = self.proxy.send_event(AppEvent::ScriptletAdded(self.tab, identifier.to_owned()));
                 } else if let Some(error) = message.get("error") {
-                    eprintln!("[pilot] adblock: scriptlet: {error}");
+                    crate::log!("adblock: scriptlet: {error}");
                 }
                 return 1;
             }
@@ -351,7 +351,7 @@ wrap_dev_tools_message_observer! {
                     let _ = self.proxy.send_event(AppEvent::Video(self.tab, video));
                 }
             } else if let Some(error) = message.get("error") {
-                eprintln!("[pilot] video probe: DevTools call {} failed: {error}", message["id"]);
+                crate::log!("video probe: DevTools call {} failed: {error}", message["id"]);
             } else if let Some(messages) = next(&message) {
                 let _ = self.proxy.send_event(AppEvent::DevTools(self.tab, messages));
                 if id == Some(ID_WORLD) {

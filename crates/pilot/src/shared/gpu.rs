@@ -62,18 +62,18 @@ impl Gpu {
         let generation = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
         let lost = proxy.clone();
         device.set_device_lost_callback(move |reason, message| {
-            eprintln!("[pilot] GPU device lost ({reason:?}): {message}");
+            crate::log!("GPU device lost ({reason:?}): {message}");
             LOST.store(generation, Ordering::Relaxed);
             let _ = lost.send_event(AppEvent::GpuLost(generation));
         });
         // По умолчанию wgpu паникует на любой ошибке; после потери устройства они ожидаемы.
-        device.on_uncaptured_error(std::sync::Arc::new(|error| eprintln!("[pilot] GPU error: {error}")));
+        device.on_uncaptured_error(std::sync::Arc::new(|error| crate::log!("GPU error: {error}")));
 
         let luid = adapter_luid(&adapter);
         let hardware = info.device_type != wgpu::DeviceType::Cpu;
         let shared_textures = !software && hardware && cfg!(target_os = "windows");
-        eprintln!(
-            "[pilot] GPU: {} ({:?}, {:?}), luid {:?}, shared textures: {shared_textures}",
+        crate::log!(
+            "GPU: {} ({:?}, {:?}), luid {:?}, shared textures: {shared_textures}",
             info.name, info.device_type, info.backend, luid
         );
         Self {

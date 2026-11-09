@@ -95,7 +95,7 @@ pub fn start(dir: PathBuf) {
         match loaded {
             Some(rules) => {
                 install(with_resources(rules, &dir));
-                eprintln!("[pilot] adblock: engine loaded in {:?}", started.elapsed());
+                crate::log!("adblock: engine loaded in {:?}", started.elapsed());
             }
             // Кеша нет или он от другой версии движка: собрать из скачанных списков, если есть.
             None => {
@@ -154,7 +154,7 @@ fn build(dir: &Path) {
             let rules = Rules::new_with_filter_set(set);
             let _ = write_atomic(&dir.join(ENGINE_FILE), &rules.serialize());
             install(with_resources(rules, dir));
-            eprintln!("[pilot] adblock: engine built in {:?}", started.elapsed());
+            crate::log!("adblock: engine built in {:?}", started.elapsed());
         }
         if !state.changed.load(Ordering::Acquire) {
             break;
@@ -273,7 +273,7 @@ wrap_urlrequest_client! {
                 && std::str::from_utf8(&data).is_ok_and(|text| text.lines().any(|line| line.starts_with('!') || line.starts_with('[')))
                 && write_atomic(&self.path, &data).is_ok();
             if !ok {
-                eprintln!("[pilot] adblock: download failed: {}", self.path.display());
+                crate::log!("adblock: download failed: {}", self.path.display());
             }
             download_finished(saved);
         }
@@ -343,14 +343,14 @@ fn resources_received(json: &str) {
         return;
     };
     let Some(resources) = convert_resources(json) else {
-        eprintln!("[pilot] adblock: scriptlets: unexpected data");
+        crate::log!("adblock: scriptlets: unexpected data");
         return;
     };
     let Ok(text) = serde_json::to_string(&resources) else {
         return;
     };
     if write_atomic(&dir.join(RESOURCES_FILE), text.as_bytes()).is_ok() {
-        eprintln!("[pilot] adblock: {} scriptlets", resources.len());
+        crate::log!("adblock: {} scriptlets", resources.len());
         std::thread::spawn(move || build(&dir));
     }
 }
@@ -456,7 +456,7 @@ wrap_dev_tools_message_observer! {
             }
             match message["result"]["result"]["value"].as_str() {
                 Some(json) => resources_received(json),
-                None => eprintln!("[pilot] adblock: scriptlets: {}", message["result"]["exceptionDetails"]),
+                None => crate::log!("adblock: scriptlets: {}", message["result"]["exceptionDetails"]),
             }
             1
         }
@@ -539,8 +539,11 @@ pub fn scriptlet(url: &str) -> Option<String> {
         return None;
     }
     let host = serde_json::Value::String(tidy::hostname(url).to_ascii_lowercase());
+    // Отметка в консоли страницы (а значит, в журнале): скриптлеты встали в документ.
     // `scriptletGlobals` скриптлетам даёт расширение uBlock Origin; у нас — пустой.
-    Some(format!("if (location.hostname === {host}) (function() {{\nconst scriptletGlobals = {{}};\n{script}\n}})();"))
+    Some(format!(
+        "if (location.hostname === {host}) (function() {{\nconsole.debug('[pilot] scriptlets', location.href);\nconst scriptletGlobals = {{}};\n{script}\n}})();"
+    ))
 }
 
 /// Движок поднимается с диска (запуск): подождать его недолго.

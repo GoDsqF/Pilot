@@ -115,7 +115,7 @@ impl Dnd {
         // Chromium уже включил OLE на этом потоке: тогда это пустой вызов.
         let registered = unsafe { OleInitialize(None).and_then(|()| RegisterDragDrop(hwnd, &target)) };
         if let Err(error) = registered {
-            eprintln!("[pilot] drag and drop unavailable: {error}");
+            crate::log!("drag and drop unavailable: {error}");
             return None;
         }
         Some(Self { shared })

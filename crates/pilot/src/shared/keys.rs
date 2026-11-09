@@ -13,6 +13,7 @@ pub fn shortcut(ctrl: bool, shift: bool, alt: bool, key: Key) -> Option<Command>
         (true, false, false, Key::T) => NewTab,
         (true, true, false, Key::T) => ReopenClosed,
         (true, true, false, Key::C) => CopyUrl,
+        (true, true, false, Key::I) | (false, false, false, Key::F12) => DevTools(None),
         (true, false, false, Key::W | Key::F4) => Close(None),
         (true, false, false, Key::D) => TogglePin,
         (true, false, false, Key::S) => ToggleSidebar,
@@ -40,6 +41,7 @@ pub fn from_virtual_key(code: i32) -> Option<Key> {
         0x31..=0x39 => DIGITS[(code - 0x31) as usize],
         0x43 => Key::C,
         0x44 => Key::D,
+        0x49 => Key::I,
         0x4C => Key::L,
         0x52 => Key::R,
         0x53 => Key::S,
@@ -47,6 +49,7 @@ pub fn from_virtual_key(code: i32) -> Option<Key> {
         0x57 => Key::W,
         0x73 => Key::F4,
         0x74 => Key::F5,
+        0x7B => Key::F12,
         _ => return None,
     };
     Some(key)
@@ -73,6 +76,8 @@ mod tests {
         assert_eq!(ctrl(Key::Num8), Some(Command::SelectIndex(7)));
         assert_eq!(ctrl(Key::Num9), Some(Command::SelectIndex(usize::MAX)));
         assert_eq!(shortcut(true, true, false, Key::C), Some(Command::CopyUrl));
+        assert_eq!(shortcut(false, false, false, Key::F12), Some(Command::DevTools(None)));
+        assert_eq!(shortcut(true, true, false, Key::I), Some(Command::DevTools(None)));
         assert_eq!(ctrl(Key::C), None, "Ctrl+C stays with the page");
         assert_eq!(ctrl(Key::A), None);
         assert_eq!(shortcut(false, false, false, Key::T), None);

@@ -292,6 +292,15 @@ fn key_toggled(vk: u16) -> bool {
 }
 
 /// Сообщение клавиатуры Windows → событие CEF, как `OsrWindowWin::OnKeyEvent` в cefclient.
+/// Сообщение окну Chromium (инструменты разработчика — обычное окно со своей клавиатурой).
+pub fn chromium_window(msg: *const core::ffi::c_void) -> bool {
+    let msg = unsafe { &*(msg as *const MSG) };
+    let mut name = [0u16; 32];
+    let length = unsafe { GetClassNameW(GetAncestor(msg.hwnd, GA_ROOT), name.as_mut_ptr(), name.len() as i32) };
+    let name = String::from_utf16_lossy(&name[..length.max(0) as usize]);
+    name.starts_with("Cef") || name.starts_with("Chrome_")
+}
+
 pub fn key_message(msg: *const core::ffi::c_void) -> Option<KeyMessage> {
     let msg = unsafe { &*(msg as *const MSG) };
     let type_ = match msg.message {

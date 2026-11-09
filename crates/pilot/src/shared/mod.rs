@@ -11,6 +11,7 @@ pub mod gfx;
 pub mod gpu;
 pub mod history;
 pub mod keys;
+pub mod log;
 pub mod osr;
 #[cfg_attr(target_os = "windows", path = "platform_win.rs")]
 pub mod platform;
@@ -62,6 +63,13 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
     let software = switch("pilot-software");
     // `--pilot-dev`: ползунки параметров анимации в сайдбаре.
     let dev = switch("pilot-dev");
+    // `--pilot-profile=<папка>`: отдельный профиль (тесты, второй экземпляр).
+    let profile = Some(cmd_line.switch_value(Some(&CefString::from("pilot-profile"))))
+        .map(|value| CefString::from(&value).to_string())
+        .filter(|dir| !dir.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(platform::data_dir);
+    let log_file = log::start(&profile);
     let keyboard = osr::Keyboard::new();
 
     // Цикл событий создаём до CEF: насос сообщений шлёт в него события с момента initialize.
@@ -88,12 +96,6 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
         switches.push(("disable-gpu-compositing".to_owned(), None));
     }
 
-    // `--pilot-profile=<папка>`: отдельный профиль (тесты, второй экземпляр).
-    let profile = Some(cmd_line.switch_value(Some(&CefString::from("pilot-profile"))))
-        .map(|value| CefString::from(&value).to_string())
-        .filter(|dir| !dir.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(platform::data_dir);
     let cef_root = profile.join("cef");
     let path = |path: &std::path::Path| CefString::from(path.to_string_lossy().as_ref());
 
@@ -105,6 +107,9 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
         windowless_rendering_enabled: 1,
         root_cache_path: path(&cef_root),
         cache_path: path(&cef_root.join("Default")),
+        // Консоль страниц и ошибки Chromium — в наш журнал (INFO: с консолью).
+        log_file: log_file.as_deref().map(path).unwrap_or_default(),
+        log_severity: LogSeverity::INFO,
         ..Default::default()
     };
     assert_eq!(
@@ -116,6 +121,7 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
         ),
         1
     );
+    log::open();
 
     {
         shield::start(profile.join("Shield"));

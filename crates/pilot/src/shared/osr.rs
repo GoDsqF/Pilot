@@ -228,7 +228,7 @@ impl Osr {
             // Устройство потеряно: импорт не виноват, ждём новое.
             Err(_) if Gpu::is_lost(device.generation) => true,
             Err(error) => {
-                eprintln!("[pilot] shared texture import failed: {error:?}");
+                crate::log!("shared texture import failed: {error:?}");
                 let failures = self.import_failures.fetch_add(1, Ordering::Relaxed) + 1;
                 if failures < IMPORT_FAILURES {
                     return false;
@@ -276,7 +276,7 @@ impl Osr {
 
     fn store(&self, tab: TabId, popup: bool, texture: wgpu::Texture) {
         if self.announce_frame.swap(false, Ordering::Relaxed) {
-            eprintln!("[pilot] first page frame on the new device");
+            crate::log!("first page frame on the new device");
         }
         let mut state = self.state.lock().unwrap();
         state.serial += 1;
@@ -517,7 +517,7 @@ impl Keyboard {
         if !self.page_focused.load(Ordering::Relaxed) {
             return false;
         }
-        let Some(key) = platform::key_message(msg) else {
+        let Some(key) = platform::key_message(msg).filter(|_| !platform::chromium_window(msg)) else {
             return false;
         };
         if key.system_command {

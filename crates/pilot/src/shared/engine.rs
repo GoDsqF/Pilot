@@ -49,6 +49,9 @@ pub enum Command {
     SetAdblock(bool),
     /// Адрес активной страницы — в буфер обмена (Ctrl+Shift+C).
     CopyUrl,
+    /// Инструменты разработчика (F12, Ctrl+Shift+I): `None` — активной вкладки; иначе вкладки и
+    /// элемент под точкой страницы (DIP), «Просмотреть код» в меню страницы.
+    DevTools(Option<(TabId, i32, i32)>),
     /// Текст в буфер обмена, с подсказкой «Скопировано».
     CopyText(String),
     /// Правка в странице (меню страницы): в фрейме с фокусом.
@@ -655,6 +658,17 @@ impl Engine {
         if let Some(host) = browser.and_then(|browser| browser.host()) {
             host.close_browser(1);
         }
+    }
+
+    /// Отдельным окном, как открепленные инструменты в Chrome.
+    pub fn show_dev_tools(&self, id: TabId, at: Option<(i32, i32)>) {
+        let browser = self.tabs().list.iter().find(|tab| tab.id == id).and_then(|tab| tab.browser.clone());
+        let Some(host) = browser.and_then(|browser| browser.host()) else {
+            return;
+        };
+        let window_info = WindowInfo::default().set_as_popup(sys::cef_window_handle_t::default(), "Инструменты разработчика");
+        let point = at.map(|(x, y)| Point { x, y });
+        host.show_dev_tools(Some(&window_info), None, Some(&BrowserSettings::default()), point.as_ref());
     }
 
     pub fn reload_tab(&self, id: TabId) {

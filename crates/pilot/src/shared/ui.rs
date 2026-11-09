@@ -1727,6 +1727,7 @@ fn page_menu_items(menu: &PageMenu, page: &PageState) -> Vec<MenuItem> {
     const CAN_PASTE: i32 = 16;
     const CAN_SELECT_ALL: i32 = 64;
     let open = |url: &str, background: bool| Command::Open { url: url.to_owned(), background, opener: Some(menu.tab) };
+    let inspect = || action("Просмотреть код", true, vec![Command::DevTools(Some((menu.tab, menu.x.round() as i32, menu.y.round() as i32)))]);
     let mut items = Vec::new();
     let web = |url: &str| url.starts_with("http://") || url.starts_with("https://");
     if web(&menu.link) {
@@ -1749,6 +1750,8 @@ fn page_menu_items(menu: &PageMenu, page: &PageState) -> Vec<MenuItem> {
         items.push(action("Копировать", can(CAN_COPY), vec![Command::Edit(EditAction::Copy)]));
         items.push(action("Вставить", can(CAN_PASTE), vec![Command::Edit(EditAction::Paste)]));
         items.push(action("Выделить всё", can(CAN_SELECT_ALL), vec![Command::Edit(EditAction::SelectAll)]));
+        items.push(MenuItem::Separator);
+        items.push(inspect());
         return items;
     }
     let selection = menu.selection.trim();
@@ -1766,6 +1769,8 @@ fn page_menu_items(menu: &PageMenu, page: &PageState) -> Vec<MenuItem> {
     items.push(MenuItem::Separator);
     items.push(action("Копировать адрес страницы", !page.url.is_empty(), vec![Command::CopyUrl]));
     items.push(action("Выделить всё", true, vec![Command::Edit(EditAction::SelectAll)]));
+    items.push(MenuItem::Separator);
+    items.push(inspect());
     items
 }
 
