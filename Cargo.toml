@@ -14,3 +14,13 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# Блокировщик проверяет каждый запрос страницы: и в отладочной сборке — с оптимизацией.
+[profile.dev.package.adblock]
+opt-level = 3
+[profile.dev.package.regex-automata]
+opt-level = 3
+[profile.dev.package.aho-corasick]
+opt-level = 3
+[profile.dev.package.memchr]
+opt-level = 3

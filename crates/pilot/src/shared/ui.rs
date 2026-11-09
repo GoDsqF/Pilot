@@ -36,6 +36,8 @@ const LAUNCHER_ROW: f32 = 38.0;
 const LAUNCHER_TABS: usize = 5;
 const LAUNCHER_HISTORY: usize = 5;
 const LAUNCHER_FILL: Color32 = Color32::from_rgb(40, 40, 45);
+/// Кнопка блокировщика: щит и место под число.
+const SHIELD_WIDTH: f32 = 50.0;
 pub const SIDEBAR_WIDTH: f32 = 260.0;
 const SIDEBAR_MIN_WIDTH: f32 = 200.0;
 const SIDEBAR_MAX_WIDTH: f32 = 480.0;
@@ -62,6 +64,8 @@ pub struct Sidebar {
     /// Панель архива по центру окна (кнопка внизу сайдбара).
     archive_open: bool,
     archive_count: usize,
+    /// Блокировщик для активной вкладки: кнопка в верхней строке.
+    shield: ShieldView,
     icons: HashMap<TabId, TextureHandle>,
     /// Значки сайтов архива с диска (`favicons`); `None` — значка нет.
     site_icons: HashMap<String, Option<TextureHandle>>,
@@ -656,6 +660,10 @@ impl Sidebar {
         self.launcher = Some(Launcher::default());
     }
 
+    pub fn set_shield(&mut self, shield: ShieldView) {
+        self.shield = shield;
+    }
+
     /// Адреса архива, чьих значков сайтов ещё нет: загрузить с диска (`set_site_icon`).
     pub fn take_missing_icons(&mut self) -> Vec<String> {
         std::mem::take(&mut self.missing_icons)
@@ -1070,6 +1078,12 @@ impl Sidebar {
             if window_button(ui, rect, button) {
                 commands.push(command);
             }
+        }
+        if view.active.is_some() {
+            let rect = Rect::from_min_size(pos2(x - 8.0 - SHIELD_WIDTH, bar.center().y - ICON_BUTTON_SIZE / 2.0), vec2(SHIELD_WIDTH, ICON_BUTTON_SIZE));
+            x = rect.left();
+            holes.push(rect);
+            shield_button(ui, rect, &self.shield, commands);
         }
 
         // Адрес по центру окна, пока помещается между кнопками.
@@ -1601,6 +1615,56 @@ fn new_tab_row(ui: &mut egui::Ui, pending: bool) -> bool {
     response.clicked()
 }
 
+/// Блокировщик для активной вкладки, как его видит верхняя строка.
+#[derive(Clone, Default)]
+pub struct ShieldView {
+    /// Сколько запросов страницы отклонено.
+    pub blocked: u32,
+    pub enabled: bool,
+    /// Сайт вкладки (`tidy::site`); пусто — не веб-страница.
+    pub site: String,
+    pub site_on: bool,
+    /// Правила загружены.
+    pub ready: bool,
+}
+
+/// Щит и число заблокированного на странице; клик — что заблокировано и выключатели.
+fn shield_button(ui: &mut egui::Ui, rect: Rect, shield: &ShieldView, commands: &mut Vec<Command>) {
+    let response = ui.interact(rect, Id::unique("shield"), Sense::click());
+    let active = shield.enabled && shield.site_on && !shield.site.is_empty();
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 6.0, TAB_HOVERED);
+    }
+    let color = if active { ui.visuals().text_color() } else { DISABLED };
+    let center = pos2(rect.left() + 12.0, rect.center().y);
+    paint_icon(ui, center, Icon::Shield, color);
+    if active && shield.blocked > 0 {
+        let count = if shield.blocked > 999 { "999+".to_owned() } else { shield.blocked.to_string() };
+        ui.painter().text(pos2(center.x + 10.0, rect.center().y), Align2::LEFT_CENTER, count, FontId::proportional(11.5), color);
+    }
+    Popup::menu(&response).align(RectAlign::BOTTOM_END).width(260.0).show(|ui| {
+        ui.label(RichText::new("Блокировка рекламы и трекеров").strong());
+        ui.add_space(4.0);
+        if !shield.ready && shield.enabled {
+            ui.label(RichText::new("Списки правил загружаются…").weak());
+        } else if active {
+            ui.label(format!("Заблокировано на этой странице: {}", shield.blocked));
+        }
+        ui.add_space(4.0);
+        if !shield.site.is_empty() {
+            let mut on = shield.site_on;
+            let label = format!("Блокировать на {}", shield.site);
+            if ui.add_enabled(shield.enabled, egui::Checkbox::new(&mut on, label)).changed() {
+                commands.push(Command::SetAdblockSite(shield.site.clone(), on));
+            }
+        }
+        let mut everywhere = shield.enabled;
+        if ui.checkbox(&mut everywhere, "Блокировать везде").changed() {
+            commands.push(Command::SetAdblock(everywhere));
+        }
+    });
+}
+
 /// Кнопка архива внизу сайдбара: коробка и сколько в ней вкладок.
 fn archive_row(ui: &mut egui::Ui, open: bool, count: usize) -> bool {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), TAB_HEIGHT), Sense::click());
@@ -1792,6 +1856,7 @@ enum Icon {
     Search,
     History,
     Archive,
+    Shield,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1907,6 +1972,20 @@ fn paint_icon(ui: &egui::Ui, c: Pos2, icon: Icon, color: Color32) {
             let thin = Stroke::new(1.4, color);
             painter.line_segment([c, c + vec2(0.0, -3.8)], thin);
             painter.line_segment([c, c + vec2(2.8, 1.6)], thin);
+        }
+        Icon::Shield => {
+            let thin = Stroke::new(1.4, color);
+            let points = vec![
+                c + vec2(0.0, -7.0),
+                c + vec2(6.0, -4.5),
+                c + vec2(5.5, 1.5),
+                c + vec2(3.0, 5.0),
+                c + vec2(0.0, 7.0),
+                c + vec2(-3.0, 5.0),
+                c + vec2(-5.5, 1.5),
+                c + vec2(-6.0, -4.5),
+            ];
+            painter.add(Shape::closed_line(points, thin));
         }
         Icon::Archive => {
             // Коробка: крышка шире ящика, на ящике — ручка.

@@ -45,6 +45,10 @@ pub enum Command {
     TogglePin,
     /// Через сколько часов использования убирать вкладки в архив; 0 — не убирать.
     SetTidyHours(u32),
+    /// Блокировщик рекламы везде.
+    SetAdblock(bool),
+    /// Блокировщик на сайте (`tidy::site`): `false` — сайт в исключениях.
+    SetAdblockSite(String, bool),
     ToggleSidebar,
     /// `None` — активная.
     Close(Option<TabId>),
@@ -91,6 +95,12 @@ pub enum AppEvent {
     SharedTexturesFailed,
     /// Значок страницы и он же в PNG (для `favicons`); `None` — у страницы значка нет.
     Favicon(TabId, Option<(egui::ColorImage, Vec<u8>)>),
+    /// Блокировщик отклонил запрос страницы вкладки (`shield`).
+    Blocked(TabId),
+    /// Скрипт замера встал в документ вкладки: можно отдать ему стили скрытия рекламы.
+    World(TabId),
+    /// Новые классы и id на странице — для общих правил скрытия (`shield::generic_css`).
+    Classes(TabId, Vec<String>, Vec<String>),
     /// Играет ли звук на странице вкладки (`video`): такую не убираем в архив.
     Sound(TabId, bool),
     /// Страница пользуется камерой или микрофоном.
@@ -1122,6 +1132,19 @@ wrap_request_handler! {
     }
 
     impl RequestHandler {
+        fn resource_request_handler(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _request: Option<&mut Request>,
+            _is_navigation: c_int,
+            _is_download: c_int,
+            _request_initiator: Option<&CefString>,
+            _disable_default_handling: Option<&mut c_int>,
+        ) -> Option<ResourceRequestHandler> {
+            Some(PilotResourceHandler::new(self.engine.clone(), self.tab))
+        }
+
         // Ctrl+клик и средний клик по ссылке приходят сюда, а не в `on_before_popup`.
         fn on_open_urlfrom_tab(
             &self,
@@ -1139,6 +1162,45 @@ wrap_request_handler! {
                 self.engine.open_from_page(self.tab, &url, is_background(target_disposition));
             }
             1
+        }
+    }
+}
+
+// Сетевой поток CEF: каждый запрос страницы — через блокировщик (`shield`).
+wrap_resource_request_handler! {
+    struct PilotResourceHandler {
+        engine: Arc<Engine>,
+        tab: TabId,
+    }
+
+    impl ResourceRequestHandler {
+        fn on_before_resource_load(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _callback: Option<&mut Callback>,
+        ) -> ReturnValue {
+            let Some(request) = request else {
+                return ReturnValue::CONTINUE;
+            };
+            let resource = request.resource_type();
+            if sys::cef_resource_type_t::from(resource) == sys::cef_resource_type_t::RT_MAIN_FRAME {
+                super::shield::reset(self.tab);
+                return ReturnValue::CONTINUE;
+            }
+            let url = CefString::from(&request.url()).to_string();
+            let page = browser
+                .and_then(|browser| browser.main_frame())
+                .map(|frame| CefString::from(&frame.url()).to_string())
+                .unwrap_or_default();
+            let document = frame.map(|frame| CefString::from(&frame.url()).to_string()).unwrap_or_default();
+            if super::shield::check(&url, &page, &document, resource) {
+                super::shield::note_blocked(self.tab);
+                self.engine.notify(AppEvent::Blocked(self.tab));
+                return ReturnValue::CANCEL;
+            }
+            ReturnValue::CONTINUE
         }
     }
 }

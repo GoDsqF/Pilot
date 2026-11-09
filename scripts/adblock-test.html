@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>pending</title>
+<body style="font:18px sans-serif;background:#fff">
+<p>Ad block test: an ad script request and two ad blocks (generic and site rules).</p>
+<div class="adsbygoogle-box" id="generic" style="height:60px;background:#fcc">GENERIC AD (.adsbygoogle-box)</div>
+<div id="later"></div>
+<script>
+let state = 'pending';
+const s = document.createElement('script');
+s.src = 'https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js';
+s.onload = () => { state = 'loaded'; };
+s.onerror = () => { state = 'blocked'; };
+document.head.appendChild(s);
+// An ad block that appears later: the page watcher must catch it too.
+setTimeout(() => {
+  document.getElementById('later').innerHTML = '<div class="ad-banner-300x250" id="late" style="height:60px;background:#fcc">LATE AD (.ad-banner-300x250)</div>';
+}, 1500);
+const hidden = (id) => { const el = document.getElementById(id); return el ? getComputedStyle(el).display === 'none' : 'none-yet'; };
+setInterval(() => { document.title = `script=${state} generic=${hidden('generic')} late=${hidden('late')}`; }, 300);
+</script>

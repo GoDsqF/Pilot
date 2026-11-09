@@ -105,6 +105,47 @@ const SCRIPT: &str = r#"(() => {
   };
   for (const type of ['play', 'playing', 'pause', 'ended', 'volumechange', 'emptied'])
     addEventListener(type, hearing, options);
+  // Блокировщик (`shield`): стили скрытия рекламы и классы/id элементов для общих правил.
+  let hiding = null;
+  globalThis.pilotHide = (css) => {
+    if (!css) return;
+    if (!hiding || !hiding.isConnected) {
+      hiding = document.createElement('style');
+      (document.head || document.documentElement).appendChild(hiding);
+    }
+    hiding.textContent += css;
+  };
+  const names = new Set();
+  let fresh = { c: [], i: [] }, flushing = 0, watching = null;
+  const flush = () => {
+    flushing = 0;
+    while (fresh.c.length || fresh.i.length) {
+      const part = { c: fresh.c.splice(0, 2000), i: fresh.i.splice(0, 2000) };
+      send('classes:' + JSON.stringify(part));
+    }
+  };
+  const remember = (el) => {
+    if (el.id && !names.has('#' + el.id)) { names.add('#' + el.id); fresh.i.push(el.id); }
+    if (el.classList) for (const c of el.classList) if (!names.has('.' + c)) { names.add('.' + c); fresh.c.push(c); }
+  };
+  const scan = (node) => {
+    if (node.nodeType !== 1) return;
+    remember(node);
+    for (const el of node.querySelectorAll('[id],[class]')) remember(el);
+  };
+  globalThis.pilotCollect = () => {
+    if (watching) return;
+    if (document.documentElement) scan(document.documentElement);
+    watching = new MutationObserver((changes) => {
+      for (const change of changes) {
+        if (change.type === 'attributes') remember(change.target);
+        else for (const node of change.addedNodes) scan(node);
+      }
+      if (!flushing) flushing = setTimeout(flush, 100);
+    });
+    watching.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'id'] });
+    flush();
+  };
   addEventListener('pointerdown', () => snap(false), options);
   addEventListener('keydown', () => snap(false), options);
   addEventListener('blur', (event) => { if (event.target === window) snap(true); }, options);
@@ -140,6 +181,9 @@ pub fn attach(browser: &Browser, tab: TabId, proxy: EventLoopProxy<AppEvent>) ->
 
 const ID_FRAME_TREE: i64 = 1;
 const ID_WORLD: i64 = 2;
+/// Выражения блокировщика: каждое со своим номером (одинаковые DevTools отклоняет), от этого вверх.
+const ID_EVALUATE: i64 = 1000;
+static NEXT_EVALUATE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(ID_EVALUATE);
 const ID_LAYOUT_BEFORE: i64 = 20;
 const ID_LAYOUT_AFTER: i64 = 21;
 
@@ -173,6 +217,13 @@ pub fn layout_request(tab: TabId, after: bool) -> Option<String> {
     let (id, expression) =
         if after { (ID_LAYOUT_AFTER, "pilotLayoutAfter()") } else { (ID_LAYOUT_BEFORE, "pilotLayoutBefore()") };
     let params = serde_json::json!({ "expression": expression, "contextId": context(tab)?, "returnByValue": true });
+    Some(message(id, "Runtime.evaluate", params))
+}
+
+/// Выполнить выражение в мире скрипта замера вкладки (стили блокировщика).
+pub fn evaluate(tab: TabId, expression: &str) -> Option<String> {
+    let params = serde_json::json!({ "expression": expression, "contextId": context(tab)? });
+    let id = NEXT_EVALUATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Some(message(id, "Runtime.evaluate", params))
 }
 
@@ -266,6 +317,8 @@ wrap_dev_tools_message_observer! {
             if message["method"] == "Runtime.bindingCalled" {
                 if let Some(sound) = parse_sound(&message["params"]) {
                     let _ = self.proxy.send_event(AppEvent::Sound(self.tab, sound));
+                } else if let Some((classes, ids)) = parse_classes(&message["params"]) {
+                    let _ = self.proxy.send_event(AppEvent::Classes(self.tab, classes, ids));
                 } else if let Some(video) = parse(&message["params"]) {
                     let _ = self.proxy.send_event(AppEvent::Video(self.tab, video));
                 }
@@ -273,6 +326,10 @@ wrap_dev_tools_message_observer! {
                 eprintln!("[pilot] video probe: DevTools call {} failed: {error}", message["id"]);
             } else if let Some(messages) = next(&message) {
                 let _ = self.proxy.send_event(AppEvent::DevTools(self.tab, messages));
+                if id == Some(ID_WORLD) {
+                    // После скрипта замера: он уже будет в мире, когда придут стили.
+                    let _ = self.proxy.send_event(AppEvent::World(self.tab));
+                }
             }
             1
         }
@@ -294,6 +351,26 @@ struct Measured {
     a: f32,
     vw: f32,
     vh: f32,
+}
+
+#[derive(Deserialize)]
+struct Names {
+    c: Vec<String>,
+    i: Vec<String>,
+}
+
+/// Классы и id со страницы для общих правил скрытия: числом и длиной в пределах.
+fn parse_classes(params: &serde_json::Value) -> Option<(Vec<String>, Vec<String>)> {
+    let called = BindingCalled::deserialize(params).ok()?;
+    let json = called.payload.strip_prefix("classes:").filter(|_| called.name == BINDING)?;
+    if json.len() > 512 * 1024 {
+        return None;
+    }
+    let names: Names = serde_json::from_str(json).ok()?;
+    let keep = |list: Vec<String>| -> Vec<String> {
+        list.into_iter().filter(|name| !name.is_empty() && name.len() <= 200).take(super::shield::MAX_NAMES).collect()
+    };
+    Some((keep(names.c), keep(names.i)))
 }
 
 fn parse_sound(params: &serde_json::Value) -> Option<bool> {

@@ -9,8 +9,10 @@ use super::history::History;
 use super::osr::{self, Keyboard};
 use super::platform;
 use super::session::Store;
+use super::settings::Settings;
+use super::shield;
 use super::tidy::{self, Archive, Clock};
-use super::ui::{BACKGROUND, SIDEBAR_WIDTH, FlipBlock, FlipLayers, PageFit, PageGeometry, PageLayers, Sidebar, Tuning, VideoZoom, WindowFrame, ZoomLayers, resolve_input};
+use super::ui::{BACKGROUND, SIDEBAR_WIDTH, FlipBlock, FlipLayers, PageFit, PageGeometry, PageLayers, ShieldView, Sidebar, Tuning, VideoZoom, WindowFrame, ZoomLayers, resolve_input};
 use super::video::{self, Layout, VideoRect};
 use cef::{
     CefString, CompositionUnderline, ImplBrowser as _, ImplBrowserHost as _, MouseButtonType, MouseEvent,
@@ -548,12 +550,14 @@ pub struct Shell {
     sites: HashMap<String, u64>,
     archive: Archive,
     archive_store: Store<Archive>,
-    settings: tidy::Settings,
-    settings_store: Store<tidy::Settings>,
+    settings: Settings,
+    settings_store: Store<Settings>,
     tidy_at: Instant,
     /// Вкладки со звуком и с камерой/микрофоном: их не убираем.
     sounding: HashSet<TabId>,
     capturing: HashSet<TabId>,
+    /// Вкладки с общими правилами скрытия: исключения страницы (`shield::Cosmetic::generic`).
+    cosmetic: HashMap<TabId, HashSet<String>>,
     save_at: Option<Instant>,
     /// `PILOT_FRAME_LOG=<файл>`: время, положение страницы и работа каждого кадра.
     frame_log: Option<std::fs::File>,
@@ -579,7 +583,7 @@ impl Shell {
         proxy: EventLoopProxy<AppEvent>,
         session: Store,
         archive_store: Store<Archive>,
-        settings_store: Store<tidy::Settings>,
+        settings_store: Store<Settings>,
         favicons: Favicons,
         history: History,
         gpu: Gpu,
@@ -621,11 +625,12 @@ impl Shell {
             sites: HashMap::new(),
             archive: Archive::default(),
             archive_store,
-            settings: tidy::Settings::default(),
+            settings: Settings::default(),
             settings_store,
             tidy_at: Instant::now() + tidy::tick(),
             sounding: HashSet::new(),
             capturing: HashSet::new(),
+            cosmetic: HashMap::new(),
             save_at: None,
             frame_log: std::env::var_os("PILOT_FRAME_LOG").and_then(|path| std::fs::File::create(path).ok()),
             focus_in_shell: false,
@@ -1015,6 +1020,7 @@ impl Shell {
         self.clock = Clock::new(session.clock);
         self.sites = std::mem::take(&mut session.sites);
         self.settings = self.settings_store.load();
+        shield::configure(self.settings.adblock, &self.settings.adblock_off);
         self.archive = self.archive_store.load();
         self.archive.prune(tidy::unix_now());
         // Первая проверка вскоре после старта: вкладки могли устареть ещё в прошлый раз.
@@ -1062,6 +1068,45 @@ impl Shell {
         let _ = self.settings_store.save(&self.settings);
     }
 
+    /// Блокировщик включили или выключили: страница грузится заново, уже с новыми правилами.
+    fn adblock_changed(&mut self) {
+        shield::configure(self.settings.adblock, &self.settings.adblock_off);
+        self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
+        self.engine.run(Command::Reload);
+        self.request_redraw();
+    }
+
+    fn send_dev_tools_all(&self, tab: TabId, messages: impl IntoIterator<Item = String>) {
+        let browser = self.engine.browsers().into_iter().find(|(id, _)| *id == tab);
+        if let Some(host) = browser.and_then(|(_, browser)| browser.host()) {
+            for message in messages {
+                host.send_dev_tools_message(Some(message.as_bytes()));
+            }
+        }
+    }
+
+    /// Скрипт замера встал в новый документ: стили скрытия рекламы по правилам сайта и, если
+    /// можно, сбор классов страницы для общих правил.
+    fn apply_cosmetic(&mut self, tab: TabId) {
+        self.cosmetic.remove(&tab);
+        let view = self.engine.view();
+        let Some(url) = view.tabs.iter().find(|info| info.id == tab).map(|info| info.page.url.clone()) else {
+            return;
+        };
+        let Some(cosmetic) = shield::cosmetic(&url) else {
+            return;
+        };
+        let mut messages = Vec::new();
+        if !cosmetic.css.is_empty() {
+            messages.extend(video::evaluate(tab, &format!("pilotHide({})", serde_json::Value::String(cosmetic.css))));
+        }
+        if let Some(exceptions) = cosmetic.generic {
+            self.cosmetic.insert(tab, exceptions);
+            messages.extend(video::evaluate(tab, "pilotCollect()"));
+        }
+        self.send_dev_tools_all(tab, messages);
+    }
+
     /// Отметка часов: активная вкладка и её сайт используются сейчас.
     fn touch(&mut self) -> u64 {
         let now = self.clock.now();
@@ -1076,6 +1121,9 @@ impl Shell {
     /// Давно не открытые вкладки — в архив (`tidy::stale`).
     fn tidy(&mut self) {
         self.tidy_at = Instant::now() + tidy::tick();
+        if self.context_ready {
+            shield::refresh_lists();
+        }
         let now = self.touch();
         tidy::prune_sites(&mut self.sites, now);
         if self.settings.tidy_hours == 0 || self.fullscreen.is_some() {
@@ -1177,6 +1225,17 @@ impl Shell {
                 self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
                 self.request_redraw();
             }
+            Command::SetAdblock(on) => {
+                self.settings.adblock = on;
+                self.adblock_changed();
+            }
+            Command::SetAdblockSite(site, on) => {
+                self.settings.adblock_off.retain(|off| *off != site);
+                if !on {
+                    self.settings.adblock_off.push(site);
+                }
+                self.adblock_changed();
+            }
             Command::ReopenClosed => {
                 if let Some(url) = self.engine.reopen_url() {
                     self.open_tab(&url, false, None);
@@ -1247,6 +1306,7 @@ impl Shell {
         // Без страницы нет ни звука, ни камеры.
         self.sounding.retain(|id| placed.contains_key(id));
         self.capturing.retain(|id| placed.contains_key(id));
+        self.cosmetic.retain(|id, _| placed.contains_key(id));
         self.touch();
         self.record_history();
         self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
@@ -1470,6 +1530,15 @@ impl Shell {
         };
         let view = self.engine.view();
         self.sidebar.set_maximized(gfx.window().is_maximized());
+        let page_url = view.active_page().map(|page| page.url.as_str()).unwrap_or_default();
+        let site = if engine::is_web_url(page_url) { tidy::site(page_url).to_owned() } else { String::new() };
+        self.sidebar.set_shield(ShieldView {
+            blocked: view.active.map_or(0, shield::blocked),
+            enabled: self.settings.adblock,
+            site_on: !self.settings.adblock_off.contains(&site),
+            site,
+            ready: shield::is_ready(),
+        });
         let sidebar = &mut self.sidebar;
         let history = &self.history;
         let archive = &self.archive;
@@ -1978,12 +2047,20 @@ impl ApplicationHandler<AppEvent> for Shell {
                 self.note(&format!("video {:?} vp={:.3}", video.rect, video.viewport));
                 self.videos.insert(tab, video);
             }
-            AppEvent::DevTools(tab, messages) => {
-                let browser = self.engine.browsers().into_iter().find(|(id, _)| *id == tab);
-                if let Some(host) = browser.and_then(|(_, browser)| browser.host()) {
-                    for message in messages {
-                        host.send_dev_tools_message(Some(message.as_bytes()));
+            AppEvent::DevTools(tab, messages) => self.send_dev_tools_all(tab, messages),
+            AppEvent::World(tab) => self.apply_cosmetic(tab),
+            AppEvent::Classes(tab, classes, ids) => {
+                if let Some(exceptions) = self.cosmetic.get(&tab) {
+                    let css = shield::generic_css(&classes, &ids, exceptions);
+                    if !css.is_empty() {
+                        let messages = video::evaluate(tab, &format!("pilotHide({})", serde_json::Value::String(css)));
+                        self.send_dev_tools_all(tab, messages);
                     }
+                }
+            }
+            AppEvent::Blocked(tab) => {
+                if self.engine.active() == Some(tab) {
+                    self.request_redraw();
                 }
             }
             AppEvent::Layout(tab, after, layout) => {

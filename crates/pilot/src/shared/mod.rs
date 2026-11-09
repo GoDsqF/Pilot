@@ -16,7 +16,9 @@ pub mod osr;
 pub mod platform;
 pub mod resources;
 pub mod session;
+pub mod settings;
 pub mod shell;
+pub mod shield;
 pub mod tidy;
 pub mod ui;
 pub mod video;
@@ -116,6 +118,7 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
     );
 
     {
+        shield::start(profile.join("Shield"));
         let store = session::Store::new(profile.join("session.json"));
         let archive = session::Store::new(profile.join("archive.json"));
         let settings = session::Store::new(profile.join("settings.json"));

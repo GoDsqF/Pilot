@@ -130,23 +130,6 @@ impl Archive {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Settings {
-    /// Через сколько часов использования убирать вкладки; 0 — не убирать.
-    #[serde(default = "default_hours")]
-    pub tidy_hours: u32,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self { tidy_hours: DEFAULT_HOURS }
-    }
-}
-
-fn default_hours() -> u32 {
-    DEFAULT_HOURS
-}
-
 pub fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
 }
