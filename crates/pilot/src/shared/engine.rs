@@ -47,6 +47,17 @@ pub enum Command {
     SetTidyHours(u32),
     /// Блокировщик рекламы везде.
     SetAdblock(bool),
+    /// Адрес активной страницы — в буфер обмена (Ctrl+Shift+C).
+    CopyUrl,
+    /// Текст в буфер обмена, с подсказкой «Скопировано».
+    CopyText(String),
+    /// Правка в странице (меню страницы): в фрейме с фокусом.
+    Edit(EditAction),
+    ReloadTab(TabId),
+    /// Закрыть все обычные вкладки, кроме этой.
+    CloseOthers(TabId),
+    /// Закрыть обычные вкладки ниже этой.
+    CloseBelow(TabId),
     /// Блокировщик на сайте (`tidy::site`): `false` — сайт в исключениях.
     SetAdblockSite(String, bool),
     ToggleSidebar,
@@ -67,6 +78,31 @@ pub enum Command {
     ToggleMaximize,
     CloseWindow,
     DragWindow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EditAction {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
+
+/// Правый клик по странице: где и что под курсором. Меню рисует интерфейс (OSR: своего у CEF нет).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PageMenu {
+    pub tab: TabId,
+    /// Точка в области страницы, DIP.
+    pub x: f32,
+    pub y: f32,
+    pub link: String,
+    pub image: String,
+    pub selection: String,
+    pub editable: bool,
+    /// `CM_EDITFLAG_*`: что можно сделать в поле.
+    pub edit: i32,
 }
 
 pub enum AppEvent {
@@ -95,6 +131,7 @@ pub enum AppEvent {
     SharedTexturesFailed,
     /// Значок страницы и он же в PNG (для `favicons`); `None` — у страницы значка нет.
     Favicon(TabId, Option<(egui::ColorImage, Vec<u8>)>),
+    PageMenu(PageMenu),
     /// Блокировщик отклонил запрос страницы вкладки (`shield`).
     Blocked(TabId),
     /// Скрипт замера встал в документ вкладки: можно отдать ему стили скрытия рекламы.
@@ -616,6 +653,32 @@ impl Engine {
         }
     }
 
+    pub fn reload_tab(&self, id: TabId) {
+        let browser = self.tabs().list.iter().find(|tab| tab.id == id).and_then(|tab| tab.browser.clone());
+        if let Some(browser) = browser {
+            browser.reload();
+        }
+    }
+
+    /// Обычные вкладки, кроме `keep`; `below` — только ниже неё.
+    pub fn close_others(&self, keep: TabId, below: bool) {
+        let ids: Vec<TabId> = {
+            let tabs = self.tabs();
+            let Some(at) = tabs.position(keep) else {
+                return;
+            };
+            tabs.list
+                .iter()
+                .enumerate()
+                .filter(|(index, tab)| tab.id != keep && tab.pin.is_none() && (!below || *index > at))
+                .map(|(_, tab)| tab.id)
+                .collect()
+        };
+        for id in ids {
+            self.close(Some(id));
+        }
+    }
+
     /// Возвращает `false`, если закрывать нечего и можно выходить сразу.
     pub fn close_all(&self) -> bool {
         let ids: Vec<TabId> = {
@@ -707,6 +770,19 @@ impl Engine {
             Command::Forward => browser.go_forward(),
             Command::Reload => browser.reload(),
             Command::Stop => browser.stop_load(),
+            Command::Edit(action) => {
+                let Some(frame) = browser.focused_frame().or_else(|| browser.main_frame()) else {
+                    return;
+                };
+                match action {
+                    EditAction::Undo => frame.undo(),
+                    EditAction::Redo => frame.redo(),
+                    EditAction::Cut => frame.cut(),
+                    EditAction::Copy => frame.copy(),
+                    EditAction::Paste => frame.paste(),
+                    EditAction::SelectAll => frame.select_all(),
+                }
+            }
             _ => {}
         }
     }
@@ -891,6 +967,10 @@ wrap_client! {
 
         fn load_handler(&self) -> Option<LoadHandler> {
             Some(PilotLoadHandler::new(self.engine.clone(), self.tab))
+        }
+
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+            Some(PilotContextMenu::new(self.engine.clone(), self.tab))
         }
 
         fn request_handler(&self) -> Option<RequestHandler> {
@@ -1161,6 +1241,46 @@ wrap_request_handler! {
             if user_gesture != 0 && is_web_url(&url) {
                 self.engine.open_from_page(self.tab, &url, is_background(target_disposition));
             }
+            1
+        }
+    }
+}
+
+wrap_context_menu_handler! {
+    struct PilotContextMenu {
+        engine: Arc<Engine>,
+        tab: TabId,
+    }
+
+    impl ContextMenuHandler {
+        // Меню CEF не показываем: своё рисует интерфейс, действия — через `Command`.
+        fn run_context_menu(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            params: Option<&mut ContextMenuParams>,
+            _model: Option<&mut MenuModel>,
+            callback: Option<&mut RunContextMenuCallback>,
+        ) -> c_int {
+            if let Some(callback) = callback {
+                callback.cancel();
+            }
+            let Some(params) = params else {
+                return 1;
+            };
+            let text = |value: CefStringUserfree| CefString::from(&value).to_string();
+            let image = if params.has_image_contents() != 0 { text(params.source_url()) } else { String::new() };
+            let menu = PageMenu {
+                tab: self.tab,
+                x: params.xcoord() as f32,
+                y: params.ycoord() as f32,
+                link: text(params.link_url()),
+                image,
+                selection: text(params.selection_text()),
+                editable: params.is_editable() != 0,
+                edit: sys::cef_context_menu_edit_state_flags_t::from(params.edit_state_flags()).0,
+            };
+            self.engine.notify(AppEvent::PageMenu(menu));
             1
         }
     }

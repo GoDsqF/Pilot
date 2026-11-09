@@ -1,6 +1,6 @@
 //! Интерфейс на egui: сайдбар с адресной строкой и вкладками. С CEF говорит только через `Command`.
 
-use super::engine::{Command, PageState, TabId, TabInfo, TabsView};
+use super::engine::{Command, EditAction, PageMenu, PageState, TabId, TabInfo, TabsView};
 use super::history::{self, History};
 use super::tidy::{self, Archive, Archived};
 use super::{keys, platform};
@@ -28,7 +28,8 @@ const WINDOW_BUTTON_WIDTH: f32 = 40.0;
 const ADDRESS_MAX_WIDTH: f32 = 640.0;
 const ICON_SIZE: f32 = 16.0;
 const TAB_HEIGHT: f32 = 34.0;
-const MENU_WIDTH: f32 = 120.0;
+const MENU_WIDTH: f32 = 200.0;
+const PAGE_MENU_WIDTH: f32 = 240.0;
 const LAUNCHER_WIDTH: f32 = 600.0;
 const LAUNCHER_FIELD: f32 = 50.0;
 const LAUNCHER_ROW: f32 = 38.0;
@@ -66,6 +67,10 @@ pub struct Sidebar {
     archive_count: usize,
     /// Блокировщик для активной вкладки: кнопка в верхней строке.
     shield: ShieldView,
+    /// Меню правого клика по странице: что под курсором и где (точки egui).
+    page_menu: Option<(PageMenu, egui::Pos2)>,
+    /// Короткая подсказка под верхней строкой («Адрес скопирован») и когда показана.
+    toast: Option<(String, f64)>,
     icons: HashMap<TabId, TextureHandle>,
     /// Значки сайтов архива с диска (`favicons`); `None` — значка нет.
     site_icons: HashMap<String, Option<TextureHandle>>,
@@ -664,6 +669,15 @@ impl Sidebar {
         self.shield = shield;
     }
 
+    pub fn open_page_menu(&mut self, menu: PageMenu, at: egui::Pos2) {
+        self.page_menu = Some((menu, at));
+    }
+
+    /// Подсказка показывается с ближайшего кадра.
+    pub fn toast(&mut self, text: &str) {
+        self.toast = Some((text.to_owned(), f64::NAN));
+    }
+
     /// Адреса архива, чьих значков сайтов ещё нет: загрузить с диска (`set_site_icon`).
     pub fn take_missing_icons(&mut self) -> Vec<String> {
         std::mem::take(&mut self.missing_icons)
@@ -776,6 +790,10 @@ impl Sidebar {
             self.caption = None;
             self.archive_panel(ui, archive, tidy_hours, commands);
         }
+        if self.page_menu.is_some() {
+            self.page_menu(ui, view, commands);
+        }
+        self.paint_toast(ui);
         geometry
     }
 
@@ -1009,6 +1027,7 @@ impl Sidebar {
         self.visible.is_some_and(|rect| rect.contains(pos))
             || self.launcher.is_some()
             || self.archive_open
+            || self.page_menu.is_some()
             || self.width_drag.is_some()
             || Popup::is_any_open(ctx)
     }
@@ -1264,6 +1283,78 @@ impl Sidebar {
         }
     }
 
+    /// Меню правого клика по странице: ссылка, картинка, выделение, поле ввода, сама страница.
+    fn page_menu(&mut self, ui: &mut egui::Ui, view: &TabsView, commands: &mut Vec<Command>) {
+        let Some((menu, at)) = self.page_menu.clone() else {
+            return;
+        };
+        let page = view.tabs.iter().find(|tab| tab.id == menu.tab).map(|tab| &tab.page);
+        if page.is_none() || ui.input(|input| input.key_pressed(Key::Escape)) {
+            self.page_menu = None;
+            commands.push(Command::FocusPage);
+            return;
+        }
+        let page = page.unwrap();
+        let items = page_menu_items(&menu, page);
+        let mut chosen = None;
+        let area = egui::Area::new(Id::unique("page-menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(at)
+            .constrain(true)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::menu(ui.style()).show(ui, |ui| {
+                    ui.set_width(PAGE_MENU_WIDTH);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for (index, item) in items.iter().enumerate() {
+                        match item {
+                            MenuItem::Separator => {
+                                ui.separator();
+                            }
+                            MenuItem::Action { label, enabled, .. } => {
+                                let button = egui::Button::new(label.as_str()).frame(false).min_size(vec2(PAGE_MENU_WIDTH, 24.0));
+                                if ui.add_enabled(*enabled, button).clicked() {
+                                    chosen = Some(index);
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+        if let Some(MenuItem::Action { commands: actions, .. }) = chosen.map(|index| &items[index]) {
+            self.page_menu = None;
+            commands.push(Command::FocusPage);
+            commands.extend(actions.iter().cloned());
+        } else if area.response.clicked_elsewhere() {
+            self.page_menu = None;
+            commands.push(Command::FocusPage);
+        }
+    }
+
+    fn paint_toast(&mut self, ui: &mut egui::Ui) {
+        const SHOW: f64 = 1.6;
+        let now = ui.input(|input| input.time);
+        let Some((text, since)) = &mut self.toast else {
+            return;
+        };
+        if since.is_nan() {
+            *since = now;
+        }
+        let age = now - *since;
+        if age > SHOW {
+            self.toast = None;
+            return;
+        }
+        let alpha = ((SHOW - age) / 0.3).min(1.0) as f32;
+        let full = ui.max_rect();
+        let galley = ui.painter().layout_no_wrap(text.clone(), FontId::proportional(13.0), Color32::WHITE.gamma_multiply(alpha));
+        let rect = Rect::from_center_size(pos2(full.center().x, full.top() + BAR_HEIGHT + 22.0), galley.size() + vec2(28.0, 14.0));
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::unique("toast")));
+        painter.rect_filled(rect, 8.0, LAUNCHER_FILL.gamma_multiply(alpha));
+        painter.rect_stroke(rect, 8.0, Stroke::new(1.0, Color32::from_gray(70).gamma_multiply(alpha)), egui::StrokeKind::Inside);
+        painter.galley(rect.center() - galley.size() / 2.0, galley, Color32::WHITE);
+        ui.ctx().request_repaint();
+    }
+
     /// Архив по центру окна: срок очистки и убранные вкладки, клик — вернуть вкладку.
     fn archive_panel(&mut self, ui: &mut egui::Ui, archive: &Archive, tidy_hours: u32, commands: &mut Vec<Command>) {
         let escape = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
@@ -1398,6 +1489,8 @@ impl Sidebar {
 
         if std::mem::take(&mut self.focus_requested) {
             response.request_focus();
+            // Фокус появится в следующем кадре: поле должно в нём остаться, а не смениться адресом.
+            self.editing = true;
             ui.ctx().request_repaint();
         }
         if response.gained_focus() {
@@ -1546,27 +1639,28 @@ impl Sidebar {
 }
 
 fn tab_menu(response: &egui::Response, tab: &TabInfo, commands: &mut Vec<Command>) {
-    // Меню влево от курсора: вправо оно уйдёт под окно страницы, egui поверх неё не рисует.
-    Popup::context_menu(response)
-        .align(RectAlign::BOTTOM_END)
-        .width(MENU_WIDTH)
-        .show(|ui| {
-            let (pin_label, close_label) = if tab.pinned {
-                ("Открепить", (!tab.sleeping).then_some("Выгрузить"))
-            } else {
-                ("Закрепить", Some("Закрыть"))
-            };
-            if ui.button(pin_label).clicked() {
-                commands.push(Command::Pin(tab.id, !tab.pinned));
+    Popup::context_menu(response).width(MENU_WIDTH).show(|ui| {
+        let mut item = |ui: &mut egui::Ui, label: &str, enabled: bool, command: Command| {
+            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                commands.push(command);
                 ui.close();
             }
-            if let Some(label) = close_label {
-                if ui.button(label).clicked() {
-                    commands.push(Command::Close(Some(tab.id)));
-                    ui.close();
-                }
-            }
-        });
+        };
+        let url = tab.page.url.clone();
+        let web = url.starts_with("http://") || url.starts_with("https://");
+        item(ui, "Копировать адрес", !url.is_empty(), Command::CopyText(url.clone()));
+        item(ui, "Обновить", !tab.sleeping, Command::ReloadTab(tab.id));
+        item(ui, "Дублировать", web, Command::Open { url, background: false, opener: Some(tab.id) });
+        ui.separator();
+        item(ui, if tab.pinned { "Открепить" } else { "Закрепить" }, true, Command::Pin(tab.id, !tab.pinned));
+        if tab.pinned {
+            item(ui, "Выгрузить", !tab.sleeping, Command::Close(Some(tab.id)));
+        } else {
+            item(ui, "Закрыть", true, Command::Close(Some(tab.id)));
+            item(ui, "Закрыть другие вкладки", true, Command::CloseOthers(tab.id));
+            item(ui, "Закрыть вкладки ниже", true, Command::CloseBelow(tab.id));
+        }
+    });
 }
 
 fn dev_panel(ui: &mut egui::Ui, tuning: &mut Tuning) {
@@ -1613,6 +1707,66 @@ fn new_tab_row(ui: &mut egui::Ui, pending: bool) -> bool {
         color,
     );
     response.clicked()
+}
+
+enum MenuItem {
+    Separator,
+    Action { label: String, enabled: bool, commands: Vec<Command> },
+}
+
+fn action(label: &str, enabled: bool, commands: Vec<Command>) -> MenuItem {
+    MenuItem::Action { label: label.to_owned(), enabled, commands }
+}
+
+/// Пункты меню страницы, как в обычных браузерах: сначала то, по чему кликнули.
+fn page_menu_items(menu: &PageMenu, page: &PageState) -> Vec<MenuItem> {
+    const CAN_UNDO: i32 = 1;
+    const CAN_REDO: i32 = 2;
+    const CAN_CUT: i32 = 4;
+    const CAN_COPY: i32 = 8;
+    const CAN_PASTE: i32 = 16;
+    const CAN_SELECT_ALL: i32 = 64;
+    let open = |url: &str, background: bool| Command::Open { url: url.to_owned(), background, opener: Some(menu.tab) };
+    let mut items = Vec::new();
+    let web = |url: &str| url.starts_with("http://") || url.starts_with("https://");
+    if web(&menu.link) {
+        items.push(action("Открыть ссылку в новой вкладке", true, vec![open(&menu.link, false)]));
+        items.push(action("Открыть в фоновой вкладке", true, vec![open(&menu.link, true)]));
+        items.push(action("Копировать адрес ссылки", true, vec![Command::CopyText(menu.link.clone())]));
+        items.push(MenuItem::Separator);
+    }
+    if web(&menu.image) {
+        items.push(action("Открыть изображение в новой вкладке", true, vec![open(&menu.image, false)]));
+        items.push(action("Копировать адрес изображения", true, vec![Command::CopyText(menu.image.clone())]));
+        items.push(MenuItem::Separator);
+    }
+    if menu.editable {
+        let can = |flag: i32| menu.edit & flag != 0;
+        items.push(action("Отменить", can(CAN_UNDO), vec![Command::Edit(EditAction::Undo)]));
+        items.push(action("Повторить", can(CAN_REDO), vec![Command::Edit(EditAction::Redo)]));
+        items.push(MenuItem::Separator);
+        items.push(action("Вырезать", can(CAN_CUT), vec![Command::Edit(EditAction::Cut)]));
+        items.push(action("Копировать", can(CAN_COPY), vec![Command::Edit(EditAction::Copy)]));
+        items.push(action("Вставить", can(CAN_PASTE), vec![Command::Edit(EditAction::Paste)]));
+        items.push(action("Выделить всё", can(CAN_SELECT_ALL), vec![Command::Edit(EditAction::SelectAll)]));
+        return items;
+    }
+    let selection = menu.selection.trim();
+    if !selection.is_empty() {
+        items.push(action("Копировать", true, vec![Command::Edit(EditAction::Copy)]));
+        let short: String = selection.chars().take(24).collect();
+        let label = if short.len() < selection.len() { format!("Искать «{short}…»") } else { format!("Искать «{short}»") };
+        let url = format!("{SEARCH_URL}{}", percent_encode(&selection.chars().take(400).collect::<String>()));
+        items.push(action(&label, true, vec![open(&url, false)]));
+        items.push(MenuItem::Separator);
+    }
+    items.push(action("Назад", page.can_go_back, vec![Command::Back]));
+    items.push(action("Вперёд", page.can_go_forward, vec![Command::Forward]));
+    items.push(action("Обновить", true, vec![Command::Reload]));
+    items.push(MenuItem::Separator);
+    items.push(action("Копировать адрес страницы", !page.url.is_empty(), vec![Command::CopyUrl]));
+    items.push(action("Выделить всё", true, vec![Command::Edit(EditAction::SelectAll)]));
+    items
 }
 
 /// Блокировщик для активной вкладки, как его видит верхняя строка.

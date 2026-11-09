@@ -38,6 +38,11 @@ const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
 /// Chromium: «нет диапазона» для IME.
 const NO_RANGE: Range = Range { from: u32::MAX, to: u32::MAX };
 
+fn test_input() -> bool {
+    static TEST_INPUT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TEST_INPUT.get_or_init(|| std::env::var_os("PILOT_TEST_INPUT").is_some_and(|value| value == "1"))
+}
+
 /// Частота кадров страниц — частота монитора окна.
 fn monitor_frame_rate(monitor: Option<&MonitorHandle>) -> i32 {
     monitor
@@ -1068,6 +1073,14 @@ impl Shell {
         let _ = self.settings_store.save(&self.settings);
     }
 
+    fn copy(&mut self, text: String, note: &str) {
+        if let Some(gfx) = &self.gfx {
+            gfx.ctx().copy_text(text);
+            self.sidebar.toast(note);
+            gfx.window().request_redraw();
+        }
+    }
+
     /// Блокировщик включили или выключили: страница грузится заново, уже с новыми правилами.
     fn adblock_changed(&mut self) {
         shield::configure(self.settings.adblock, &self.settings.adblock_off);
@@ -1225,6 +1238,16 @@ impl Shell {
                 self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
                 self.request_redraw();
             }
+            Command::CopyUrl => {
+                let url = self.engine.view().active_page().map(|page| page.url.clone()).unwrap_or_default();
+                if !url.is_empty() {
+                    self.copy(url, "Адрес скопирован");
+                }
+            }
+            Command::CopyText(text) => self.copy(text, "Скопировано"),
+            Command::ReloadTab(id) => self.engine.reload_tab(id),
+            Command::CloseOthers(id) => self.engine.close_others(id, false),
+            Command::CloseBelow(id) => self.engine.close_others(id, true),
             Command::SetAdblock(on) => {
                 self.settings.adblock = on;
                 self.adblock_changed();
@@ -1931,6 +1954,11 @@ impl ApplicationHandler<AppEvent> for Shell {
         if self.gfx.as_ref().is_some_and(|gfx| gfx.is_curtain(id)) {
             return;
         }
+        // `PILOT_TEST_INPUT=1`: посланный тестом ввод. Настоящий курсор не над окном, и Windows сразу
+        // шлёт WM_MOUSELEAVE — egui забывает указатель до нажатия. Уход курсора не учитываем.
+        if matches!(event, WindowEvent::CursorLeft { .. }) && test_input() {
+            return;
+        }
         match &event {
             WindowEvent::CloseRequested => return self.on_close_requested(event_loop),
             WindowEvent::RedrawRequested => return self.redraw(),
@@ -2049,6 +2077,15 @@ impl ApplicationHandler<AppEvent> for Shell {
             }
             AppEvent::DevTools(tab, messages) => self.send_dev_tools_all(tab, messages),
             AppEvent::World(tab) => self.apply_cosmetic(tab),
+            AppEvent::PageMenu(menu) => {
+                if self.engine.active() == Some(menu.tab) && self.fullscreen.is_none() {
+                    // Клавиатура — меню (Esc), после выбора вернётся странице.
+                    self.focus_shell();
+                    let at = self.page_area.min + egui::vec2(menu.x, menu.y);
+                    self.sidebar.open_page_menu(menu, at);
+                    self.request_redraw();
+                }
+            }
             AppEvent::Classes(tab, classes, ids) => {
                 if let Some(exceptions) = self.cosmetic.get(&tab) {
                     let css = shield::generic_css(&classes, &ids, exceptions);

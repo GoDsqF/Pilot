@@ -12,6 +12,7 @@ pub fn shortcut(ctrl: bool, shift: bool, alt: bool, key: Key) -> Option<Command>
         (false, false, true, Key::ArrowRight) => Forward,
         (true, false, false, Key::T) => NewTab,
         (true, true, false, Key::T) => ReopenClosed,
+        (true, true, false, Key::C) => CopyUrl,
         (true, false, false, Key::W | Key::F4) => Close(None),
         (true, false, false, Key::D) => TogglePin,
         (true, false, false, Key::S) => ToggleSidebar,
@@ -37,6 +38,7 @@ pub fn from_virtual_key(code: i32) -> Option<Key> {
         0x25 => Key::ArrowLeft,
         0x27 => Key::ArrowRight,
         0x31..=0x39 => DIGITS[(code - 0x31) as usize],
+        0x43 => Key::C,
         0x44 => Key::D,
         0x4C => Key::L,
         0x52 => Key::R,
@@ -70,6 +72,8 @@ mod tests {
         assert_eq!(ctrl(Key::Num1), Some(Command::SelectIndex(0)));
         assert_eq!(ctrl(Key::Num8), Some(Command::SelectIndex(7)));
         assert_eq!(ctrl(Key::Num9), Some(Command::SelectIndex(usize::MAX)));
+        assert_eq!(shortcut(true, true, false, Key::C), Some(Command::CopyUrl));
+        assert_eq!(ctrl(Key::C), None, "Ctrl+C stays with the page");
         assert_eq!(ctrl(Key::A), None);
         assert_eq!(shortcut(false, false, false, Key::T), None);
     }
