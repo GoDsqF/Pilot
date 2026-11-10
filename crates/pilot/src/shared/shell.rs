@@ -1435,12 +1435,12 @@ impl Shell {
                 self.focus_page();
             }
             Command::Close(id) => self.engine.close(id),
-            Command::Move { id, pinned, index } => {
-                self.engine.move_tab(id, pinned, index);
+            Command::Move { id, section, index } => {
+                self.engine.move_tab(id, section, index);
                 self.on_tabs_changed();
             }
-            Command::Pin(id, pinned) => {
-                self.engine.set_pinned(id, pinned);
+            Command::Place(id, section) => {
+                self.engine.place(id, section);
                 self.on_tabs_changed();
             }
             Command::ToggleSidebar => {

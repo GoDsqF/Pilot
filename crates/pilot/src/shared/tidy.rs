@@ -161,6 +161,7 @@ mod tests {
             id,
             page: PageState { url: url.to_owned(), ..Default::default() },
             pinned,
+            favorite: false,
             sleeping: true,
             used,
         }

@@ -37,13 +37,14 @@ pub enum Command {
     /// `usize::MAX` — последняя.
     SelectIndex(usize),
     SelectOffset(isize),
-    /// В секцию закреплённых или обычных, на место `index` в ней.
+    /// В раздел `section`, на место `index` в нём.
     Move {
         id: TabId,
-        pinned: bool,
+        section: Section,
         index: usize,
     },
-    Pin(TabId, bool),
+    /// В конец раздела (избранное, закреплённые) или в начало обычных.
+    Place(TabId, Section),
     TogglePin,
     /// Через сколько часов использования убирать вкладки в архив; 0 — не убирать.
     SetTidyHours(u32),
@@ -204,11 +205,21 @@ pub struct PageState {
     pub error: Option<String>,
 }
 
+/// Разделы списка вкладок, в этом порядке сверху вниз.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Section {
+    Favorite,
+    Pinned,
+    Normal,
+}
+
 #[derive(Clone)]
 pub struct TabInfo {
     pub id: TabId,
     pub page: PageState,
+    /// Избранное или закреплённая: выгружается, а не закрывается.
     pub pinned: bool,
+    pub favorite: bool,
     /// Без страницы: восстановлена из сессии или выгружена. Проснётся при выборе.
     pub sleeping: bool,
     /// Когда была активной в последний раз (`tidy::Clock`).
@@ -267,11 +278,19 @@ impl Tab {
     fn sleeping(&self) -> bool {
         self.browser.is_none() && !self.creating
     }
+
+    fn section(&self) -> Section {
+        match &self.pin {
+            Some(pin) if pin.favorite => Section::Favorite,
+            Some(_) => Section::Pinned,
+            None => Section::Normal,
+        }
+    }
 }
 
 #[derive(Default)]
 struct Tabs {
-    /// Закреплённые всегда идут первыми.
+    /// По разделам: избранное, закреплённые, обычные.
     list: Vec<Tab>,
     active: Option<TabId>,
     next_id: TabId,
@@ -290,8 +309,9 @@ impl Tabs {
         self.list.iter().position(|tab| tab.id == id)
     }
 
-    fn pinned_count(&self) -> usize {
-        self.list.iter().take_while(|tab| tab.pin.is_some()).count()
+    /// Где кончается раздел `section` (список упорядочен по разделам).
+    fn section_end(&self, section: Section) -> usize {
+        self.list.iter().take_while(|tab| tab.section() <= section).count()
     }
 
     fn active_browser(&self) -> Option<Browser> {
@@ -301,9 +321,9 @@ impl Tabs {
 
     fn insert(&mut self, tab: Tab, opener: Option<TabId>) -> TabId {
         let id = tab.id;
-        let pinned = self.pinned_count();
+        let pinned = self.section_end(Section::Pinned);
         let index = if tab.pin.is_some() {
-            pinned
+            self.section_end(tab.section())
         } else {
             opener
                 .and_then(|opener| self.position(opener))
@@ -345,21 +365,18 @@ impl Tabs {
     }
 }
 
-/// Куда встанет вкладка из `from`, если положить её в секцию `pinned` на место `index`
-/// (индекс в секции до перемещения). Закреплённые остаются в начале списка.
-fn move_target(pins: &[bool], from: usize, pinned: bool, index: usize) -> usize {
-    let pinned_before = pins.iter().take_while(|&&pin| pin).count();
-    let mut target = if pinned { index } else { pinned_before + index };
-    if from < target {
-        target -= 1;
+/// Куда встанет вкладка из `from`, если положить её в раздел `section` на место `index`
+/// (индекс в разделе до перемещения, вместе с ней самой). Разделы не перемешиваются.
+fn move_target(sections: &[Section], from: usize, section: Section, index: usize) -> usize {
+    let mut index = index;
+    let own = sections[..from].iter().filter(|&&s| s == section).count();
+    if sections[from] == section && own < index {
+        index -= 1;
     }
-    let pinned_after = pinned_before - usize::from(pins[from]);
-    let len_after = pins.len() - 1;
-    if pinned {
-        target.min(pinned_after)
-    } else {
-        target.clamp(pinned_after, len_after)
-    }
+    let rest = sections.iter().enumerate().filter(|&(i, _)| i != from).map(|(_, &s)| s);
+    let start = rest.clone().filter(|&s| s < section).count();
+    let len = rest.filter(|&s| s == section).count();
+    start + index.min(len)
 }
 
 pub struct Engine {
@@ -438,6 +455,7 @@ impl Engine {
                     id: tab.id,
                     page: tab.page.clone(),
                     pinned: tab.pin.is_some(),
+                    favorite: tab.section() == Section::Favorite,
                     sleeping: tab.sleeping(),
                     used: tab.used,
                 })
@@ -512,8 +530,9 @@ impl Engine {
             let id = tabs.allocate_id();
             let pin = saved.pin.filter(|pin| allowed(&pin.url));
             // В порядке сессии, а не как новые вкладки (те встают сверху).
-            let at = if pin.is_some() { tabs.pinned_count() } else { tabs.list.len() };
-            tabs.list.insert(at, Tab::new(id, &saved.url, &saved.title, pin, saved.used));
+            let tab = Tab::new(id, &saved.url, &saved.title, pin, saved.used);
+            let at = tabs.section_end(tab.section());
+            tabs.list.insert(at, tab);
             if session.active == Some(index) {
                 active = Some(id);
             }
@@ -620,27 +639,31 @@ impl Engine {
     }
 
     /// Перемещение в секцию закреплённых или обычных; `index` — место в секции.
-    pub fn move_tab(&self, id: TabId, pinned: bool, index: usize) {
+    pub fn move_tab(&self, id: TabId, section: Section, index: usize) {
         let mut tabs = self.tabs();
         let Some(from) = tabs.position(id) else {
             return;
         };
-        let pins: Vec<bool> = tabs.list.iter().map(|tab| tab.pin.is_some()).collect();
-        let target = move_target(&pins, from, pinned, index);
+        let sections: Vec<Section> = tabs.list.iter().map(Tab::section).collect();
+        let target = move_target(&sections, from, section, index);
         let mut tab = tabs.list.remove(from);
-        tab.pin = match (pinned, tab.pin.take()) {
-            (true, Some(pin)) => Some(pin),
-            (true, None) => Some(Pin {
-                url: tab.page.url.clone(),
-                title: tab.page.title.clone(),
-            }),
-            (false, _) => None,
+        // Адрес, на который вернётся выгруженная, сохраняем и при переходе избранное ↔ закреплённые.
+        let pin = tab.pin.take().unwrap_or_else(|| Pin {
+            url: tab.page.url.clone(),
+            title: tab.page.title.clone(),
+            favorite: false,
+        });
+        tab.pin = match section {
+            Section::Favorite => Some(Pin { favorite: true, ..pin }),
+            Section::Pinned => Some(Pin { favorite: false, ..pin }),
+            Section::Normal => None,
         };
         tabs.list.insert(target, tab);
         drop(tabs);
         self.notify(AppEvent::TabsChanged);
     }
 
+    /// Ctrl+D: обычную закрепить, закреплённую или избранную — вернуть в обычные.
     pub fn toggle_pin(&self) {
         let active = {
             let tabs = self.tabs();
@@ -649,13 +672,14 @@ impl Engine {
                 .map(|tab| (tab.id, tab.pin.is_none()))
         };
         if let Some((id, pin)) = active {
-            self.set_pinned(id, pin);
+            self.place(id, if pin { Section::Pinned } else { Section::Normal });
         }
     }
 
-    pub fn set_pinned(&self, id: TabId, pinned: bool) {
-        let index = if pinned { self.tabs().pinned_count() } else { 0 };
-        self.move_tab(id, pinned, index);
+    /// В конец избранного или закреплённых, в начало обычных.
+    pub fn place(&self, id: TabId, section: Section) {
+        let index = if section == Section::Normal { 0 } else { usize::MAX };
+        self.move_tab(id, section, index);
     }
 
     /// Закрытие идёт через CEF: страница может спросить `onbeforeunload`.
@@ -1671,17 +1695,25 @@ mod tests {
     }
 
     #[test]
-    fn moves_keep_pinned_first() {
+    fn moves_keep_sections_in_order() {
+        use super::Section::{Favorite as F, Normal as N, Pinned as P};
         // [P0, P1, U2, U3, U4]
-        let pins = [true, true, false, false, false];
-        assert_eq!(move_target(&pins, 3, false, 0), 2, "U3 to top of unpinned");
-        assert_eq!(move_target(&pins, 2, false, 3), 4, "U2 to the end");
-        assert_eq!(move_target(&pins, 4, true, 0), 0, "pin U4 first");
-        assert_eq!(move_target(&pins, 4, true, 2), 2, "pin U4 last");
-        assert_eq!(move_target(&pins, 0, false, 0), 1, "unpin P0 to top of unpinned");
-        assert_eq!(move_target(&pins, 0, false, 9), 4, "clamped to the end");
-        assert_eq!(move_target(&pins, 1, true, 9), 1, "clamped inside pinned");
-        assert_eq!(move_target(&[false], 0, true, 0), 0, "first pin");
+        let list = [P, P, N, N, N];
+        assert_eq!(move_target(&list, 3, N, 0), 2, "U3 to top of unpinned");
+        assert_eq!(move_target(&list, 2, N, 3), 4, "U2 to the end");
+        assert_eq!(move_target(&list, 4, P, 0), 0, "pin U4 first");
+        assert_eq!(move_target(&list, 4, P, 2), 2, "pin U4 last");
+        assert_eq!(move_target(&list, 0, N, 0), 1, "unpin P0 to top of unpinned");
+        assert_eq!(move_target(&list, 0, N, 9), 4, "clamped to the end");
+        assert_eq!(move_target(&list, 1, P, 9), 1, "clamped inside pinned");
+        assert_eq!(move_target(&[N], 0, P, 0), 0, "first pin");
+        // [F0, F1, P2, U3]
+        let list = [F, F, P, N];
+        assert_eq!(move_target(&list, 3, F, 1), 1, "U3 between the favorites");
+        assert_eq!(move_target(&list, 0, F, 2), 1, "F0 to the end of favorites");
+        assert_eq!(move_target(&list, 0, P, 0), 1, "F0 to top of pinned");
+        assert_eq!(move_target(&list, 2, F, 0), 0, "P2 first favorite");
+        assert_eq!(move_target(&list, 3, P, 9), 3, "U3 last pinned");
     }
 
     #[test]

@@ -13,6 +13,9 @@ const VERSION: u32 = 1;
 pub struct Pin {
     pub url: String,
     pub title: String,
+    /// Избранное — плиткой над закреплёнными (как в Arc), а не строкой.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub favorite: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -129,7 +132,7 @@ mod tests {
                 SavedTab {
                     url: "https://a.io/".into(),
                     title: "A \"quoted\"\n".into(),
-                    pin: Some(Pin { url: "https://a.io/".into(), title: "A".into() }),
+                    pin: Some(Pin { url: "https://a.io/".into(), title: "A".into(), favorite: false }),
                     used: 7,
                 },
                 SavedTab { url: "https://b.io/".into(), title: String::new(), pin: None, used: 0 },
