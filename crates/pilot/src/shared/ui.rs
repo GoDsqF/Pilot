@@ -31,6 +31,15 @@ const WINDOW_BUTTON_WIDTH: f32 = 40.0;
 const ADDRESS_MAX_WIDTH: f32 = 640.0;
 const ICON_SIZE: f32 = 16.0;
 const TAB_HEIGHT: f32 = 34.0;
+/// Закреплённые — плитки сверху, как избранное в Arc.
+const TILE_HEIGHT: f32 = 44.0;
+const TILE_MIN_WIDTH: f32 = 52.0;
+const TILE_MAX_COLUMNS: usize = 4;
+const TILE_GAP: f32 = 6.0;
+const TILE_ICON: f32 = 20.0;
+const TILE_FILL: Color32 = Color32::from_gray(40);
+const TILE_HOVERED: Color32 = Color32::from_gray(48);
+const TILE_ACTIVE: Color32 = Color32::from_gray(64);
 const MENU_WIDTH: f32 = 200.0;
 const PAGE_MENU_WIDTH: f32 = 240.0;
 const LAUNCHER_WIDTH: f32 = 600.0;
@@ -1714,57 +1723,141 @@ impl Sidebar {
         }
     }
 
-    /// Закреплённые сверху, под чертой — обычные. Перетаскивание через черту закрепляет/открепляет.
+    /// Закреплённые — плитками сверху, под ними «Новая вкладка» и обычные. Перетаскивание
+    /// между ними закрепляет/открепляет.
     fn tab_list(&mut self, ui: &mut egui::Ui, view: &TabsView, commands: &mut Vec<Command>) {
         ui.spacing_mut().item_spacing.y = 2.0;
         if self.drag.is_some_and(|id| !view.tabs.iter().any(|tab| tab.id == id)) {
             self.drag = None;
         }
-        let dragging = self.drag.is_some();
-        // Новые вкладки встают сверху обычных — кнопка над всеми вкладками.
+        let pinned: Vec<&TabInfo> = view.tabs.iter().filter(|tab| tab.pinned).collect();
+        let tiles = if pinned.is_empty() {
+            if self.drag.is_some() {
+                pin_zone(ui);
+                ui.add_space(8.0);
+            }
+            Vec::new()
+        } else {
+            let tiles = self.pinned_grid(ui, &pinned, view.active, commands);
+            ui.add_space(8.0);
+            tiles
+        };
+        let divider = ui.cursor().top();
+        // Новые вкладки встают сверху обычных — кнопка над ними.
         if new_tab_row(ui, self.launcher.is_some()) {
             commands.push(Command::NewTab);
         }
         ui.add_space(4.0);
-        let mut rows = Vec::new();
-        for tab in view.tabs.iter().filter(|tab| tab.pinned) {
-            rows.push((true, self.tab_row(ui, tab, view.active == Some(tab.id), commands)));
+        let rows: Vec<Rect> = view
+            .tabs
+            .iter()
+            .filter(|tab| !tab.pinned)
+            .map(|tab| self.tab_row(ui, tab, view.active == Some(tab.id), commands))
+            .collect();
+        self.drop_target(ui, &tiles, &rows, divider, commands);
+    }
+
+    fn pinned_grid(
+        &mut self,
+        ui: &mut egui::Ui,
+        tabs: &[&TabInfo],
+        active: Option<TabId>,
+        commands: &mut Vec<Command>,
+    ) -> Vec<Rect> {
+        let width = ui.available_width();
+        let fit = ((width + TILE_GAP) / (TILE_MIN_WIDTH + TILE_GAP)).floor().max(1.0) as usize;
+        let columns = fit.min(TILE_MAX_COLUMNS).min(tabs.len());
+        let tile_width = (width - TILE_GAP * (columns - 1) as f32) / columns as f32;
+        let rows = tabs.len().div_ceil(columns);
+        let height = rows as f32 * (TILE_HEIGHT + TILE_GAP) - TILE_GAP;
+        let (area, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        tabs.iter()
+            .enumerate()
+            .map(|(i, tab)| {
+                let step = vec2(tile_width + TILE_GAP, TILE_HEIGHT + TILE_GAP);
+                let min = area.min + vec2((i % columns) as f32 * step.x, (i / columns) as f32 * step.y);
+                let rect = Rect::from_min_size(min, vec2(tile_width, TILE_HEIGHT));
+                self.pinned_tile(ui, rect, tab, active == Some(tab.id), commands);
+                rect
+            })
+            .collect()
+    }
+
+    fn pinned_tile(&mut self, ui: &mut egui::Ui, rect: Rect, tab: &TabInfo, active: bool, commands: &mut Vec<Command>) {
+        let response = ui.interact(rect, Id::unique(("pinned-tile", tab.id)), Sense::click_and_drag());
+        if response.drag_started() {
+            self.drag = Some(tab.id);
         }
-        let has_pinned = !rows.is_empty();
-        if !has_pinned && dragging {
-            pin_zone(ui);
-        }
-        let divider = (has_pinned || dragging).then(|| {
-            ui.add_space(4.0);
-            let y = ui.cursor().top();
-            let x = ui.max_rect().x_range();
+        let hovered = response.hovered() || self.drag == Some(tab.id);
+        let fill = if active {
+            TILE_ACTIVE
+        } else if hovered {
+            TILE_HOVERED
+        } else {
+            TILE_FILL
+        };
+        ui.painter().rect_filled(rect, 10.0, fill);
+
+        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(TILE_ICON));
+        // Выгруженная — приглушённо: выбор её разбудит.
+        let tint = if tab.sleeping { Color32::WHITE.gamma_multiply(0.55) } else { Color32::WHITE };
+        if tab.page.loading {
+            loading_mark(ui, icon_rect);
+        } else if let Some(texture) = self.icons.get(&tab.id) {
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            ui.painter().image(texture.id(), icon_rect, uv, tint);
+        } else {
+            let (site, _) = address_parts(&tab.page);
+            let letter: String = site.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+            let color = ui.visuals().text_color().gamma_multiply(if tab.sleeping { 0.55 } else { 1.0 });
+            ui.painter().circle_stroke(icon_rect.center(), TILE_ICON / 2.0, Stroke::new(1.2, color));
             ui.painter()
-                .hline(x.shrink(4.0), y, Stroke::new(1.0, Color32::from_gray(52)));
-            ui.add_space(6.0);
-            y
-        });
-        for tab in view.tabs.iter().filter(|tab| !tab.pinned) {
-            rows.push((false, self.tab_row(ui, tab, view.active == Some(tab.id), commands)));
+                .text(icon_rect.center(), Align2::CENTER_CENTER, letter, FontId::proportional(12.0), color);
         }
-        if let Some(divider) = divider {
-            self.drop_target(ui, &rows, divider, commands);
+
+        let response = if self.drag.is_none() { response.on_hover_text(tab_title(&tab.page)) } else { response };
+        tab_menu(&response, tab, commands);
+        // Колесо по закреплённой — открепить.
+        if response.middle_clicked() {
+            commands.push(Command::Pin(tab.id, false));
+        } else if response.clicked() {
+            commands.push(Command::Select(tab.id));
         }
     }
 
-    fn drop_target(&mut self, ui: &egui::Ui, rows: &[(bool, Rect)], divider: f32, commands: &mut Vec<Command>) {
+    fn drop_target(&mut self, ui: &egui::Ui, tiles: &[Rect], rows: &[Rect], divider: f32, commands: &mut Vec<Command>) {
         let (Some(id), Some(pointer)) = (self.drag, ui.ctx().pointer_latest_pos()) else {
             return;
         };
+        let accent = Stroke::new(2.0, ui.visuals().selection.stroke.color);
         let pinned = pointer.y < divider;
-        let section: Vec<Rect> = rows.iter().filter(|row| row.0 == pinned).map(|row| row.1).collect();
-        let index = section.iter().filter(|rect| rect.center().y < pointer.y).count();
-        let y = match (section.get(index), section.last()) {
-            (Some(rect), _) => rect.top() - 1.0,
-            (None, Some(last)) => last.bottom() + 1.0,
-            (None, None) => divider - TAB_HEIGHT / 2.0 - 4.0,
+        let index = if pinned {
+            let index = grid_index(tiles, pointer);
+            match (tiles.get(index), tiles.last()) {
+                (Some(rect), _) => {
+                    let x = rect.left() - TILE_GAP / 2.0;
+                    ui.painter().vline(x, rect.y_range(), accent);
+                }
+                (None, Some(last)) => {
+                    let x = last.right() + TILE_GAP / 2.0;
+                    ui.painter().vline(x, last.y_range(), accent);
+                }
+                (None, None) => {
+                    let y = divider - 8.0 - TILE_HEIGHT / 2.0;
+                    ui.painter().hline(ui.max_rect().x_range(), y, accent);
+                }
+            }
+            index
+        } else {
+            let index = rows.iter().filter(|rect| rect.center().y < pointer.y).count();
+            let y = match (rows.get(index), rows.last()) {
+                (Some(rect), _) => rect.top() - 1.0,
+                (None, Some(last)) => last.bottom() + 1.0,
+                (None, None) => divider + TAB_HEIGHT + 3.0,
+            };
+            ui.painter().hline(ui.max_rect().x_range(), y, accent);
+            index
         };
-        let accent = ui.visuals().selection.stroke.color;
-        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(2.0, accent));
         if ui.input(|input| input.pointer.any_released()) {
             self.drag = None;
             commands.push(Command::Move { id, pinned, index });
@@ -1801,8 +1894,7 @@ impl Sidebar {
                 .circle_stroke(icon_rect.center(), ICON_SIZE / 2.0 - 1.5, Stroke::new(1.2, DISABLED));
         }
 
-        // Спящей закреплённой нечего закрывать: она и так выгружена.
-        let show_close = (active || hovered) && !(tab.pinned && tab.sleeping) && self.drag.is_none();
+        let show_close = (active || hovered) && self.drag.is_none();
         let close_rect = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), Vec2::splat(22.0));
         let text_left = icon_rect.right() + 10.0;
         let text_right = if show_close { close_rect.left() - 4.0 } else { rect.right() - 10.0 };
@@ -1812,28 +1904,17 @@ impl Sidebar {
         let text_pos = pos2(text_left, rect.center().y - galley.size().y / 2.0);
         ui.painter().galley(text_pos, galley, color);
 
-        // Колесо по закреплённой — открепить, по обычной — закрыть.
-        let middle = response.middle_clicked();
-        let mut close = middle && !tab.pinned;
+        let mut close = response.middle_clicked();
         if show_close {
             let button = ui.interact(close_rect, Id::unique(("close-tab", tab.id)), Sense::click());
             if button.hovered() {
                 ui.painter().rect_filled(close_rect, 6.0, Color32::from_gray(70));
             }
-            let stroke = Stroke::new(1.4, visuals.text_color());
-            if tab.pinned {
-                // Минус: закреплённая выгружается, а не исчезает.
-                let c = close_rect.center();
-                ui.painter().line_segment([c - vec2(4.0, 0.0), c + vec2(4.0, 0.0)], stroke);
-            } else {
-                paint_cross(ui, close_rect.center(), 4.0, stroke);
-            }
+            paint_cross(ui, close_rect.center(), 4.0, Stroke::new(1.4, visuals.text_color()));
             close |= button.clicked();
         }
         tab_menu(&response, tab, commands);
-        if middle && tab.pinned {
-            commands.push(Command::Pin(tab.id, false));
-        } else if close {
+        if close {
             commands.push(Command::Close(Some(tab.id)));
         } else if response.clicked() {
             commands.push(Command::Select(tab.id));
@@ -1880,10 +1961,10 @@ fn dev_panel(ui: &mut egui::Ui, tuning: &mut Tuning) {
 }
 
 fn pin_zone(ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), TAB_HEIGHT), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), TILE_HEIGHT), Sense::hover());
     let color = ui.visuals().weak_text_color();
     ui.painter()
-        .rect_stroke(rect, 8.0, Stroke::new(1.0, Color32::from_gray(60)), egui::StrokeKind::Inside);
+        .rect_stroke(rect, 10.0, Stroke::new(1.0, Color32::from_gray(60)), egui::StrokeKind::Inside);
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -1891,6 +1972,23 @@ fn pin_zone(ui: &mut egui::Ui) {
         FontId::proportional(13.0),
         color,
     );
+}
+
+/// Куда в сетке плиток встанет перетаскиваемая: ряд — под курсором (или последний выше него),
+/// в ряду — по серединам плиток.
+fn grid_index(tiles: &[Rect], pointer: Pos2) -> usize {
+    let Some(first) = tiles.first() else {
+        return 0;
+    };
+    let row = tiles
+        .iter()
+        .map(|rect| rect.top())
+        .filter(|&top| top <= pointer.y)
+        .fold(first.top(), f32::max);
+    tiles
+        .iter()
+        .filter(|rect| rect.top() < row - 0.5 || ((rect.top() - row).abs() < 0.5 && rect.center().x < pointer.x))
+        .count()
 }
 
 fn new_tab_row(ui: &mut egui::Ui, pending: bool) -> bool {
@@ -2654,8 +2752,23 @@ fn loading_mark(ui: &egui::Ui, rect: Rect) {
 
 #[cfg(test)]
 mod tests {
-    use super::{History, Tuning, resolve_input, suggestions};
+    use super::{History, Tuning, grid_index, resolve_input, suggestions};
     use crate::shared::engine::{Command, PageState, TabInfo, TabsView};
+
+    #[test]
+    fn grid_drop_index() {
+        use egui::{Rect, pos2, vec2};
+        // Два ряда по три плитки 10×10 с шагом 20, во втором — одна.
+        let tiles: Vec<Rect> = (0..4)
+            .map(|i| Rect::from_min_size(pos2((i % 3) as f32 * 20.0, (i / 3) as f32 * 20.0), vec2(10.0, 10.0)))
+            .collect();
+        assert_eq!(grid_index(&tiles, pos2(-5.0, 5.0)), 0, "before first");
+        assert_eq!(grid_index(&tiles, pos2(26.0, 5.0)), 2, "past middle tile");
+        assert_eq!(grid_index(&tiles, pos2(99.0, 15.0)), 3, "end of first row, in the gap");
+        assert_eq!(grid_index(&tiles, pos2(1.0, 25.0)), 3, "before last tile");
+        assert_eq!(grid_index(&tiles, pos2(30.0, 40.0)), 4, "after all");
+        assert_eq!(grid_index(&[], pos2(0.0, 0.0)), 0);
+    }
 
     #[test]
     fn launcher_suggestions() {

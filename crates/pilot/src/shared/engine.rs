@@ -554,17 +554,7 @@ impl Engine {
             tab.page.url.clone()
         };
 
-        let settings = BrowserSettings {
-            windowless_frame_rate: osr.frame_rate(),
-            // Без этого OSR рисует прозрачно: страницы без своего фона станут цвета интерфейса.
-            background_color: 0xFFFF_FFFF,
-            ..Default::default()
-        };
-        let window_info = WindowInfo {
-            shared_texture_enabled: i32::from(osr.shared_textures()),
-            ..Default::default()
-        }
-        .set_as_windowless(parent);
+        let (window_info, settings) = page_setup(osr, parent);
         let mut client = PilotClient::new(self.clone(), id);
         let created = browser_host_create_browser(
             Some(&window_info),
@@ -901,6 +891,32 @@ impl Engine {
         self.notify(AppEvent::TabsChanged);
     }
 
+    /// Всплывающее окно страницы (вход через Google и т. п.) — новая вкладка под `opener`, но
+    /// страницу создаёт сам CEF: так у неё остаётся `window.opener`, а `window.close()` закроет вкладку.
+    fn adopt_popup(
+        self: &Arc<Self>,
+        opener: TabId,
+        url: &str,
+        background: bool,
+        parent: sys::cef_window_handle_t,
+    ) -> Option<(TabId, WindowInfo, BrowserSettings)> {
+        let osr = self.osr()?;
+        let mut tabs = self.tabs();
+        tabs.exiting = false;
+        let id = tabs.allocate_id();
+        let mut tab = Tab::new(id, url, "", None, tabs.clock);
+        tab.creating = true;
+        tab.page.loading = true;
+        tabs.insert(tab, Some(opener));
+        if !background || tabs.active.is_none() {
+            tabs.active = Some(id);
+        }
+        drop(tabs);
+        self.notify(AppEvent::TabsChanged);
+        let (window_info, settings) = page_setup(osr, parent);
+        Some((id, window_info, settings))
+    }
+
     fn open_from_page(&self, opener: TabId, url: &str, background: bool) {
         self.notify(AppEvent::Command(Command::Open {
             url: url.to_owned(),
@@ -908,6 +924,21 @@ impl Engine {
             opener: Some(opener),
         }));
     }
+}
+
+fn page_setup(osr: &Osr, parent: sys::cef_window_handle_t) -> (WindowInfo, BrowserSettings) {
+    let settings = BrowserSettings {
+        windowless_frame_rate: osr.frame_rate(),
+        // Без этого OSR рисует прозрачно: страницы без своего фона станут цвета интерфейса.
+        background_color: 0xFFFF_FFFF,
+        ..Default::default()
+    };
+    let window_info = WindowInfo {
+        shared_texture_enabled: i32::from(osr.shared_textures()),
+        ..Default::default()
+    }
+    .set_as_windowless(parent);
+    (window_info, settings)
 }
 
 /// `load_url` привилегирован: цели от страницы пускаем только в http(s), иначе она
@@ -1367,11 +1398,11 @@ wrap_life_span_handler! {
     }
 
     impl LifeSpanHandler {
-        // Попап CEF не создаём: открываем адрес обычной вкладкой, без `window.opener`.
-        // Попапы без жеста пользователя блокируем.
+        // Попап — вкладка с `window.opener` (`adopt_popup`). Без жеста пользователя — блокируем.
+        // Пустой адрес/about:blank: окно открывают пустым и ведут скриптом (так делают входы).
         fn on_before_popup(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
             _popup_id: c_int,
             target_url: Option<&CefString>,
@@ -1379,15 +1410,30 @@ wrap_life_span_handler! {
             target_disposition: WindowOpenDisposition,
             user_gesture: c_int,
             _popup_features: Option<&PopupFeatures>,
-            _window_info: Option<&mut WindowInfo>,
-            _client: Option<&mut Option<Client>>,
-            _settings: Option<&mut BrowserSettings>,
+            window_info: Option<&mut WindowInfo>,
+            client: Option<&mut Option<Client>>,
+            settings: Option<&mut BrowserSettings>,
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut c_int>,
         ) -> c_int {
             let url = target_url.map(CefString::to_string).unwrap_or_default();
-            if user_gesture != 0 && is_web_url(&url) {
-                self.engine.open_from_page(self.tab, &url, is_background(target_disposition));
+            let blank = url.is_empty() || url == "about:blank";
+            if user_gesture == 0 || !(is_web_url(&url) || blank) {
+                crate::log!("popup blocked: {url}");
+                return 1;
+            }
+            let background = is_background(target_disposition);
+            let parent = browser.and_then(|browser| browser.host()).map(|host| host.window_handle());
+            if let (Some(parent), Some(window_info), Some(client), Some(settings)) = (parent, window_info, client, settings) {
+                if let Some((id, info, page)) = self.engine.adopt_popup(self.tab, &url, background, parent) {
+                    *window_info = info;
+                    *settings = page;
+                    *client = Some(PilotClient::new(self.engine.clone(), id));
+                    return 0;
+                }
+            }
+            if !blank {
+                self.engine.open_from_page(self.tab, &url, background);
             }
             1
         }

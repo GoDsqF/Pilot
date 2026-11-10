@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>popup: waiting</title>
+<style>body{margin:0;font:20px sans-serif}button{width:100vw;height:100vh;font-size:28px}</style>
+<button id="b">Open popup (window.open, like Google sign-in)</button>
+<script>
+// The popup reports back through window.opener and closes itself, as sign-in popups do.
+b.onclick = () => {
+  const w = window.open("popup-child.html", "signin", "width=480,height=600");
+  document.title = w ? "popup: opened" : "popup: BLOCKED";
+};
+addEventListener("message", e => { document.title = "popup: got " + e.data; });
+</script>

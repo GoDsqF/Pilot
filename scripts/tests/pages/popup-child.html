@@ -1,0 +1,11 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>popup child</title>
+<body style="font:24px sans-serif;background:#def">
+<p id="s">child</p>
+<script>
+const ok = !!window.opener;
+s.textContent = ok ? "opener present, closing in 2 s" : "NO OPENER";
+if (ok) window.opener.postMessage("hello-from-popup", "*");
+setTimeout(() => window.close(), 2000);
+</script>
