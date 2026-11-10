@@ -21,3 +21,8 @@ Thumbs.db
 
 # Тестовые прогоны пишут скриншоты и журналы в target/test-out; файл для проверки загрузок
 scripts/tests/pages/dl-test.bin
+
+# Навыки ассистента (Claude Code), ставятся локально
+/.agents/
+/.claude/
+/skills-lock.json
