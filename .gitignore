@@ -19,6 +19,5 @@ Thumbs.db
 # smoke-test clone of cef-rs (external, throwaway)
 /.smoke/
 
-# Артефакты тестовых прогонов (скриншоты, журналы кадров и сборки)
-scripts/*.png
-scripts/*.log
+# Тестовые прогоны пишут скриншоты и журналы в target/test-out; файл для проверки загрузок
+scripts/tests/pages/dl-test.bin

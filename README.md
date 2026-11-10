@@ -15,8 +15,10 @@ Cargo.toml            workspace (зонтик над ящиками)
 crates/pilot/         приложение: окно и UI (winit + egui), страница (CEF)
 docs/PLAN.md          план + раздел «▶ Следующий шаг» (с чего продолжать)
 docs/SECURITY.md      модель угроз + дисциплина обновлений
-scripts/              сборка (build.cmd), проверки (run-shot.ps1, run-tabs.ps1);
-                      hosts-скрипты — от прошлой задачи, к браузеру не относятся
+installer/            установщик (Inno Setup) и лицензии сторонних частей
+scripts/              сборка: build.cmd, build-installer.cmd, cargo.cmd
+scripts/setup/        подготовка машины и сборка движка CEF
+scripts/tests/        проверки (run-*.ps1), их страницы — в tests/pages/
 ```
 
 ## Статус
