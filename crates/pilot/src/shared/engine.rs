@@ -240,6 +240,8 @@ struct Tab {
     /// Подписка на сообщения замера видео (`video::attach`), живёт со страницей.
     video_probe: Option<Registration>,
     used: u64,
+    /// Открыта всплывающим окном этой вкладки: закроется — вернёмся туда, а не к соседней.
+    opener: Option<TabId>,
 }
 
 impl Tab {
@@ -258,6 +260,7 @@ impl Tab {
             pin,
             video_probe: None,
             used,
+            opener: None,
         }
     }
 
@@ -327,7 +330,10 @@ impl Tabs {
             return;
         };
         if self.active == Some(id) {
-            self.select_neighbor(index);
+            match self.list[index].opener.filter(|&opener| self.position(opener).is_some()) {
+                Some(opener) => self.active = Some(opener),
+                None => self.select_neighbor(index),
+            }
         }
         let tab = self.list.remove(index);
         if !self.exiting && tab.pin.is_none() && !tab.page.url.is_empty() {
@@ -907,6 +913,7 @@ impl Engine {
         let mut tab = Tab::new(id, url, "", None, tabs.clock);
         tab.creating = true;
         tab.page.loading = true;
+        tab.opener = Some(opener);
         tabs.insert(tab, Some(opener));
         if !background || tabs.active.is_none() {
             tabs.active = Some(id);
@@ -1642,7 +1649,26 @@ wrap_resource_request_handler! {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_web_url, move_target, site};
+    use super::{Tab, Tabs, is_web_url, move_target, site};
+
+    #[test]
+    fn closed_popup_returns_to_opener() {
+        let mut tabs = Tabs::default();
+        for id in 0..3 {
+            tabs.list.push(Tab::new(id, "https://a.test/", "", None, 0));
+        }
+        let mut popup = Tab::new(9, "https://accounts.test/", "", None, 0);
+        popup.opener = Some(2);
+        tabs.list.insert(1, popup);
+        tabs.active = Some(9);
+        tabs.remove(9);
+        assert_eq!(tabs.active, Some(2), "back to the opener, not the next tab");
+
+        tabs.list.insert(1, Tab::new(8, "https://b.test/", "", None, 0));
+        tabs.active = Some(8);
+        tabs.remove(8);
+        assert_eq!(tabs.active, Some(1), "plain tab: the next one");
+    }
 
     #[test]
     fn moves_keep_pinned_first() {

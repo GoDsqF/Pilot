@@ -11,8 +11,9 @@ Remove-Item -Recurse -Force $Profile -ErrorAction SilentlyContinue
 New-Item -ItemType Directory $Profile -ErrorAction SilentlyContinue | Out-Null
 # Five sleeping pinned tabs: the grid wraps to a second row.
 $pins = "https://duckduckgo.com/", "https://github.com/", "https://www.youtube.com/", "https://en.wikipedia.org/", "https://news.ycombinator.com/"
-$tabs = @($pins | ForEach-Object { @{ url = $_; title = $_; pin = @{ url = $_; title = $_ } } }) + @(@{ url = $Page; title = "popup" })
-$session = @{ version = 1; tabs = $tabs; active = $tabs.Count - 1 } | ConvertTo-Json -Depth 5
+# A tab below the opener: closing the popup must return to the opener, not to this neighbour.
+$tabs = @($pins | ForEach-Object { @{ url = $_; title = $_; pin = @{ url = $_; title = $_ } } }) + @(@{ url = $Page; title = "popup" }, @{ url = "about:blank"; title = "neighbour" })
+$session = @{ version = 1; tabs = $tabs; active = $tabs.Count - 2 } | ConvertTo-Json -Depth 5
 [IO.File]::WriteAllText("$Profile\session.json", $session)
 $env:PILOT_TEST_INPUT = "1"
 try {
@@ -23,6 +24,8 @@ try {
     Post-Move $x $y; Start-Sleep -Milliseconds 200; Post-Click $x $y
     Step "2-popup-open" 1000
     Step "3-popup-closed" 3000
+    $title = (Get-PilotProcess).MainWindowTitle
+    if ($title -like "popup: got*") { Write-Host "OK: back on the opener" } else { Write-Host "FAIL: active tab after close is '$title'" }
 } catch { Write-Host "STOPPED: $_" }
 Stop-Pilot
 Select-String -Path "$Out.log" -Pattern "popup|opener" | Select-Object -Last 10 | ForEach-Object { $_.Line }

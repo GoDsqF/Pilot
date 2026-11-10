@@ -20,7 +20,7 @@
 - Вход через Google не проходил (журнал: `[GSI_LOGGER]: Failed to open popup window`): попапы
   отменялись и открывались вкладкой без `window.opener`. Теперь попап с жестом пользователя создаёт
   сам CEF и он встаёт вкладкой под открывшей (`engine.rs`: `adopt_popup`), `window.close()` закрывает
-  вкладку; без жеста — блок (`popup blocked` в журнале). Проверка без рук — `scripts/tests/run-popup.ps1`
+  вкладку и возвращает на открывшую, а не на соседнюю (`Tab::opener`); без жеста — блок (`popup blocked` в журнале). Проверка без рук — `scripts/tests/run-popup.ps1`
   (сервер страниц на 8765). Размер окна из `popup_features` пока не используем — всё вкладками.
 
 **GitLab и имя (2026-11-10).** Код — https://gitlab.godsq.ru/oss/pilot (группа OSS откроется наружу
