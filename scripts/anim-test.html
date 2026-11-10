@@ -1,0 +1,25 @@
+<!doctype html><meta charset="utf-8"><title>Animation test</title><style>
+html,body{margin:0;height:100%;overflow:hidden;background:#fff;font:15px/1.4 system-ui,sans-serif}
+#strip{position:absolute;inset:0;will-change:transform}
+.row{height:44px;border-bottom:1px solid #ddd;padding:10px 24px;box-sizing:border-box;white-space:nowrap}
+.row:nth-child(odd){background:#f4f6fa}
+#bar{position:fixed;left:0;top:0;height:6px;background:#27f}
+</style><div id="strip"></div><div id="bar"></div><script>
+// Every frame changes the whole viewport (like a steady scroll): the browser gets a new page frame each time.
+const strip = document.getElementById('strip'), bar = document.getElementById('bar');
+for (let i = 0; i < 120; i++) {
+  const row = document.createElement('div'); row.className = 'row';
+  row.textContent = 'Row ' + i + ' — the quick brown fox jumps over the lazy dog, 0123456789, съешь же ещё этих мягких французских булок';
+  strip.appendChild(row);
+}
+let frames = 0; const start = performance.now();
+function tick(now) {
+  frames++;
+  const t = (now - start) / 1000;
+  strip.style.transform = 'translateY(' + (-((t * 400) % 2200)).toFixed(2) + 'px)';
+  bar.style.width = ((t * 50) % 100) + '%';
+  if (frames % 240 === 0) document.title = 'Animation test ' + (frames / t).toFixed(1) + ' fps';
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script>

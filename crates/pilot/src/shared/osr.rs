@@ -9,7 +9,7 @@ use cef::osr_texture_import::shared_texture_handle::SharedTextureHandle;
 use cef::*;
 use std::collections::HashMap;
 use std::ffi::c_int;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use winit::event_loop::EventLoopProxy;
 
@@ -26,6 +26,9 @@ pub struct Frame {
     pub texture: wgpu::Texture,
     /// Растёт с каждым кадром: по нему видно, что текстуру egui пора обновить.
     pub serial: u64,
+    /// Текстура из запаса (`import_win::Pool`) занята, пока кадр жив.
+    #[cfg(target_os = "windows")]
+    _lease: Option<super::import_win::Lease>,
 }
 
 #[derive(Clone, Default)]
@@ -50,6 +53,11 @@ struct State {
     /// Границы символов набираемого через IME текста, DIP от угла страницы.
     composition: HashMap<TabId, Vec<Rect>>,
 }
+
+#[cfg(target_os = "windows")]
+type Lease = Option<super::import_win::Lease>;
+#[cfg(not(target_os = "windows"))]
+type Lease = ();
 
 /// x, y, ширина, высота.
 pub type Bounds = [i32; 4];
@@ -94,6 +102,11 @@ pub struct Osr {
     drag_operation: AtomicI32,
     /// Страница начала перетаскивание: данные и разрешённые операции ждут цикла окна.
     drag: Mutex<Option<(TabId, DragData, DragOperationsMask)>>,
+    /// Для `PILOT_FRAME_LOG`: время приёма кадров страницы (нс) и их число с прошлого опроса.
+    import_nanos: AtomicU64,
+    import_count: AtomicU32,
+    #[cfg(target_os = "windows")]
+    pool: Mutex<super::import_win::Pool>,
 }
 
 impl Osr {
@@ -116,7 +129,21 @@ impl Osr {
             announce_frame: AtomicBool::new(false),
             drag_operation: AtomicI32::new(0),
             drag: Mutex::new(None),
+            import_nanos: AtomicU64::new(0),
+            import_count: AtomicU32::new(0),
+            #[cfg(target_os = "windows")]
+            pool: Mutex::default(),
         })
+    }
+
+    /// Микросекунды приёма кадров и их число с прошлого вызова.
+    pub fn take_import_stats(&self) -> (u64, u32) {
+        (self.import_nanos.swap(0, Ordering::Relaxed) / 1000, self.import_count.swap(0, Ordering::Relaxed))
+    }
+
+    fn count_import(&self, since: std::time::Instant) {
+        self.import_nanos.fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.import_count.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn frame_rate(&self) -> i32 {
@@ -154,6 +181,9 @@ impl Osr {
                 popup.frame = None;
             }
         }
+        // Запас — текстуры прежнего устройства.
+        #[cfg(target_os = "windows")]
+        self.pool.lock().unwrap().clear();
         *self.device.lock().unwrap() = Some(device);
         self.import_failures.store(0, Ordering::Relaxed);
         self.announce_frame.store(true, Ordering::Relaxed);
@@ -207,28 +237,25 @@ impl Osr {
 
     /// Возвращает `false`, если кадр не открылся и его стоит запросить снова.
     fn import(&self, tab: TabId, popup: bool, info: &AcceleratedPaintInfo) -> bool {
-        let handle = SharedTextureHandle::new(info);
         let Some(device) = self.device.lock().unwrap().clone() else {
             return true;
         };
         // `PILOT_IMPORT_FAIL=1`: проверка перехода на кадры в памяти.
         let result = if std::env::var_os("PILOT_IMPORT_FAIL").is_some() {
-            Err(cef::osr_texture_import::TextureImportError::InvalidHandle("PILOT_IMPORT_FAIL".into()))
+            Err("PILOT_IMPORT_FAIL".to_owned())
         } else {
-            // SAFETY: кадр действителен до выхода из обработчика; копия забирается до возврата.
-            // Устройство на том же адаптере, что GPU-процесс Chromium (`gpu::Gpu`).
-            unsafe { handle.import_texture(&device.device, &device.queue) }
+            self.copy_shared(&device, info)
         };
         match result {
-            Ok(texture) => {
+            Ok((texture, lease)) => {
                 self.import_failures.store(0, Ordering::Relaxed);
-                self.store(tab, popup, texture);
+                self.store(tab, popup, texture, lease);
                 true
             }
             // Устройство потеряно: импорт не виноват, ждём новое.
             Err(_) if Gpu::is_lost(device.generation) => true,
             Err(error) => {
-                crate::log!("shared texture import failed: {error:?}");
+                crate::log!("shared texture import failed: {error}");
                 let failures = self.import_failures.fetch_add(1, Ordering::Relaxed) + 1;
                 if failures < IMPORT_FAILURES {
                     return false;
@@ -239,6 +266,23 @@ impl Osr {
                 true
             }
         }
+    }
+
+    /// Копия общей текстуры кадра в свою.
+    fn copy_shared(&self, device: &Device, info: &AcceleratedPaintInfo) -> Result<(wgpu::Texture, Lease), String> {
+        // SAFETY (оба пути): кадр действителен до выхода из обработчика, копия забирается до
+        // возврата. Устройство на том же адаптере, что GPU-процесс Chromium (`gpu::Gpu`).
+        #[cfg(target_os = "windows")]
+        {
+            let mut pool = self.pool.lock().unwrap();
+            if let Some(result) = unsafe { super::import_win::import(&device.device, &device.queue, info, &mut pool) } {
+                return result.map(|(texture, lease)| (texture, Some(lease)));
+            }
+        }
+        let handle = SharedTextureHandle::new(info);
+        unsafe { handle.import_texture(&device.device, &device.queue) }
+            .map(|texture| (texture, None))
+            .map_err(|error| format!("{error:?}"))
     }
 
     /// Кадр в памяти (BGRA, без общих текстур): копируем в текстуру видеокарты.
@@ -271,18 +315,22 @@ impl Osr {
             },
             size,
         );
-        self.store(tab, popup, texture);
+        self.store(tab, popup, texture, None);
     }
 
-    fn store(&self, tab: TabId, popup: bool, texture: wgpu::Texture) {
+    fn store(&self, tab: TabId, popup: bool, texture: wgpu::Texture, lease: Lease) {
         if self.announce_frame.swap(false, Ordering::Relaxed) {
             crate::log!("first page frame on the new device");
         }
         let mut state = self.state.lock().unwrap();
         state.serial += 1;
+        #[cfg(not(target_os = "windows"))]
+        let () = lease;
         let frame = Frame {
             texture,
             serial: state.serial,
+            #[cfg(target_os = "windows")]
+            _lease: lease,
         };
         if popup {
             state.popups.entry(tab).or_default().frame = Some(frame);
@@ -400,8 +448,11 @@ wrap_render_handler! {
             let Some(info) = info else {
                 return;
             };
+            let since = std::time::Instant::now();
+            let imported = self.osr.import(self.tab, type_ != PaintElementType::default(), info);
+            self.osr.count_import(since);
             // Неподвижная страница второго кадра не пришлёт: просим его сами.
-            if !self.osr.import(self.tab, type_ != PaintElementType::default(), info) {
+            if !imported {
                 if let Some(host) = browser.and_then(|browser| browser.host()) {
                     host.invalidate(type_);
                 }
@@ -427,7 +478,9 @@ wrap_render_handler! {
             let len = width as usize * height as usize * 4;
             // SAFETY: CEF отдаёт буфер BGRA width×height, действительный до выхода из обработчика.
             let pixels = unsafe { std::slice::from_raw_parts(buffer, len) };
+            let since = std::time::Instant::now();
             self.osr.upload(self.tab, type_ != PaintElementType::default(), pixels, width, height);
+            self.osr.count_import(since);
         }
     }
 }

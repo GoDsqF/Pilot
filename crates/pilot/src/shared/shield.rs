@@ -673,6 +673,80 @@ mod tests {
         }
     }
 
+    /// Цена проверки запроса: `PILOT_ADBLOCK_SHIELD=<папка Shield>`.
+    /// `cargo test --release -p pilot --lib bench_check -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_check() {
+        let dir = PathBuf::from(std::env::var("PILOT_ADBLOCK_SHIELD").unwrap());
+        let mut engine = Rules::default();
+        engine.deserialize(&fs::read(dir.join(ENGINE_FILE)).unwrap()).unwrap();
+        install(with_resources(engine, &dir));
+        configure(true, &["example.org".to_owned()]);
+        let page = "https://www.youtube.com/watch?v=OHAjc-ayhus&list=RD-HkuI3EOBCk&index=4";
+        let urls = [
+            ("https://www.youtube.com/s/desktop/abcd1234/jsbin/desktop_polymer.vflset/desktop_polymer.js", "RT_SCRIPT"),
+            ("https://i.ytimg.com/vi/OHAjc-ayhus/hqdefault.jpg?sqp=-oaymwEcCNACELwBSFXyq4qpAw4IARUAAIhCGAFwAcABBg==&rs=AOn4CLBabc", "RT_IMAGE"),
+            ("https://rr5---sn-q4fzen7y.googlevideo.com/videoplayback?expire=1762700000&ei=uUf-MOVHPqr5dwft5ziXGy3&ip=97.33.87.63&id=o-AF8jHKzN677uDtOTmh5TMET1k5PuFywEAdjFPiQ&itag=399&source=youtube&requiressl=yes&mime=video%2Fmp4&range=0-100000", "RT_XHR"),
+            ("https://googleads.g.doubleclick.net/pagead/id", "RT_XHR"),
+            ("https://www.youtube.com/youtubei/v1/log_event?alt=json", "RT_XHR"),
+            ("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", "RT_XHR"),
+            ("https://fonts.gstatic.com/s/roboto/v30/KFOmCnqEu92Fr1Mu4mxK.woff2", "RT_FONT_RESOURCE"),
+            ("https://www.gstatic.com/youtube/img/branding/favicon/favicon_144x144.png", "RT_IMAGE"),
+            ("https://www.google-analytics.com/analytics.js", "RT_SCRIPT"),
+            ("https://yt3.ggpht.com/ytc/AIdro_abcdefghijklmnopqrstuvwxyz=s88-c-k-c0x00ffffff-no-rj", "RT_IMAGE"),
+            ("https://www.youtube.com/api/stats/qoe?fmt=399&afmt=251&cpn=BWfKNkpx9ZrexWME&el=detailpage&ns=yt", "RT_XHR"),
+            ("https://static.doubleclick.net/instream/ad_status.js", "RT_SCRIPT"),
+            ("https://www.youtube.com/s/player/abcd1234/player_ias.vflset/en_US/base.js", "RT_SCRIPT"),
+            ("https://accounts.google.com/RotateCookiesPage?og_pid=1&rot=3&origin=https%3A%2F%2Fwww.youtube.com", "RT_SUB_FRAME"),
+            ("https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css", "RT_STYLESHEET"),
+            ("https://upload.wikimedia.org/wikipedia/commons/thumb/a/a9/Example.jpg/320px-Example.jpg", "RT_IMAGE"),
+        ];
+        use sys::cef_resource_type_t::*;
+        let kind_of = |name: &str| ResourceType::from(match name {
+            "RT_SCRIPT" => RT_SCRIPT, "RT_IMAGE" => RT_IMAGE, "RT_XHR" => RT_XHR, "RT_FONT_RESOURCE" => RT_FONT_RESOURCE,
+            "RT_SUB_FRAME" => RT_SUB_FRAME, _ => RT_STYLESHEET,
+        });
+        let requests: Vec<(&str, ResourceType)> = urls.iter().map(|(url, kind)| (*url, kind_of(kind))).collect();
+        let blocked = requests.iter().filter(|(url, kind)| check(url, page, page, *kind, "GET")).count();
+        let mut samples = Vec::new();
+        for _ in 0..15 {
+            let started = Instant::now();
+            for _ in 0..2000 {
+                for (url, kind) in &requests {
+                    std::hint::black_box(check(std::hint::black_box(url), page, page, *kind, "GET"));
+                }
+            }
+            samples.push(started.elapsed().as_nanos() as f64 / (2000 * requests.len()) as f64);
+        }
+        samples.sort_by(f64::total_cmp);
+        println!("check: {} of {} blocked; ns per request: median {:.0}, min {:.0}, max {:.0}", blocked, requests.len(), samples[7], samples[0], samples[14]);
+        let rules = rules().unwrap();
+        let parse = Instant::now();
+        for _ in 0..2000 {
+            for (url, _) in &requests {
+                let _ = std::hint::black_box(adblock::request::Request::new(std::hint::black_box(url), page, "script", "get"));
+            }
+        }
+        let parse = parse.elapsed().as_nanos() as f64 / (2000 * requests.len()) as f64;
+        let parsed: Vec<_> = requests.iter().map(|(url, _)| adblock::request::Request::new(url, page, "script", "get").unwrap()).collect();
+        let matching = Instant::now();
+        for _ in 0..2000 {
+            for request in &parsed {
+                std::hint::black_box(rules.check_network_request(std::hint::black_box(request)).should_block());
+            }
+        }
+        let matching = matching.elapsed().as_nanos() as f64 / (2000 * requests.len()) as f64;
+        println!("  parts, ns per request: Request::new {parse:.0}, check_network_request {matching:.0}");
+        for (url, kind) in &requests {
+            let started = Instant::now();
+            for _ in 0..20000 {
+                std::hint::black_box(check(std::hint::black_box(url), page, page, *kind, "GET"));
+            }
+            println!("  {:>6.0} ns  {}", started.elapsed().as_nanos() as f64 / 20000.0, &url[..url.len().min(70)]);
+        }
+    }
+
     #[test]
     fn rules_block_and_hide() {
         let mut set = FilterSet::new(false);

@@ -81,7 +81,8 @@ pub struct Gfx {
     shapes: Vec<egui::epaint::ClippedShape>,
     textures: egui::TexturesDelta,
     pixels_per_point: f32,
-    pages: HashMap<PageSlot, (TextureId, u64)>,
+    /// Кадр держим, пока он привязан к слоту: его текстуру запас (`import_win::Pool`) не перезапишет.
+    pages: HashMap<PageSlot, (TextureId, Frame)>,
     /// Копии текстур egui (шрифты, фавиконки): после потери видеокарты загружаем их заново.
     mirror: HashMap<TextureId, (egui::ColorImage, egui::TextureOptions)>,
     window: Arc<Window>,
@@ -289,18 +290,18 @@ impl Gfx {
     pub fn page_texture(&mut self, slot: PageSlot, frame: &Frame) -> TextureId {
         let view = || frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         match self.pages.get_mut(&slot) {
-            Some((id, serial)) if *serial == frame.serial => *id,
-            Some((id, serial)) => {
+            Some((id, bound)) if bound.serial == frame.serial => *id,
+            Some((id, bound)) => {
                 self.renderer
                     .update_egui_texture_from_wgpu_texture(&self.gpu.device, &view(), wgpu::FilterMode::Linear, *id);
-                *serial = frame.serial;
+                *bound = frame.clone();
                 *id
             }
             None => {
                 let id = self
                     .renderer
                     .register_native_texture(&self.gpu.device, &view(), wgpu::FilterMode::Linear);
-                self.pages.insert(slot, (id, frame.serial));
+                self.pages.insert(slot, (id, frame.clone()));
                 id
             }
         }

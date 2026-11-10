@@ -32,8 +32,18 @@ struct File {
 pub struct History {
     path: PathBuf,
     entries: Vec<Entry>,
+    /// Для поиска, по записи на адрес: заголовок и адрес строчными через `\n`. Поиск идёт на
+    /// каждом кадре панели новой вкладки; приводить регистр 10 000 записей на кадр — 5 мс.
+    lower: Vec<String>,
     index: HashMap<String, usize>,
     dirty: bool,
+}
+
+fn lower(entry: &Entry) -> String {
+    let mut text = entry.title.to_lowercase();
+    text.push('\n');
+    text.push_str(&entry.url.to_lowercase());
+    text
 }
 
 impl History {
@@ -50,6 +60,7 @@ impl History {
         for entry in file.entries {
             if !history.index.contains_key(&entry.url) {
                 history.index.insert(entry.url.clone(), history.entries.len());
+                history.lower.push(lower(&entry));
                 history.entries.push(entry);
             }
         }
@@ -69,7 +80,9 @@ impl History {
             }
             None => {
                 self.index.insert(url.to_owned(), self.entries.len());
-                self.entries.push(Entry { url: url.to_owned(), title: String::new(), visits: 1, last: at });
+                let entry = Entry { url: url.to_owned(), title: String::new(), visits: 1, last: at };
+                self.lower.push(lower(&entry));
+                self.entries.push(entry);
             }
         }
         self.dirty = true;
@@ -80,6 +93,7 @@ impl History {
             let entry = &mut self.entries[index];
             if entry.title != title {
                 entry.title = title.to_owned();
+                self.lower[index] = lower(entry);
                 self.dirty = true;
             }
         }
@@ -96,13 +110,14 @@ impl History {
         let mut hits: Vec<(bool, f64, &Entry)> = self
             .entries
             .iter()
-            .filter_map(|entry| {
-                let title = entry.title.to_lowercase();
-                let url = entry.url.to_lowercase();
-                if !words.iter().all(|word| title.contains(word) || url.contains(word)) {
+            .zip(&self.lower)
+            .filter_map(|(entry, lower)| {
+                // Слово запроса без пробельных символов: через `\n` между заголовком и адресом не совпадёт.
+                if !words.iter().all(|word| lower.contains(word.as_str())) {
                     return None;
                 }
-                let host = host(&url);
+                let url = lower.rsplit_once('\n').map_or(lower.as_str(), |(_, url)| url);
+                let host = host(url);
                 let prefix = host.starts_with(&words[0]) || host.strip_prefix("www.").is_some_and(|host| host.starts_with(&words[0]));
                 Some((prefix, frecency(entry, now), entry))
             })
@@ -114,6 +129,7 @@ impl History {
     /// Всё забыть (настройки → «Очистить историю»).
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.lower.clear();
         self.index.clear();
         self.dirty = true;
     }
@@ -136,6 +152,7 @@ impl History {
             let now = now();
             self.entries.sort_by(|a, b| frecency(b, now).total_cmp(&frecency(a, now)));
             self.entries.truncate(MAX_ENTRIES);
+            self.lower = self.entries.iter().map(lower).collect();
             self.index = self.entries.iter().enumerate().map(|(index, entry)| (entry.url.clone(), index)).collect();
         }
         let file = File { entries: self.entries.clone() };
@@ -195,6 +212,41 @@ mod tests {
         assert_eq!(urls("programming"), ["https://doc.rust-lang.org/book/"]);
         assert!(urls("  ").is_empty());
         assert_eq!(history.search("rust", 1).len(), 1);
+    }
+
+    fn sample(count: usize) -> History {
+        let mut history = History::load(temp("bench"));
+        let sites = ["youtube.com/watch?v=", "github.com/rust-lang/rust/issues/", "ru.wikipedia.org/wiki/Статья_", "habr.com/ru/articles/", "news.ycombinator.com/item?id="];
+        let titles = ["Видео о котиках и собаках — YouTube", "Tracking issue for const generics · rust-lang/rust", "Браузер — Википедия", "Как мы ускоряли приложение / Хабр", "Show HN: A new browser"];
+        let now = now();
+        for index in 0..count {
+            let url = format!("https://{}{index}", sites[index % sites.len()]);
+            history.visit_at(&url, now - (index as u64 % 90) * DAY);
+            history.retitle(&url, &format!("{} #{index}", titles[index % titles.len()]));
+        }
+        history
+    }
+
+    /// `cargo test --release -p pilot --lib bench_search -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_search() {
+        for count in [1_000, MAX_ENTRIES] {
+            let history = sample(count);
+            for query in ["you", "браузер вики", "rust issue 99", "zzzz"] {
+                let mut samples: Vec<f64> = (0..15)
+                    .map(|_| {
+                        let started = std::time::Instant::now();
+                        for _ in 0..20 {
+                            std::hint::black_box(history.search(std::hint::black_box(query), 13));
+                        }
+                        started.elapsed().as_nanos() as f64 / 20.0 / 1000.0
+                    })
+                    .collect();
+                samples.sort_by(f64::total_cmp);
+                println!("search {count:>5} entries {query:?}: {} hits, us median {:.0}, min {:.0}, max {:.0}", history.search(query, 13).len(), samples[7], samples[0], samples[14]);
+            }
+        }
     }
 
     #[test]

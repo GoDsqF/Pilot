@@ -11,6 +11,8 @@ pub mod favicons;
 pub mod gfx;
 pub mod gpu;
 pub mod history;
+#[cfg(target_os = "windows")]
+pub mod import_win;
 pub mod keys;
 pub mod log;
 pub mod osr;

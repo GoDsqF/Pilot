@@ -1900,7 +1900,9 @@ impl Shell {
         };
         // На переходе вне окна виден рабочий стол.
         let transparent = self.zoom.is_some() || self.resize.is_some();
+        let present_start = Instant::now();
         gfx.present(if transparent { egui::Color32::TRANSPARENT } else { BACKGROUND });
+        let present = present_start.elapsed().as_micros();
         gfx.window().set_visible(true);
         if let Some(log) = &mut self.frame_log {
             use std::io::Write as _;
@@ -1926,7 +1928,14 @@ impl Shell {
                     zoom.landing.map(|l| l.1),
                 )
             });
-            let _ = writeln!(log, "{micros} anim={anim} x={x} w={w} lw={layout} work={work}us page={serial} win={}x{}{}", size.width, size.height, zoom.unwrap_or_default());
+            let (import, imports) = self.engine.osr().map_or((0, 0), |osr| osr.take_import_stats());
+            let _ = writeln!(
+                log,
+                "{micros} anim={anim} x={x} w={w} lw={layout} work={work}us page={serial} win={}x{} present={present}us import={import}us/{imports}{}",
+                size.width,
+                size.height,
+                zoom.unwrap_or_default()
+            );
         }
         if animating {
             // В анимации ждём композитор (~1 кадр экрана): иначе кадры идут чаще экрана впустую.
