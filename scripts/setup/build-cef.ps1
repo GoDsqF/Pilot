@@ -61,10 +61,40 @@ $a = @(
     "--no-chromium-history",
     "--with-pgo-profiles"
 )
-if ($NoBuild)  { $a += "--no-build"; $a += "--no-distrib" } else { $a += "--force-build"; $a += "--force-distrib" }
-if ($NoUpdate) { $a += "--no-update" }
-Write-Host ("[{0}] automate-git {1}" -f (Get-Date), ($a[1..($a.Count-1)] -join " "))
-& "$dt\python3.bat" @a
-$code = $LASTEXITCODE
-Write-Host ("[{0}] automate-git exit {1}" -f (Get-Date), $code)
-exit $code
+function Invoke-Automate([string[]]$more) {
+    $all = $a + $more
+    Write-Host ("[{0}] automate-git {1}" -f (Get-Date), ($all[1..($all.Count-1)] -join " "))
+    & "$dt\python3.bat" @all
+    $code = $LASTEXITCODE
+    Write-Host ("[{0}] automate-git exit {1}" -f (Get-Date), $code)
+    if ($code) { exit $code }
+}
+
+# Chromium links with ThinLTO but optimizes in the link step only for targets that ask for it
+# (chrome.dll, V8, parts of Blink: config thinlto_optimize_max). CEF does not ask for libcef.dll,
+# so it links with /opt:lldlto=0 and Blink's C++ runs ~20% slower than in Chrome (Speedometer 24
+# vs 29.5 on the same Chromium version). Ask for it, as chrome/BUILD.gn does for chrome_dll.
+# Costs link time only; the code and its checks are the same.
+function Set-LinkOptimization {
+    $gn = "$Root\chromium_git\chromium\src\cef\BUILD.gn"
+    $text = [IO.File]::ReadAllText($gn)
+    if ($text.Contains("thinlto_optimize_max")) { return }
+    $eol = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $at = $text.IndexOf('shared_library("libcef") {')
+    if ($at -lt 0) { throw "cef/BUILD.gn: libcef target not found" }
+    $mark = "deps = libcef_deps_common"
+    $at = $text.IndexOf($mark, $at)
+    if ($at -lt 0) { throw "cef/BUILD.gn: libcef deps not found" }
+    $add = $eol + $eol + '    configs -= [ "//build/config/compiler:thinlto_optimize_default" ]' +
+           $eol + '    configs += [ "//build/config/compiler:thinlto_optimize_max" ]'
+    [IO.File]::WriteAllText($gn, $text.Insert($at + $mark.Length, $add))
+    Write-Host "cef/BUILD.gn: libcef links with thinlto_optimize_max"
+}
+
+# Sources first, then our build setting, then the build: an update rewrites CEF's files.
+if (-not $NoUpdate) { Invoke-Automate @("--no-build", "--no-distrib") }
+if (-not $NoBuild) {
+    Set-LinkOptimization
+    Invoke-Automate @("--no-update", "--force-build", "--force-distrib")
+}
+exit 0

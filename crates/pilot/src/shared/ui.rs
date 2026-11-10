@@ -10,7 +10,7 @@ use super::{keys, platform};
 use egui::text::{CCursorRange, LayoutJob, TextWrapping};
 use egui::{
     Align2, Color32, Modifiers, Pos2, Popup, RectAlign, RichText, ColorImage, Event, FontData, FontId, FontInsert, Id, Key, Rect,
-    ScrollArea, Sense, UiBuilder, emath, Shape, Spinner, Stroke, TextEdit, TextFormat, TextureHandle, TextureOptions,
+    ScrollArea, Sense, UiBuilder, emath, Shape, Stroke, TextEdit, TextFormat, TextureHandle, TextureOptions,
     Vec2, pos2, vec2,
 };
 use std::collections::HashMap;
@@ -1792,7 +1792,7 @@ impl Sidebar {
             Vec2::splat(ICON_SIZE),
         );
         if tab.page.loading {
-            Spinner::new().size(ICON_SIZE - 2.0).paint_at(ui, icon_rect);
+            loading_mark(ui, icon_rect);
         } else if let Some(texture) = self.icons.get(&tab.id) {
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
             ui.painter().image(texture.id(), icon_rect, uv, Color32::WHITE);
@@ -2632,6 +2632,24 @@ fn percent_encode(text: &str) -> String {
         }
         out
     })
+}
+
+/// Значок загрузки вкладки — как `egui::Spinner`, но тот просит новый кадр окна немедленно;
+/// такому значку хватает 60 кадров в секунду.
+fn loading_mark(ui: &egui::Ui, rect: Rect) {
+    ui.ctx().request_repaint_after_secs(1.0 / 60.0);
+    let radius = rect.height().min(rect.width()) / 2.0 - 2.0;
+    let points = (radius.round() as u32).clamp(8, 128);
+    let time = ui.input(|input| input.time);
+    let start = time * std::f64::consts::TAU;
+    let end = start + 240f64.to_radians() * time.sin();
+    let arc = (0..=points)
+        .map(|i| {
+            let (sin, cos) = emath::lerp(start..=end, f64::from(i) / f64::from(points)).sin_cos();
+            rect.center() + radius * vec2(cos as f32, sin as f32)
+        })
+        .collect();
+    ui.painter().add(Shape::line(arc, Stroke::new(3.0, ui.visuals().strong_text_color())));
 }
 
 #[cfg(test)]

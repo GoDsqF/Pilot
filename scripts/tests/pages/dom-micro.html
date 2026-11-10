@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>dom-micro</title>
+<!-- Отдельные операции движка: какая часть медленнее (run-bench.ps1 -Bench micro). Время — лучшее из 7, мс. -->
+<div id="box"></div>
+<script>
+const box = document.getElementById('box');
+const tests = {
+  // Чистый JavaScript: код, который V8 компилирует сам.
+  js_math() { let s = 0; for (let i = 0; i < 3e7; i++) s = (s + i * i) % 1000003; return s; },
+  js_objects() { const a = []; for (let i = 0; i < 4e5; i++) a.push({ i, t: 'x' + i }); a.sort((x, y) => y.i - x.i); return a.length; },
+  // Вызовы из JavaScript в Blink без работы: цена самого перехода.
+  dom_getter() { let s = 0; for (let i = 0; i < 5e6; i++) s += box.childElementCount; return s; },
+  dom_attr() { for (let i = 0; i < 1e6; i++) { box.setAttribute('data-x', 'v' + (i & 7)); box.getAttribute('data-x'); } },
+  // Создание и удаление узлов: память Blink.
+  dom_create() { for (let r = 0; r < 20; r++) { const f = document.createDocumentFragment(); for (let i = 0; i < 5000; i++) { const d = document.createElement('div'); d.className = 'c' + (i & 15); d.textContent = 'item ' + i; f.appendChild(d); } box.appendChild(f); box.textContent = ''; } },
+  // Разбор HTML.
+  html_parse() { let h = ''; for (let i = 0; i < 3000; i++) h += '<li class="a b"><span>n' + i + '</span><a href="#' + i + '">link</a></li>'; for (let r = 0; r < 15; r++) { box.innerHTML = h; } box.textContent = ''; },
+  // Поиск по селекторам.
+  selectors() { let h = ''; for (let i = 0; i < 4000; i++) h += '<p class="k' + (i % 50) + '"><b>x</b></p>'; box.innerHTML = h; let n = 0; for (let r = 0; r < 300; r++) n += box.querySelectorAll('p.k' + (r % 50) + ' > b').length; box.textContent = ''; return n; },
+  // Стили и вёрстка.
+  style_layout() { let h = ''; for (let i = 0; i < 3000; i++) h += '<div class="row" style="padding:2px"><span>cell ' + i + '</span> <i>text text text</i></div>'; box.innerHTML = h; let s = 0; for (let r = 0; r < 40; r++) { box.style.width = (300 + r * 7) + 'px'; s += box.offsetHeight; } box.style.width = ''; box.textContent = ''; return s; },
+  computed_style() { box.innerHTML = '<div><span id="in">x</span></div>'; const el = box.querySelector('#in'); let s = 0; for (let i = 0; i < 2e5; i++) { el.style.marginLeft = (i & 7) + 'px'; s += getComputedStyle(el).marginLeft.length; } box.textContent = ''; return s; },
+};
+const out = {};
+for (const [name, run] of Object.entries(tests)) {
+  let best = Infinity;
+  for (let i = 0; i < 7; i++) { const t = performance.now(); run(); best = Math.min(best, performance.now() - t); }
+  out[name] = Math.round(best * 10) / 10;
+}
+globalThis.microResult = JSON.stringify(out);
+document.title = 'done';
+</script>

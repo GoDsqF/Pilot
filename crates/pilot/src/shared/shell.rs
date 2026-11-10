@@ -591,6 +591,8 @@ pub struct Shell {
     monitor: Option<MonitorHandle>,
     next_pump: Instant,
     next_repaint: Option<Instant>,
+    /// Начало прошлой перерисовки окна: перерисовки по просьбе egui — не чаще кадра монитора.
+    last_redraw: Instant,
 }
 
 impl Shell {
@@ -664,6 +666,7 @@ impl Shell {
             dnd: None,
             next_pump: Instant::now(),
             next_repaint: None,
+            last_redraw: Instant::now(),
         }
     }
 
@@ -1813,6 +1816,7 @@ impl Shell {
 
     fn redraw(&mut self) {
         let frame_start = Instant::now();
+        self.last_redraw = frame_start;
         let Some(layers) = self.page_layers() else {
             return;
         };
@@ -2303,7 +2307,10 @@ impl ApplicationHandler<AppEvent> for Shell {
                 self.next_pump = self.next_pump.min(at);
             }
             AppEvent::Repaint(delay) => {
-                if let Some(at) = Instant::now().checked_add(delay) {
+                // egui просит «ещё кадр» сразу (анимация, значок загрузки): чаще кадра монитора
+                // рисовать незачем, а без этого окно перерисовывалось тысячи раз в секунду.
+                let frame = Duration::from_secs(1) / monitor_frame_rate(self.monitor.as_ref()) as u32;
+                if let Some(at) = Instant::now().checked_add(delay).map(|at| at.max(self.last_redraw + frame)) {
                     self.next_repaint = Some(self.next_repaint.map_or(at, |next| next.min(at)));
                 }
             }
