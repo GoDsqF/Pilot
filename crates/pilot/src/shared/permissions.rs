@@ -41,6 +41,44 @@ pub const KINDS: [Kind; 12] = [
     kind("sensors", "датчики движения", 1 << 28, 0, Some(|| ContentSettingTypes::SENSORS)),
 ];
 
+/// Ссылка не для браузера (`tg:`, `mailto:`…) — отдать Windows. Спрашиваем каждый раз, как Chrome.
+pub const APPS: Kind = Kind { key: "apps", name: "открыть приложение", prompt: 0, media: 0, content: None, remember: false };
+
+/// Схемы, которые Chromium открывает сам: их `external_scheme` не трогает.
+const BROWSER_SCHEMES: [&str; 16] = [
+    "http", "https", "about", "blob", "data", "file", "filesystem", "javascript", "view-source", "ws", "wss",
+    "chrome", "chrome-error", "chrome-untrusted", "devtools", "chrome-extension",
+];
+
+/// Не отдаём никогда: через них в Windows запускали чужой код или читали файлы (как в Chrome).
+const DENIED_SCHEMES: [&str; 20] = [
+    "afp", "disk", "disks", "hcp", "ie.http", "its", "mk", "ms-help", "ms-its", "ms-msdt", "ms-officecmd",
+    "ms-cxh", "ms-cxh-full", "nntp", "res", "search", "search-ms", "shell", "vbscript", "vnd.ms.radio",
+];
+
+pub enum External {
+    Ask(String),
+    Denied(String),
+}
+
+/// Схема ссылки не для браузера: спросить человека или отказать молча; `None` — ссылка браузера.
+pub fn external_scheme(url: &str) -> Option<External> {
+    let (scheme, _) = url.split_once(':')?;
+    let valid = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
+    if !valid {
+        return None;
+    }
+    let scheme = scheme.to_ascii_lowercase();
+    if BROWSER_SCHEMES.contains(&scheme.as_str()) {
+        None
+    } else if DENIED_SCHEMES.contains(&scheme.as_str()) {
+        Some(External::Denied(scheme))
+    } else {
+        Some(External::Ask(scheme))
+    }
+}
+
 /// Запрос без своего вида в списке: решение не запоминаем, имя общее.
 const OTHER: Kind = Kind { key: "other", name: "особый доступ", prompt: 0, media: 0, content: None, remember: false };
 
@@ -130,17 +168,20 @@ pub struct Ask {
     pub tab: super::engine::TabId,
     pub origin: String,
     pub kinds: Vec<Kind>,
+    /// Уточнение в скобках: схема ссылки для `APPS`.
+    pub detail: String,
 }
 
 impl Ask {
     /// «камера и микрофон», «местоположение».
     pub fn what(&self) -> String {
         let names: Vec<&str> = self.kinds.iter().map(|kind| kind.name).collect();
-        match names.split_last() {
+        let what = match names.split_last() {
             Some((last, [])) => (*last).to_owned(),
             Some((last, rest)) => format!("{} и {last}", rest.join(", ")),
             None => String::new(),
-        }
+        };
+        if self.detail.is_empty() { what } else { format!("{what} ({})", self.detail) }
     }
 }
 
@@ -149,6 +190,8 @@ impl Ask {
 pub enum Reply {
     Prompt(cef::PermissionPromptCallback),
     Media(cef::MediaAccessCallback, u32),
+    /// Разрешили — адрес уходит Windows (`platform::open_external`).
+    External(String),
 }
 
 pub fn pending() -> &'static Mutex<HashMap<u64, Reply>> {
@@ -193,9 +236,27 @@ mod tests {
 
     #[test]
     fn names() {
-        let ask = Ask { id: 1, tab: Default::default(), origin: "https://www.meet.example".into(), kinds: from_media(3) };
+        let ask = Ask { id: 1, tab: Default::default(), origin: "https://www.meet.example".into(), kinds: from_media(3), detail: String::new() };
         assert_eq!(ask.what(), "камера и микрофон");
         assert_eq!(display(&ask.origin), "meet.example");
         assert_eq!(origin("https://a.io/"), "https://a.io");
+        let apps = Ask { kinds: vec![APPS], detail: "tg:".into(), ..ask };
+        assert_eq!(apps.what(), "открыть приложение (tg:)");
+    }
+
+    #[test]
+    fn external_schemes() {
+        let kind = |url| match external_scheme(url) {
+            None => "browser".to_owned(),
+            Some(External::Ask(scheme)) => format!("ask {scheme}"),
+            Some(External::Denied(scheme)) => format!("deny {scheme}"),
+        };
+        assert_eq!(kind("tg://resolve?domain=durov"), "ask tg");
+        assert_eq!(kind("MailTo:a@b.c"), "ask mailto");
+        assert_eq!(kind("https://telegram.me/durov"), "browser");
+        assert_eq!(kind("about:blank"), "browser");
+        assert_eq!(kind("ms-msdt:/id PCWDiagnostic"), "deny ms-msdt");
+        assert_eq!(kind("Search-MS:query=x"), "deny search-ms");
+        assert_eq!(kind("no scheme here"), "browser");
     }
 }

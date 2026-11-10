@@ -414,10 +414,14 @@ impl Engine {
 
     /// Вопрос странице — в интерфейс; ответ придёт `answer`.
     fn ask(&self, tab: TabId, origin: String, kinds: Vec<permissions::Kind>, reply: permissions::Reply) {
+        self.ask_detailed(tab, origin, kinds, String::new(), reply);
+    }
+
+    fn ask_detailed(&self, tab: TabId, origin: String, kinds: Vec<permissions::Kind>, detail: String, reply: permissions::Reply) {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         permissions::pending().lock().unwrap().insert(id, reply);
-        self.notify(AppEvent::Permission(permissions::Ask { id, tab, origin, kinds }));
+        self.notify(AppEvent::Permission(permissions::Ask { id, tab, origin, kinds, detail }));
     }
 
     /// Ответ на вопрос `id`: разрешить, запретить или `None` — закрыт без ответа (спросят снова).
@@ -431,6 +435,11 @@ impl Engine {
             (permissions::Reply::Prompt(callback), None) => callback.cont(PermissionRequestResult::DISMISS),
             (permissions::Reply::Media(callback, requested), Some(true)) => callback.cont(requested),
             (permissions::Reply::Media(callback, _), _) => callback.cancel(),
+            (permissions::Reply::External(url), Some(true)) => {
+                crate::log!("external: open {}", scheme_of(&url));
+                super::platform::open_external(&url);
+            }
+            (permissions::Reply::External(_), _) => {}
         }
     }
 
@@ -814,7 +823,18 @@ impl Engine {
         self.tabs().closed.pop()
     }
 
+    /// Журнал: кто закрывает страницу — Pilot (`close`) или сама страница (`window.close()`, загрузка).
+    fn on_closing(&self, id: TabId) {
+        let tabs = self.tabs();
+        let Some(tab) = tabs.list.iter().find(|tab| tab.id == id) else {
+            return;
+        };
+        let by = if tab.close_requested || tab.restarting || tabs.exiting { "Pilot" } else { "the page" };
+        crate::log!("tab {id}: closing, asked by {by}");
+    }
+
     fn on_closed(&self, id: TabId) {
+        crate::log!("tab {id}: closed");
         if let Some(osr) = self.osr() {
             osr.remove(id);
         }
@@ -943,6 +963,7 @@ impl Engine {
             tabs.active = Some(id);
         }
         drop(tabs);
+        crate::log!("tab {id}: popup of tab {opener}: {url}");
         self.notify(AppEvent::TabsChanged);
         let (window_info, settings) = page_setup(osr, parent);
         Some((id, window_info, settings))
@@ -977,6 +998,20 @@ fn page_setup(osr: &Osr, parent: sys::cef_window_handle_t) -> (WindowInfo, Brows
 pub fn is_web_url(url: &str) -> bool {
     let url = url.to_ascii_lowercase();
     url.starts_with("http://") || url.starts_with("https://")
+}
+
+/// `https://a.io:8443/path?q` → `https://a.io:8443`; не веб-адрес — пусто.
+fn origin_of(url: &str) -> &str {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return "";
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    &url[..scheme.len() + 3 + host.len()]
+}
+
+/// Только схема — в журнал: адрес ссылки может нести личные данные.
+fn scheme_of(url: &str) -> &str {
+    url.split_once(':').map_or("", |(scheme, _)| scheme)
 }
 
 fn site(url: &str) -> &str {
@@ -1475,6 +1510,11 @@ wrap_life_span_handler! {
             }
         }
 
+        fn do_close(&self, _browser: Option<&mut Browser>) -> c_int {
+            self.engine.on_closing(self.tab);
+            0
+        }
+
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
             self.engine.on_closed(self.tab);
         }
@@ -1540,6 +1580,8 @@ wrap_request_handler! {
     impl RequestHandler {
         // До запроса главного документа: скриптлеты для нового адреса успеют встать раньше
         // его скриптов (`Page.addScriptToEvaluateOnNewDocument`).
+        // Ссылки не для браузера (`tg:`…) Chromium не открывает («unknown url scheme»): переход
+        // отменяем и спрашиваем, отдать ли адрес Windows.
         fn on_before_browse(
             &self,
             _browser: Option<&mut Browser>,
@@ -1548,6 +1590,23 @@ wrap_request_handler! {
             _user_gesture: c_int,
             _is_redirect: c_int,
         ) -> c_int {
+            if let Some(request) = request.as_deref() {
+                let url = CefString::from(&request.url()).to_string();
+                match permissions::external_scheme(&url) {
+                    Some(permissions::External::Denied(scheme)) => {
+                        crate::log!("external: denied {scheme}:");
+                        return 1;
+                    }
+                    Some(permissions::External::Ask(scheme)) => {
+                        let page = frame.as_deref().map(|frame| CefString::from(&frame.url()).to_string()).unwrap_or_default();
+                        let origin = permissions::origin(&format!("{}/", origin_of(&page)));
+                        let detail = format!("{scheme}:");
+                        self.engine.ask_detailed(self.tab, origin, vec![permissions::APPS], detail, permissions::Reply::External(url));
+                        return 1;
+                    }
+                    None => {}
+                }
+            }
             if frame.is_some_and(|frame| frame.is_main() != 0) {
                 if let Some(request) = request {
                     let url = CefString::from(&request.url()).to_string();

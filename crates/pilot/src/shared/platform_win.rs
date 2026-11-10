@@ -387,6 +387,16 @@ pub fn open_path(path: &Path) {
     }
 }
 
+/// Ссылку не для браузера (`tg:`, `mailto:`…) — приложению, которое Windows для неё назначила.
+pub fn open_external(url: &str) {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let wide = |text: &str| text.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (file, verb) = (wide(url), wide("open"));
+    unsafe {
+        ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+    }
+}
+
 /// Проводник с выделенным файлом; файла нет — его папка.
 pub fn show_in_folder(path: &Path) {
     use std::os::windows::process::CommandExt;

@@ -19,6 +19,13 @@
   `engine::Section`, в сессии `Pin.favorite`. Перетаскивание между любыми разделами, меню вкладки —
   «В избранное» / «Закрепить» / «Открепить». Сначала (9becfe5) закреплённые ошибочно стали плитками
   целиком — заказчик: нужны оба вида.
+- Ссылки не для браузера (`tg:`, `mailto:`…) — раньше «unknown url scheme»: `on_before_browse` отменяет
+  переход и спрашивает картой разрешения («открыть приложение (tg:)», каждый раз), «Разрешить» —
+  `platform::open_external` (ShellExecute). Опасные схемы (`ms-msdt`, `search-ms`… как в Chrome) —
+  отказ молча (`permissions::external_scheme`). Проверено у заказчика: Telegram открылся.
+- Журнал: `tab N: popup of tab M`, `tab N: closing, asked by Pilot|the page`, `tab N: closed`. Повод:
+  у заказчика закрылась вкладка unbank.cash при скачивании файла (не повторилось: ссылка, target=_blank,
+  window.open на файл — вкладка на месте); ждём повтора с журналом.
 - Вход через Google не проходил (журнал: `[GSI_LOGGER]: Failed to open popup window`): попапы
   отменялись и открывались вкладкой без `window.opener`. Теперь попап с жестом пользователя создаёт
   сам CEF и он встаёт вкладкой под открывшей (`engine.rs`: `adopt_popup`), `window.close()` закрывает
