@@ -19,5 +19,9 @@ set "VERSION=%VERSION:"=%"
 rem Each build gets its own number: <Cargo version>-dev.<date>.<time>.
 for /f %%d in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd.HHmm"') do set "VERSION=%VERSION%-dev.%%d"
 
+set "ICON=" & if exist crates\pilot\resources\win\pilot.ico set "ICON=-Icon crates\pilot\resources\win\pilot.ico"
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\stamp-exe.ps1 -Exe target\bundle-release\pilot.exe -Version "%VERSION%" %ICON%
+if errorlevel 1 ( echo [installer] stamp FAILED & exit /b 5 )
+
 "%ISCC%" /Q /DAppVersion=%VERSION% installer\pilot.iss || ( echo [installer] FAILED & exit /b 4 )
 echo [installer] OK: target\installer\Pilot-%VERSION%-setup.exe

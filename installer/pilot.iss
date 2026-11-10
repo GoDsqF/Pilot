@@ -11,6 +11,8 @@
   #define AppVersion "0.0.1"
 #endif
 #define Bundle "..\target\bundle-release"
+; Значок пока только локальный (не в git), без него — стандартный значок Inno Setup.
+#define Icon SourcePath + "..\crates\pilot\resources\win\pilot.ico"
 
 [Setup]
 AppId={{6F3A2C1E-8B4D-4E7A-9C2F-5D1B7E9A3C40}
@@ -18,6 +20,7 @@ AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
 AppPublisher=Pilot
+AppCopyright=© 2026 Pilot
 DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
@@ -30,6 +33,9 @@ OutputBaseFilename=Pilot-{#AppVersion}-setup
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+#if FileExists(Icon)
+SetupIconFile={#Icon}
+#endif
 UninstallDisplayIcon={app}\pilot.exe
 ; Запущенный Pilot проверяем сами (PrepareToInstall), Restart Manager его не трогает.
 CloseApplications=no
@@ -54,6 +60,8 @@ Type: files; Name: "{app}\icudtl.dat"
 [Files]
 Source: "{#Bundle}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs; \
   Excludes: "*.lib,*.pdb,*.log,CMakeLists.txt,archive.json"
+; Лицензии сторонних частей (Chromium — в CREDITS.html из движка).
+Source: "licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\pilot.exe"

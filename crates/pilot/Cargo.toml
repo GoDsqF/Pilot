@@ -1,7 +1,7 @@
-# "pilot" — рабочее кодовое имя. Адаптировано из примера cefsimple (cef-rs, MIT/Apache-2.0).
+# Pilot. Начат с примера cefsimple из cef-rs (MIT/Apache-2.0).
 [package]
 name = "pilot"
-description = "Pilot — быстрый приватный браузер на Chromium (CEF) с нативным UI на Rust."
+description = "Pilot — быстрый приватный браузер на Chromium с нативным UI на Rust."
 version.workspace = true
 edition = "2024"            # cef-rs требует edition 2024 (Rust >= 1.85)
 license.workspace = true

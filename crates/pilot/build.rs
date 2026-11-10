@@ -1,11 +1,11 @@
-#[cfg(target_os = "windows")]
-include!("src/shared/resources.rs");
-
+// Version info of pilot.dll (file properties). pilot.exe gets its own in scripts\stamp-exe.ps1.
 #[cfg(target_os = "windows")]
 fn main() {
     winres::WindowsResource::new()
-        .set_icon_with_id("resources/win/cefsimple.ico", &IDI_CEFSIMPLE.to_string())
-        .set_icon_with_id("resources/win/small.ico", &IDI_SMALL.to_string())
+        .set("FileDescription", "Pilot")
+        .set("ProductName", "Pilot")
+        .set("CompanyName", "Pilot")
+        .set("LegalCopyright", "© 2026 Pilot")
         .compile()
         .unwrap();
 }
