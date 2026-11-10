@@ -11,7 +11,7 @@
   #define AppVersion "0.0.1"
 #endif
 #define Bundle "..\target\bundle-release"
-; Значок пока только локальный (не в git), без него — стандартный значок Inno Setup.
+; Значок установщика — тот же, что у pilot.exe.
 #define Icon SourcePath + "..\crates\pilot\resources\win\pilot.ico"
 
 [Setup]

@@ -17,12 +17,12 @@
 Pilot — окончательное имя. `pilot.exe` — это bootstrap.exe из CEF, без правки в диспетчере задач
 он «CEF Bootstrap Application»: `scripts/stamp-exe.ps1` (вызывают `build.cmd` и
 `build-installer.cmd`) вписывает сведения Pilot и значок; проверка — `scripts/tests/run-stamped.ps1`.
-Значок временный и пока только локальный (`crates/pilot/resources/win/pilot.ico`, в
-`.git/info/exclude`) — заказчик выбирает из вариантов (`target/icon/variants-v2.png`), в GitLab не
-выкладывать до выбора. Лицензия CEF ставится в `{app}\licenses`; до открытия группы — добавить
+Значок выбран 2026-11-10: самолётик v13 с угловатой кабиной, цвет `#147E9E` —
+`crates/pilot/resources/win/pilot.ico`. Варианты и их генераторы (`plane13blue.py`, `bezier.py`) —
+`design/icon/`, только локально (`.git/info/exclude`). Лицензия CEF ставится в `{app}\licenses`; до открытия группы — добавить
 туда лицензии Rust-зависимостей (cargo-about).
 
-**Оптимизация (п. 8), первый проход — 2026-11-10, не закоммичено, ждёт глаз заказчика.**
+**Оптимизация (п. 8), первый проход — 2026-11-10, закоммичено (74d4ef9), ждёт глаз заказчика.**
 Замеры на release, без ввода: `scripts/tests/run-frames.ps1` (страница `anim-test.html` шлёт новый кадр на
 каждый кадр экрана; шаг кадров, работа перерисовки, приём кадра, процессор по процессам),
 `run-idle.ps1`, тесты `bench_check` (блокировщик) и `bench_search` (история) — `--release … -- --ignored`.

@@ -25,7 +25,7 @@ rem pilot.exe is CEF's bootstrap.exe renamed: give it Pilot's name and version.
 for /f "tokens=2 delims==" %%v in ('findstr /r "^version *=" Cargo.toml') do set "VERSION=%%v"
 set "VERSION=%VERSION: =%"
 set "VERSION=%VERSION:"=%"
-rem The icon is optional and local for now (not in git): crates\pilot\resources\win\pilot.ico.
+rem App icon: crates\pilot\resources\win\pilot.ico (sources of its variants are kept outside git).
 set "ICON=" & if exist crates\pilot\resources\win\pilot.ico set "ICON=-Icon crates\pilot\resources\win\pilot.ico"
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\stamp-exe.ps1 -Exe "%OUT%\pilot.exe" -Version "%VERSION%" %ICON%
 if errorlevel 1 ( echo [build] stamp FAILED & exit /b 4 )
