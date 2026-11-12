@@ -68,7 +68,13 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\pilot.exe"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\pilot.exe"; Tasks: desktopicon
 
 [Run]
+; Pilot — в список браузеров Windows (сам выбор по умолчанию — в настройках Pilot); при удалении
+; запись убирается. Что именно пишется — default_win.rs.
+Filename: "{app}\pilot.exe"; Parameters: "--pilot-register"; Flags: runhidden
 Filename: "{app}\pilot.exe"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall
+
+[UninstallRun]
+Filename: "{app}\pilot.exe"; Parameters: "--pilot-unregister"; RunOnceId: "PilotUnregister"; Flags: runhidden
 
 [UninstallDelete]
 Type: files; Name: "{app}\debug.log"

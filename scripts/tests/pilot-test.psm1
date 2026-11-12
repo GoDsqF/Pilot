@@ -1,4 +1,4 @@
-# Helpers for Pilot UI checks. Screenshots ONLY Pilot's window (PrintWindow), never the screen.
+﻿# Helpers for Pilot UI checks. Screenshots ONLY Pilot's window (PrintWindow), never the screen.
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type @"
@@ -28,8 +28,10 @@ $script:hwnd = [IntPtr]::Zero
 $script:Out = ""
 
 # $Log: stderr of the browser process ("[pilot] ..." lines) goes to this file.
+# Tests are silent (the person at the PC hears nothing): --mute-audio unless PILOT_TEST_SOUND=1.
 function Start-Pilot([string[]]$Arguments, [string]$Out, [int]$Wait = 6, [string]$Log = "") {
     $script:Out = $Out
+    if ($env:PILOT_TEST_SOUND -ne "1" -and $Arguments -notcontains "--mute-audio") { $Arguments += "--mute-audio" }
     if ($Log) {
         $script:p = Start-Process -FilePath $script:Exe -ArgumentList $Arguments -PassThru -RedirectStandardError $Log
     } else {
@@ -39,8 +41,22 @@ function Start-Pilot([string[]]$Arguments, [string]$Out, [int]$Wait = 6, [string
     $script:p.Refresh()
     if ($script:p.HasExited) { throw ("EXITED EARLY code={0}" -f $script:p.ExitCode) }
     $script:hwnd = $script:p.MainWindowHandle
-    [W]::SetForegroundWindow($script:hwnd) | Out-Null
+    if (-not $script:Offscreen) { [W]::SetForegroundWindow($script:hwnd) | Out-Null }
     Start-Sleep -Milliseconds 300
+}
+
+# Off-screen mode: Pilot's window opens beyond the screen edge, without focus or a taskbar button
+# (PILOT_TEST_OFFSCREEN, gfx.rs), so the person at the PC sees nothing. Posted input (Post-*) and
+# screenshots work; real input (Press, Type-Text, Click, Wheel, Move-Cursor) needs the window in
+# front and throws. Call before Start-Pilot.
+function Use-Offscreen {
+    $script:Offscreen = $true
+    $env:PILOT_TEST_OFFSCREEN = "1"
+    $env:PILOT_TEST_INPUT = "1"
+}
+
+function Assert-OnScreen {
+    if ($script:Offscreen) { throw "real input in off-screen mode: use Post-* or drop Use-Offscreen" }
 }
 
 function Save-Window([string]$name) {
@@ -57,6 +73,7 @@ function Save-Window([string]$name) {
 
 # Real key presses: SendKeys sends letters as VK_PACKET, shortcuts never see them.
 function Press([byte[]]$keys) {
+    Assert-OnScreen
     if ([W]::GetForegroundWindow() -ne $script:hwnd) { throw "window is not in front, stop typing" }
     foreach ($k in $keys) { [W]::keybd_event($k, 0, 0, [UIntPtr]::Zero) }
     [array]::Reverse($keys)
@@ -64,12 +81,14 @@ function Press([byte[]]$keys) {
 }
 
 function Type-Text([string]$text) {
+    Assert-OnScreen
     if ([W]::GetForegroundWindow() -ne $script:hwnd) { throw "window is not in front, stop typing" }
     [System.Windows.Forms.SendKeys]::SendWait($text)
 }
 
 # Moves the real cursor to client coordinates of Pilot's window.
 function Move-Cursor([int]$x, [int]$y) {
+    Assert-OnScreen
     $pt = New-Object W+POINT
     $pt.X = $x; $pt.Y = $y
     [W]::ClientToScreen($script:hwnd, [ref]$pt) | Out-Null

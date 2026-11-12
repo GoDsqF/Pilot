@@ -1,5 +1,7 @@
 //! Окно приложения: цикл событий winit, насос CEF, отрисовка и ввод для страницы.
 
+use super::cookies;
+use super::default_browser;
 use super::dnd::{self, Dnd};
 use super::engine::{self, AppEvent, ClearData, Command, Engine, TabId};
 use super::favicons::Favicons;
@@ -7,14 +9,16 @@ use super::gfx::{Gfx, PageSlot};
 use super::gpu::Gpu;
 use super::history::History;
 use super::osr::{self, Keyboard};
+use super::passwords;
 use super::platform;
 use super::session::Store;
 use super::downloads;
 use super::permissions;
+use super::site;
 use super::settings::{self, Settings, Theme};
 use super::shield;
 use super::tidy::{self, Archive, Clock};
-use super::ui::{BACKGROUND, SIDEBAR_WIDTH, FlipBlock, FlipLayers, PageFit, PageGeometry, PageLayers, ShieldView, Sidebar, Tuning, VideoZoom, WindowFrame, ZoomLayers, resolve_input};
+use super::ui::{self, SIDEBAR_WIDTH, FlipBlock, FlipLayers, PageFit, PageGeometry, PageLayers, ShieldView, Sidebar, Tuning, VideoZoom, WindowFrame, ZoomLayers, resolve_input};
 use super::video::{self, Layout, VideoRect};
 use cef::{
     CefString, CompositionUnderline, ImplBrowser as _, ImplBrowserHost as _, ImplCookieManager as _, ImplDictionaryValue as _,
@@ -36,6 +40,39 @@ const MAX_PUMP_INTERVAL: Duration = Duration::from_millis(33);
 const SESSION_SAVE_DELAY: Duration = Duration::from_secs(2);
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 const WHEEL_NOTCH: f32 = 120.0;
+/// Проверка Windows действует столько: показать несколько паролей подряд без нового вопроса.
+const VERIFIED_FOR: Duration = Duration::from_secs(60);
+/// Отправленный вход ждёт признака успеха не дольше.
+const PASSWORD_TRY_MEMORY: Duration = Duration::from_secs(60);
+/// Имя с шага без пароля годится для шага с паролем столько.
+const USERNAME_STEP_MEMORY: Duration = Duration::from_secs(600);
+
+/// Отправленный вход: сайт, имя, пароль. `Debug` нет — пароль не должен уйти в журнал.
+struct PasswordTry {
+    origin: String,
+    username: String,
+    password: String,
+    at: Instant,
+}
+
+/// «Сохранить пароль?» у вкладки. `sites` — сайт входа и страницы после него: уйдёт с них —
+/// вопрос снимается.
+struct SaveOffer {
+    id: u64,
+    tab: TabId,
+    origin: String,
+    username: String,
+    password: String,
+    update: bool,
+    sites: [String; 2],
+}
+
+/// Действие с паролями, которое ждёт проверки Windows.
+enum Guarded {
+    Reveal(passwords::Key),
+    Copy(passwords::Key),
+    Export,
+}
 /// Подсказка `title` появляется не сразу, как системные.
 const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
 /// Chromium: «нет диапазона» для IME.
@@ -566,18 +603,47 @@ pub struct Shell {
     downloads_store: Store<downloads::List>,
     /// Вопросы страниц о разрешениях, по порядку; показывается первый у активной вкладки.
     asks: Vec<permissions::Ask>,
+    /// Решения «только сейчас» (`permissions::set_session`): сайт → вкладки и их сайт, где
+    /// решили (вопрос мог прийти из фрейма чужого сайта). Живёт, пока одна из них на том сайте
+    /// или сайт открыт в любой вкладке.
+    once_sites: HashMap<String, Vec<(TabId, String)>>,
+    /// Защита страницы активной вкладки (`site::info`) и для какой вкладки, адреса и загрузки:
+    /// спрашиваем CEF, только когда что-то из них сменилось.
+    site_info: Option<((TabId, String, bool), site::Info)>,
+    passwords: passwords::Vault,
+    /// Отправленный вход вкладки: ждёт признака успеха (переход, поле пароля исчезло).
+    password_tries: HashMap<TabId, PasswordTry>,
+    /// Имя с шага без пароля (Google, Microsoft): сайт, имя, когда — для шага с паролем.
+    password_users: HashMap<TabId, (String, String, Instant)>,
+    /// «Сохранить пароль?» по вкладкам; показывается у активной, если нет вопроса о разрешении.
+    save_offers: Vec<SaveOffer>,
+    next_offer: u64,
+    /// Проверка Windows пройдена: до этого времени показ и копирование без нового вопроса.
+    verified_until: Option<Instant>,
+    /// Что сделать, когда проверка пройдёт; `Some` — окно проверки открыто.
+    after_verify: Option<Guarded>,
+    /// Пароли, показанные в панели.
+    revealed: HashSet<passwords::Key>,
     tidy_at: Instant,
     /// Вкладки со звуком и с камерой/микрофоном: их не убираем.
-    sounding: HashSet<TabId>,
+    hearing: HashMap<TabId, video::Hearing>,
     capturing: HashSet<TabId>,
     /// Вкладки с общими правилами скрытия: исключения страницы (`shield::Cosmetic::generic`).
     cosmetic: HashMap<TabId, HashSet<String>>,
     /// Скрипт нового документа вкладки (скриптлеты блокировщика): номер у DevTools.
     scriptlets: HashMap<TabId, String>,
+    /// Сообщения DevTools вкладке, чья страница ещё не создана: попап (ссылка в новой вкладке) уходит
+    /// на адрес раньше `on_after_created` — скриптлеты иначе терялись, и реклама шла.
+    dev_tools_pending: HashMap<TabId, Vec<String>>,
     save_at: Option<Instant>,
     /// `PILOT_FRAME_LOG=<файл>`: время, положение страницы и работа каждого кадра.
     frame_log: Option<std::fs::File>,
     focus_in_shell: bool,
+    /// Вкладка, где идёт поиск по странице, и её адрес тогда (сменился — счёт устарел).
+    find_tab: Option<(TabId, String)>,
+    /// Когда отдан последний запрос поиска и пришёл ли первый ответ: в журнал — за сколько
+    /// Chromium показал первое совпадение и досчитал остальные.
+    find_at: Option<(Instant, Option<Duration>)>,
     tooltip: Option<Tooltip>,
     /// Вкладка, развёрнутая на весь экран (видео): окно без рамки, без сайдбара.
     fullscreen: Option<TabId>,
@@ -605,6 +671,7 @@ impl Shell {
         downloads_store: Store<downloads::List>,
         favicons: Favicons,
         history: History,
+        passwords: passwords::Vault,
         gpu: Gpu,
         dev: bool,
         keyboard: Arc<Keyboard>,
@@ -648,16 +715,29 @@ impl Shell {
             settings_store,
             prefs_pending: true,
             asks: Vec::new(),
+            once_sites: HashMap::new(),
+            site_info: None,
+            passwords,
+            password_tries: HashMap::new(),
+            password_users: HashMap::new(),
+            save_offers: Vec::new(),
+            next_offer: 1,
+            verified_until: None,
+            after_verify: None,
+            revealed: HashSet::new(),
             downloads: downloads::List::default(),
             downloads_store,
             tidy_at: Instant::now() + tidy::tick(),
-            sounding: HashSet::new(),
+            hearing: HashMap::new(),
             capturing: HashSet::new(),
             cosmetic: HashMap::new(),
             scriptlets: HashMap::new(),
+            dev_tools_pending: HashMap::new(),
             save_at: None,
             frame_log: std::env::var_os("PILOT_FRAME_LOG").and_then(|path| std::fs::File::create(path).ok()),
             focus_in_shell: false,
+            find_tab: None,
+            find_at: None,
             tooltip: None,
             fullscreen: None,
             restore: None,
@@ -1072,7 +1152,7 @@ impl Shell {
         }
         self.engine.restore(session, |url| resolve_input(url).as_deref() == Some(url));
         self.load_favicons();
-        match Engine::url_switch() {
+        match Engine::launch_url().and_then(|argument| default_browser::target(&argument)) {
             Some(url) => self.open_tab(&url, false, None),
             None if self.engine.is_empty() => self.open_tab(Engine::home_url(), false, None),
             None => self.on_tabs_changed(),
@@ -1107,7 +1187,7 @@ impl Shell {
         }
         let _ = self.archive_store.save(&self.archive);
         let _ = self.settings_store.save(&self.settings);
-        let _ = self.downloads_store.save(&self.downloads);
+        let _ = self.downloads_store.save(&self.downloads.saved());
     }
 
     fn copy(&mut self, text: String, note: &str) {
@@ -1139,7 +1219,13 @@ impl Shell {
         let new = &self.settings;
         // Контекст живой страницы: у общего (`request_context_get_global_context`) до первой
         // страницы профиль не поднят, запись молча не проходит.
-        let Some(context) = self.engine.browsers().into_iter().find_map(|(_, browser)| browser.host()?.request_context()) else {
+        let Some(context) = self
+            .engine
+            .browsers()
+            .into_iter()
+            .filter(|(id, _)| !self.engine.is_private_tab(*id))
+            .find_map(|(_, browser)| browser.host()?.request_context())
+        else {
             return false;
         };
         let changed = |field: fn(&Settings) -> u32| old.is_none_or(|old| field(old) != field(new));
@@ -1179,6 +1265,10 @@ impl Shell {
         true
     }
 
+    fn sounds(&self, tab: TabId) -> bool {
+        self.hearing.get(&tab).is_some_and(video::Hearing::sounding)
+    }
+
     fn update_settings(&mut self, new: Settings) {
         let old = std::mem::replace(&mut self.settings, new);
         self.apply_browser_settings(Some(&old));
@@ -1190,17 +1280,32 @@ impl Shell {
         self.request_redraw();
     }
 
-    /// Ответ человека: странице и в настройки; такие же вопросы того же сайта — тем же ответом.
-    fn answer_permission(&mut self, id: u64, allow: Option<bool>) {
+    /// Ответ человека: странице и в настройки (или на сеанс); такие же вопросы того же сайта —
+    /// тем же ответом.
+    fn answer_permission(&mut self, id: u64, answer: permissions::Answer) {
+        use permissions::Answer;
         let Some(index) = self.asks.iter().position(|ask| ask.id == id) else {
             return;
         };
         let ask = self.asks.remove(index);
+        let allow = match answer {
+            Answer::Allow | Answer::Once => Some(true),
+            Answer::Block => Some(false),
+            Answer::Dismiss => None,
+        };
         self.engine.answer(id, allow);
         if let Some(allow) = allow {
-            permissions::remember(&mut self.settings.site_permissions, &ask.origin, &ask.kinds, allow);
-            permissions::configure(&self.settings.site_permissions);
-            self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
+            // Ответ в инкогнито — на сеанс: на диск не запоминаем.
+            if answer == Answer::Once || self.engine.is_private_tab(ask.tab) {
+                let kinds: Vec<_> = ask.kinds.iter().copied().filter(|kind| kind.once || !allow).collect();
+                permissions::set_session(&ask.origin, &kinds, Some(allow));
+                let top = self.tab_url(ask.tab).and_then(|url| passwords::origin(&url)).unwrap_or_default();
+                self.once_sites.entry(ask.origin.clone()).or_default().push((ask.tab, top));
+            } else {
+                permissions::remember(&mut self.settings.site_permissions, &ask.origin, &ask.kinds, allow);
+                permissions::configure(&self.settings.site_permissions);
+                self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
+            }
             let (settled, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.asks)
                 .into_iter()
                 .partition(|other| other.origin == ask.origin && permissions::decided(&other.origin, &other.kinds).is_some());
@@ -1213,11 +1318,22 @@ impl Shell {
         self.focus_page();
     }
 
-    /// Решение в настройках: у себя и в хранилище Chromium (иначе он ответит по-старому сам).
-    fn set_permission(&mut self, origin: &str, key: &str, allow: Option<bool>) {
+    /// Решение из карточки сайта или настроек: у себя и в хранилище Chromium (иначе он ответит
+    /// по-старому сам). `once` — только на сеанс (и всегда в инкогнито).
+    fn set_permission(&mut self, origin: &str, key: &str, allow: Option<bool>, once: bool) {
         let Some(kind) = permissions::Kind::by_key(key) else {
             return;
         };
+        let private = self.engine.active().is_some_and(|tab| self.engine.is_private_tab(tab));
+        if once || private {
+            permissions::set_session(origin, &[*kind], allow);
+            if let Some(tab) = self.engine.active() {
+                self.once_sites.entry(origin.to_owned()).or_default().push((tab, origin.to_owned()));
+            }
+            self.sync_chromium(origin, kind, allow, true);
+            return self.request_redraw();
+        }
+        permissions::set_session(origin, &[*kind], None);
         match allow {
             Some(allow) => permissions::remember(&mut self.settings.site_permissions, origin, &[*kind], allow),
             None => {
@@ -1230,19 +1346,334 @@ impl Shell {
             }
         }
         permissions::configure(&self.settings.site_permissions);
-        if let Some(content) = kind.content_type() {
-            let context = self.engine.browsers().into_iter().find_map(|(_, browser)| browser.host()?.request_context());
-            if let Some(context) = context {
-                let url = CefString::from(format!("{origin}/").as_str());
-                let value = match allow {
-                    Some(true) => cef::ContentSettingValues::ALLOW,
-                    Some(false) => cef::ContentSettingValues::BLOCK,
-                    None => cef::ContentSettingValues::DEFAULT,
-                };
-                context.set_content_setting(Some(&url), Some(&url), content, value);
+        self.sync_chromium(origin, kind, allow, false);
+        self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
+        self.request_redraw();
+    }
+
+    /// Решение — в хранилище Chromium: обычного профиля или всех (`everywhere`: сеанс и инкогнито).
+    fn sync_chromium(&self, origin: &str, kind: &permissions::Kind, allow: Option<bool>, everywhere: bool) {
+        let Some(content) = kind.content_type() else {
+            return;
+        };
+        let mut contexts: Vec<cef::RequestContext> = Vec::new();
+        for (tab, browser) in self.engine.browsers() {
+            if !everywhere && self.engine.is_private_tab(tab) {
+                continue;
+            }
+            let Some(mut context) = browser.host().and_then(|host| host.request_context()) else {
+                continue;
+            };
+            if !contexts.iter().any(|known| known.is_same(Some(&mut context)) != 0) {
+                contexts.push(context);
             }
         }
-        self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
+        let url = CefString::from(format!("{origin}/").as_str());
+        let value = match allow {
+            Some(true) => cef::ContentSettingValues::ALLOW,
+            Some(false) => cef::ContentSettingValues::BLOCK,
+            None => cef::ContentSettingValues::DEFAULT,
+        };
+        for context in contexts {
+            context.set_content_setting(Some(&url), Some(&url), content, value);
+        }
+    }
+
+    /// Сайты, которых больше нет во вкладках: их «только сейчас» снимается (и в Chromium).
+    /// Вкладка ушла с сайта, где решили, — не в счёт, даже если вернётся.
+    fn expire_once_permissions(&mut self) {
+        let tops: HashMap<TabId, String> = self
+            .engine
+            .view()
+            .tabs
+            .iter()
+            .filter_map(|tab| Some((tab.id, passwords::origin(&tab.page.url)?)))
+            .collect();
+        for places in self.once_sites.values_mut() {
+            places.retain(|(tab, top)| tops.get(tab) == Some(top));
+        }
+        self.once_sites.retain(|_, places| !places.is_empty());
+        let once_sites = &self.once_sites;
+        let expired = permissions::expire_session(|origin| tops.values().any(|top| top == origin) || once_sites.contains_key(origin));
+        for (origin, kinds) in expired {
+            crate::log!("permissions: once-decisions of a closed site expired ({})", kinds.len());
+            for kind in kinds {
+                if permissions::decided(&origin, &[*kind]).is_none() {
+                    self.sync_chromium(&origin, kind, None, true);
+                }
+            }
+        }
+    }
+
+    /// Карточка сайта активной вкладки: защита подключения и решения по разрешениям.
+    fn site_view(&mut self, view: &engine::TabsView) -> ui::SiteView {
+        let (Some(tab), Some(page)) = (view.active, view.active_page()) else {
+            return ui::SiteView::default();
+        };
+        let key = (tab, page.url.clone(), page.loading);
+        if self.site_info.as_ref().is_none_or(|(known, _)| *known != key) {
+            let info = self.engine.active_browser().map(|browser| site::info(&browser, &page.url)).unwrap_or_default();
+            self.site_info = Some((key, info));
+        }
+        let info = self.site_info.as_ref().map(|(_, info)| info.clone()).unwrap_or_default();
+        let origin = passwords::origin(&page.url).unwrap_or_default();
+        let permissions = if origin.is_empty() {
+            Vec::new()
+        } else {
+            permissions::KINDS
+                .iter()
+                .filter(|kind| kind.remembered())
+                .map(|kind| (kind, permissions::state(&origin, kind)))
+                .collect()
+        };
+        ui::SiteView { origin, info, permissions, private: self.engine.is_private_tab(tab) }
+    }
+
+    /// Сертификат активной страницы — в окне Windows.
+    fn show_certificate(&mut self) {
+        let (Some(browser), Some(gfx)) = (self.engine.active_browser(), &self.gfx) else {
+            return;
+        };
+        let chain = site::chain(&browser);
+        if chain.is_empty() {
+            return self.sidebar.toast("У этой страницы нет сертификата");
+        }
+        let url = self.engine.view().active_page().map(|page| page.url.clone()).unwrap_or_default();
+        let title = format!("Сертификат {}", permissions::display(&passwords::origin(&url).unwrap_or_default()));
+        platform::show_certificate(gfx.window(), chain, &title);
+    }
+
+    /// Адрес страницы вкладки сейчас.
+    fn tab_url(&self, tab: TabId) -> Option<String> {
+        self.engine.view().tabs.into_iter().find(|info| info.id == tab).map(|info| info.page.url)
+    }
+
+    /// Сообщение формы входа. Сайт — из адреса вкладки; сообщение прежней страницы (адрес уже
+    /// другой) не в счёт.
+    fn password_signal(&mut self, tab: TabId, signal: passwords::Signal) {
+        use passwords::Signal;
+        let Some(origin) = self.tab_url(tab).and_then(|url| passwords::origin(&url)) else {
+            return;
+        };
+        let private = self.engine.is_private_tab(tab);
+        match signal {
+            Signal::Focus { origin: claimed, field } if claimed == origin && self.engine.active() == Some(tab) => {
+                let items = self.passwords.suggestions(&origin);
+                let menu = (!items.is_empty()).then(|| ui::FillMenu { tab, origin, field, items });
+                self.sidebar.set_fill(menu);
+                self.request_redraw();
+            }
+            Signal::Focus { .. } => {}
+            Signal::Blur => {
+                if self.sidebar.fill_tab() == Some(tab) {
+                    self.sidebar.set_fill(None);
+                    self.request_redraw();
+                }
+            }
+            // Инкогнито: подставить можно, а сохранять — нет (на диск из него ничего не пишем).
+            Signal::Try { origin: claimed, mut username, password } if claimed == origin && !private && self.settings.save_passwords => {
+                if username.is_empty() {
+                    if let Some((_, user, _)) = self.password_users.get(&tab).filter(|(site, _, at)| {
+                        *site == super::tidy::site(&origin) && at.elapsed() < USERNAME_STEP_MEMORY
+                    }) {
+                        username = user.clone();
+                    }
+                }
+                self.password_tries.insert(tab, PasswordTry { origin, username, password, at: Instant::now() });
+            }
+            Signal::Try { .. } => {}
+            Signal::User { origin: claimed, username } if claimed == origin && !private => {
+                self.password_users.insert(tab, (super::tidy::site(&origin).to_owned(), username, Instant::now()));
+            }
+            Signal::User { .. } => {}
+            Signal::Done { origin: claimed } if claimed == origin => {
+                if let Some(attempt) = self.password_tries.remove(&tab).filter(|attempt| attempt.origin == origin) {
+                    self.offer_save(tab, attempt, &origin);
+                }
+            }
+            Signal::Done { .. } => {}
+            Signal::Page { origin: claimed, form } if claimed == origin => {
+                // Вкладка ушла дальше с сайта входа и страницы после него: вопрос снимается.
+                let site = super::tidy::site(&origin).to_owned();
+                let before = self.save_offers.len();
+                self.save_offers.retain(|offer| offer.tab != tab || offer.sites.contains(&site));
+                let dropped = before != self.save_offers.len();
+                // После отправки снова форма с паролем на том же сайте — вход не удался.
+                if let Some(attempt) = self.password_tries.remove(&tab) {
+                    let failed = form && attempt.origin == origin;
+                    if attempt.at.elapsed() < PASSWORD_TRY_MEMORY && !failed {
+                        self.offer_save(tab, attempt, &origin);
+                    }
+                }
+                if dropped {
+                    self.show_ask();
+                }
+            }
+            Signal::Page { .. } => {}
+        }
+    }
+
+    /// Вход удался: предложить сохранить или обновить, если в хранилище не то же самое.
+    fn offer_save(&mut self, tab: TabId, attempt: PasswordTry, landing: &str) {
+        let Some((offer, username)) = self.passwords.offer(&attempt.origin, &attempt.username, &attempt.password) else {
+            return;
+        };
+        crate::log!("passwords: tab {tab}: offer to {} for {}", if offer == passwords::Offer::Update { "update" } else { "save" }, attempt.origin);
+        self.save_offers.retain(|offer| offer.tab != tab);
+        let id = self.next_offer;
+        self.next_offer += 1;
+        let sites = [super::tidy::site(&attempt.origin).to_owned(), super::tidy::site(landing).to_owned()];
+        self.save_offers.push(SaveOffer {
+            id,
+            tab,
+            origin: attempt.origin,
+            username,
+            password: attempt.password,
+            update: offer == passwords::Offer::Update,
+            sites,
+        });
+        self.show_ask();
+    }
+
+    fn answer_save_password(&mut self, id: u64, answer: engine::SaveAnswer) {
+        let Some(index) = self.save_offers.iter().position(|offer| offer.id == id) else {
+            return;
+        };
+        let offer = self.save_offers.remove(index);
+        match answer {
+            engine::SaveAnswer::Save => {
+                self.passwords.store(&offer.origin, &offer.username, &offer.password);
+                crate::log!("passwords: {} for {}", if offer.update { "updated" } else { "saved" }, offer.origin);
+                self.sidebar.toast(if offer.update { "Пароль обновлён" } else { "Пароль сохранён" });
+                self.refresh_passwords();
+            }
+            engine::SaveAnswer::Never => {
+                self.passwords.set_never(&offer.origin, true);
+                self.sidebar.toast("На этом сайте Pilot не будет предлагать сохранить пароль");
+                self.refresh_passwords();
+            }
+            engine::SaveAnswer::Dismiss => {}
+        }
+        self.show_ask();
+        self.focus_page();
+    }
+
+    /// Подставить выбранный вход: только в источник вкладки и только из его подсказок.
+    fn fill_password(&mut self, tab: TabId, key: &passwords::Key) {
+        self.sidebar.set_fill(None);
+        let Some(origin) = self.tab_url(tab).and_then(|url| passwords::origin(&url)) else {
+            return;
+        };
+        if !self.passwords.suggestions(&origin).contains(key) {
+            return;
+        }
+        let Some(login) = self.passwords.find(key) else {
+            return;
+        };
+        let expression = passwords::fill_expression(&origin, &login.username, &login.password);
+        self.send_dev_tools_all(tab, video::evaluate(tab, &expression));
+        self.passwords.touch(key);
+        self.focus_page();
+        self.request_redraw();
+    }
+
+    /// Показ, копирование, экспорт — после проверки Windows (раз в `VERIFIED_FOR`).
+    fn guarded(&mut self, action: Guarded) {
+        if self.verified_until.is_some_and(|until| Instant::now() < until) {
+            return self.run_guarded(action);
+        }
+        let asking = self.after_verify.replace(action).is_some();
+        let Some(gfx) = self.gfx.as_ref().filter(|_| !asking) else {
+            return;
+        };
+        let message = match self.after_verify {
+            Some(Guarded::Export) => "Pilot выгрузит сохранённые пароли в файл. Подтвердите, что это вы.",
+            _ => "Pilot покажет сохранённый пароль. Подтвердите, что это вы.",
+        };
+        let proxy = self.proxy.clone();
+        platform::verify_user(gfx.window(), message, move |verified| {
+            let _ = proxy.send_event(AppEvent::Verified(verified));
+        });
+    }
+
+    fn run_guarded(&mut self, action: Guarded) {
+        match action {
+            Guarded::Reveal(key) => {
+                self.revealed.insert(key);
+                self.refresh_passwords();
+            }
+            Guarded::Copy(key) => {
+                if let Some(login) = self.passwords.find(&key) {
+                    let password = login.password.clone();
+                    self.copy(password, "Пароль скопирован");
+                }
+            }
+            Guarded::Export => self.export_passwords(),
+        }
+    }
+
+    /// CSV в формате Chrome — в файл, который выберет человек.
+    fn export_passwords(&mut self) {
+        let Some(gfx) = &self.gfx else {
+            return;
+        };
+        let text = self.passwords.export_csv();
+        let count = self.passwords.logins().len();
+        crate::log!("passwords: export of {count}");
+        let proxy = self.proxy.clone();
+        let title = "Экспорт паролей";
+        platform::save_file(gfx.window(), title, &downloads::current_folder(), "Pilot Passwords.csv", platform::CSV_FILE, move |chosen| {
+            let Some(path) = chosen else {
+                return;
+            };
+            let note = match std::fs::write(&path, text) {
+                Ok(()) => format!("Паролей выгружено: {count}. Файл не зашифрован — удалите его после переноса"),
+                Err(error) => format!("Не удалось сохранить файл: {error}"),
+            };
+            let _ = proxy.send_event(AppEvent::PasswordsSaved(note));
+        });
+    }
+
+    fn passwords_read(&mut self, path: std::path::PathBuf, result: Result<(Vec<passwords::Login>, usize), String>) {
+        let note = match result {
+            Ok((logins, skipped)) => {
+                let merged = self.passwords.merge(logins);
+                crate::log!("passwords: import: {merged:?}, skipped {skipped}");
+                let mut note = format!("Добавлено паролей: {}", merged.added);
+                if merged.same > 0 {
+                    note.push_str(&format!(", уже были: {}", merged.same));
+                }
+                if merged.kept > 0 {
+                    note.push_str(&format!(", оставлены ваши (в файле другой пароль): {}", merged.kept));
+                }
+                if skipped > 0 {
+                    note.push_str(&format!(", пропущено строк без сайта или пароля: {skipped}"));
+                }
+                note.push('.');
+                (note, Some(path))
+            }
+            Err(error) => {
+                crate::log!("passwords: import failed: {error}");
+                (error, None)
+            }
+        };
+        self.sidebar.set_import_note(Some(note));
+        self.refresh_passwords();
+    }
+
+    /// Список паролей для панели: показанные — с паролем, остальные без.
+    fn refresh_passwords(&mut self) {
+        let entries = self
+            .passwords
+            .logins()
+            .iter()
+            .map(|login| {
+                let key = passwords::Key { origin: login.origin.clone(), username: login.username.clone() };
+                let revealed = self.revealed.contains(&key).then(|| login.password.clone());
+                ui::PasswordEntry { key, revealed }
+            })
+            .collect();
+        self.sidebar.set_passwords(ui::PasswordsView { entries, never: self.passwords.never().to_vec() });
         self.request_redraw();
     }
 
@@ -1250,7 +1681,17 @@ impl Shell {
     fn show_ask(&mut self) {
         let active = self.engine.active();
         let ask = self.asks.iter().find(|ask| Some(ask.tab) == active).cloned();
+        let offer = if ask.is_some() { None } else { self.save_offers.iter().find(|offer| Some(offer.tab) == active) };
+        self.sidebar.set_save_offer(offer.map(|offer| ui::SaveOffer {
+            id: offer.id,
+            origin: offer.origin.clone(),
+            username: offer.username.clone(),
+            update: offer.update,
+        }));
         self.sidebar.set_ask(ask);
+        if self.sidebar.fill_tab().is_some_and(|tab| Some(tab) != active) {
+            self.sidebar.set_fill(None);
+        }
         self.request_redraw();
     }
 
@@ -1264,6 +1705,32 @@ impl Shell {
             }
             self.show_ask();
         }
+    }
+
+    /// Собранные cookies — в файл, который выберет человек (`platform::save_text_file`).
+    fn save_cookies(&mut self, site: Option<String>, entries: Vec<cookies::Entry>) {
+        if entries.is_empty() {
+            return self.sidebar.toast(if site.is_some() { "У этого сайта нет cookies" } else { "Cookies нет" });
+        }
+        let Some(gfx) = &self.gfx else {
+            return;
+        };
+        // Сам файл и значения — не в журнал: это входы на сайты.
+        crate::log!("cookies: export of {} ({})", entries.len(), site.as_deref().unwrap_or("all sites"));
+        let name = site.as_ref().map_or_else(|| "cookies.txt".to_owned(), |site| format!("cookies-{site}.txt"));
+        let text = cookies::netscape(&entries);
+        let count = entries.len();
+        let proxy = self.proxy.clone();
+        platform::save_text_file(gfx.window(), "Сохранить cookies", &downloads::current_folder(), &name, move |chosen| {
+            let Some(path) = chosen else {
+                return;
+            };
+            let note = match std::fs::write(&path, text) {
+                Ok(()) => format!("Cookies сохранены ({count}): {}", path.file_name().unwrap_or_default().to_string_lossy()),
+                Err(error) => format!("Не удалось сохранить cookies: {error}"),
+            };
+            let _ = proxy.send_event(AppEvent::CookiesSaved(note));
+        });
     }
 
     fn clear_data(&mut self, kind: ClearData) {
@@ -1316,11 +1783,19 @@ impl Shell {
         self.request_redraw();
     }
 
-    fn send_dev_tools_all(&self, tab: TabId, messages: impl IntoIterator<Item = String>) {
+    /// Сообщения DevTools странице вкладки; страницы ещё нет — дождутся её (`BrowserReady`).
+    fn send_dev_tools_all(&mut self, tab: TabId, messages: impl IntoIterator<Item = String>) {
         let browser = self.engine.browsers().into_iter().find(|(id, _)| *id == tab);
-        if let Some(host) = browser.and_then(|(_, browser)| browser.host()) {
-            for message in messages {
-                host.send_dev_tools_message(Some(message.as_bytes()));
+        match browser.and_then(|(_, browser)| browser.host()) {
+            Some(host) => {
+                for message in messages {
+                    host.send_dev_tools_message(Some(message.as_bytes()));
+                }
+            }
+            None => {
+                if self.engine.view().tabs.iter().any(|info| info.id == tab) {
+                    self.dev_tools_pending.entry(tab).or_default().extend(messages);
+                }
             }
         }
     }
@@ -1352,7 +1827,8 @@ impl Shell {
         let now = self.clock.now();
         self.engine.tick(now);
         let view = self.engine.view();
-        if let Some(page) = view.active_page().filter(|page| engine::is_web_url(&page.url)) {
+        let active = view.tabs.iter().find(|tab| Some(tab.id) == view.active && !tab.private);
+        if let Some(page) = active.map(|tab| &tab.page).filter(|page| engine::is_web_url(&page.url)) {
             self.sites.insert(tidy::site(&page.url).to_owned(), now);
         }
         now
@@ -1366,12 +1842,13 @@ impl Shell {
         }
         let now = self.touch();
         tidy::prune_sites(&mut self.sites, now);
-        if self.settings.tidy_hours == 0 || self.fullscreen.is_some() {
+        // В инкогнито список — приватные: их в архив (на диск) не убираем.
+        if self.settings.tidy_hours == 0 || self.fullscreen.is_some() || self.engine.is_private() {
             return;
         }
         let view = self.engine.view();
         let after = u64::from(self.settings.tidy_hours) * tidy::hour();
-        let keep = |id: TabId| view.active == Some(id) || self.sounding.contains(&id) || self.capturing.contains(&id);
+        let keep = |id: TabId| view.active == Some(id) || self.sounds(id) || self.capturing.contains(&id);
         let stale = tidy::stale(&view.tabs, &self.sites, now, after, keep);
         if stale.is_empty() {
             return;
@@ -1439,6 +1916,10 @@ impl Shell {
                 self.engine.move_tab(id, section, index);
                 self.on_tabs_changed();
             }
+            Command::Arrange { id, rows } => {
+                self.engine.arrange(id, &rows);
+                self.on_tabs_changed();
+            }
             Command::Place(id, section) => {
                 self.engine.place(id, section);
                 self.on_tabs_changed();
@@ -1460,6 +1941,39 @@ impl Shell {
                 self.engine.toggle_pin();
                 self.on_tabs_changed();
             }
+            Command::SelectSounding => {
+                // Следующая звучащая после активной, по кругу.
+                let view = self.engine.view();
+                let from = view.active.and_then(|id| view.tabs.iter().position(|tab| tab.id == id)).map_or(0, |at| at + 1);
+                let next = view.tabs.iter().cycle().skip(from).take(view.tabs.len()).find(|tab| self.sounds(tab.id));
+                if let Some(id) = next.map(|tab| tab.id).filter(|&id| view.active != Some(id)) {
+                    self.engine.select(id);
+                    self.on_tabs_changed();
+                    self.focus_page();
+                }
+            }
+            Command::Repin(id) => {
+                self.engine.repin(id);
+                self.on_tabs_changed();
+            }
+            Command::GoPinned(id) => self.engine.go_pinned(id),
+            Command::OpenExternal(argument) => {
+                let url = default_browser::target(&argument);
+                crate::log!("launched again: {}", url.as_deref().map_or("no address", engine::scheme_of));
+                if let Some(url) = url {
+                    self.open_tab(&url, false, None);
+                    self.focus_page();
+                }
+                if let Some(gfx) = &self.gfx {
+                    platform::bring_to_front(gfx.window());
+                }
+            }
+            Command::MakeDefaultBrowser => {
+                if let Err(code) = default_browser::register() {
+                    crate::log!("default browser: registry write failed, code {code}");
+                }
+                default_browser::choose();
+            }
             Command::SetTidyHours(hours) => {
                 self.settings.tidy_hours = hours;
                 self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
@@ -1469,12 +1983,13 @@ impl Shell {
                 if self.fullscreen.is_some() {
                     self.exit_fullscreen(true);
                 }
+                self.refresh_passwords();
                 self.sidebar.open_settings();
                 self.focus_shell();
                 self.request_redraw();
             }
             Command::UpdateSettings(new) => self.update_settings(*new),
-            Command::AnswerPermission(id, allow) => self.answer_permission(id, allow),
+            Command::AnswerPermission(id, answer) => self.answer_permission(id, answer),
             Command::OpenDownloads => {
                 self.sidebar.open_downloads();
                 self.focus_shell();
@@ -1499,7 +2014,76 @@ impl Shell {
                     });
                 }
             }
-            Command::SetPermission { origin, kind, allow } => self.set_permission(&origin, kind, allow),
+            Command::ExportCookies(_) if self.engine.is_private() => {
+                self.sidebar.toast("В инкогнито cookies не выгружаются");
+            }
+            Command::ExportCookies(url) => {
+                let site = url.map(|url| super::tidy::site(&url).to_owned());
+                let proxy = self.proxy.clone();
+                let only = site.clone();
+                if !cookies::collect(site.clone(), move |entries| {
+                    let _ = proxy.send_event(AppEvent::CookiesCollected(only, entries));
+                }) {
+                    self.sidebar.toast("Хранилище cookies недоступно");
+                }
+            }
+            Command::OpenPasswords => {
+                if self.fullscreen.is_some() {
+                    self.exit_fullscreen(true);
+                }
+                self.refresh_passwords();
+                self.sidebar.open_passwords();
+                self.focus_shell();
+                self.request_redraw();
+            }
+            Command::FillPassword { tab, key } => self.fill_password(tab, &key),
+            Command::AnswerSavePassword(id, answer) => self.answer_save_password(id, answer),
+            Command::RevealPassword(key) => self.guarded(Guarded::Reveal(key)),
+            Command::CopyPassword(key) => self.guarded(Guarded::Copy(key)),
+            Command::ExportPasswords => {
+                if self.passwords.logins().is_empty() {
+                    self.sidebar.toast("Сохранённых паролей нет");
+                } else {
+                    self.guarded(Guarded::Export);
+                }
+            }
+            Command::HidePasswords => {
+                self.revealed.clear();
+                self.refresh_passwords();
+            }
+            Command::DeletePassword(key) => {
+                self.passwords.remove(&key);
+                self.revealed.remove(&key);
+                crate::log!("passwords: removed one for {}", key.origin);
+                self.sidebar.toast("Пароль удалён");
+                self.refresh_passwords();
+            }
+            Command::ForgetNever(origin) => {
+                self.passwords.set_never(&origin, false);
+                self.refresh_passwords();
+            }
+            Command::ImportPasswords => {
+                if let Some(gfx) = &self.gfx {
+                    let proxy = self.proxy.clone();
+                    let title = "Импорт паролей из CSV";
+                    platform::open_file(gfx.window(), title, &downloads::current_folder(), platform::CSV_FILE, move |chosen| {
+                        if let Some(path) = chosen {
+                            let result = passwords::read_csv(&path);
+                            let _ = proxy.send_event(AppEvent::PasswordsRead(path, result));
+                        }
+                    });
+                }
+            }
+            Command::DeleteImportFile(path) => {
+                let note = match std::fs::remove_file(&path) {
+                    Ok(()) => "Файл удалён".to_owned(),
+                    Err(error) => format!("Не удалось удалить файл: {error}"),
+                };
+                self.sidebar.set_import_note(None);
+                self.sidebar.toast(&note);
+            }
+            Command::SetPermission { origin, kind, allow, once } => self.set_permission(&origin, kind, allow, once),
+            Command::ShowCertificate => self.show_certificate(),
             Command::ClearData(kind) => self.clear_data(kind),
             Command::CopyUrl => {
                 let url = self.engine.view().active_page().map(|page| page.url.clone()).unwrap_or_default();
@@ -1509,6 +2093,7 @@ impl Shell {
             }
             Command::CopyText(text) => self.copy(text, "Скопировано"),
             Command::ReloadTab(id) => self.engine.reload_tab(id),
+            Command::CopyImage(id, url) => self.engine.copy_image(id, &url),
             Command::DevTools(target) => {
                 let target = target.map(|(id, x, y)| (id, Some((x, y)))).or_else(|| Some((self.engine.active()?, None)));
                 if let Some((id, at)) = target {
@@ -1532,6 +2117,56 @@ impl Shell {
                 if let Some(url) = self.engine.reopen_url() {
                     self.open_tab(&url, false, None);
                 }
+            }
+            Command::TogglePrivate => {
+                if self.fullscreen.is_some() {
+                    self.exit_fullscreen(true);
+                }
+                if self.engine.is_private() {
+                    self.engine.leave_private();
+                    self.sync_private();
+                } else {
+                    self.enter_private();
+                    // Первая приватная — из панели новой вкладки.
+                    self.focus_address(true);
+                }
+            }
+            Command::OpenPrivate(url) => {
+                self.enter_private();
+                self.open_tab(&url, false, None);
+                self.focus_page();
+            }
+            // Ctrl+F: прошлый текст только подсвечиваем. F3: сразу к совпадению, и с закрытой строкой.
+            Command::Find | Command::FindAgain(_) => {
+                if self.engine.active().is_none() || self.fullscreen.is_some() {
+                    return;
+                }
+                let reopened = if self.sidebar.is_find_open() {
+                    None
+                } else {
+                    self.focus_shell();
+                    self.sidebar.open_find()
+                };
+                match command {
+                    Command::FindAgain(forward) => {
+                        let text = self.sidebar.find_query().to_owned();
+                        self.find(&text, forward, true);
+                    }
+                    _ => {
+                        self.focus_shell();
+                        self.sidebar.open_find();
+                        if let Some(text) = reopened {
+                            self.find(&text, true, false);
+                        }
+                    }
+                }
+                self.request_redraw();
+            }
+            Command::FindText { text, forward } => self.find(&text, forward, true),
+            Command::FindClose => {
+                // Текущее совпадение остаётся выделенным, как в Chrome.
+                self.stop_find(false);
+                self.focus_page();
             }
             command => self.engine.run(command),
         }
@@ -1588,20 +2223,102 @@ impl Shell {
         }
     }
 
+    /// Поиск по активной вкладке: ищет и подсвечивает Chromium, счёт придёт `AppEvent::FindResult`.
+    /// `select` — выделить совпадение (тот же текст — следующее) и прокрутить к нему; без него
+    /// только подсветка и счёт: строка открылась с прошлым текстом, страницу не дёргаем, как Chrome.
+    /// (В CEF это `find_next`, на деле — `find_match` Chromium.)
+    fn find(&mut self, text: &str, forward: bool, select: bool) {
+        let Some((tab, browser)) = self.engine.active().zip(self.engine.active_browser()) else {
+            return;
+        };
+        let Some(host) = browser.host() else {
+            return;
+        };
+        if text.is_empty() {
+            host.stop_finding(1);
+            self.sidebar.set_find_result(None);
+            return;
+        }
+        let url = self.engine.view().active_page().map(|page| page.url.clone()).unwrap_or_default();
+        self.find_tab = Some((tab, url));
+        self.find_at = Some((Instant::now(), None));
+        host.find(Some(&CefString::from(text)), i32::from(forward), 0, i32::from(select));
+    }
+
+    fn enter_private(&mut self) {
+        if self.engine.is_private() {
+            return;
+        }
+        if self.fullscreen.is_some() {
+            self.exit_fullscreen(true);
+        }
+        self.stop_find(true);
+        self.engine.enter_private(engine::PrivatePrefs { do_not_track: self.settings.do_not_track });
+        self.sync_private();
+    }
+
+    /// Вид окна — по режиму движка. Инкогнито кончилось (выход или закрыта последняя приватная) —
+    /// его загрузки уходят из списка, клавиатура — обычной вкладке.
+    fn sync_private(&mut self) {
+        let private = self.engine.is_private();
+        if self.sidebar.is_private() == private {
+            return;
+        }
+        self.sidebar.set_private(private);
+        crate::log!("private mode: {}", if private { "on" } else { "off" });
+        if !private {
+            self.downloads.forget_private();
+            self.sidebar.toast("Инкогнито закрыто, его данные стёрты");
+            self.focus_page();
+        }
+        self.request_redraw();
+    }
+
+    /// Закрыть строку поиска; `clear` — снять и выделение совпадения.
+    fn stop_find(&mut self, clear: bool) {
+        self.sidebar.close_find();
+        let Some((tab, _)) = self.find_tab.take() else {
+            return;
+        };
+        let browser = self.engine.browsers().into_iter().find(|(id, _)| *id == tab);
+        if let Some(host) = browser.and_then(|(_, browser)| browser.host()) {
+            host.stop_finding(i32::from(clear));
+        }
+        self.request_redraw();
+    }
+
     fn on_tabs_changed(&mut self) {
         if self.fullscreen.is_some_and(|tab| self.engine.active() != Some(tab)) {
             self.exit_fullscreen(false);
+        }
+        self.sync_private();
+        if self.sidebar.is_find_open() {
+            let active = self.engine.active();
+            let url = self.engine.view().active_page().map(|page| page.url.clone());
+            match &self.find_tab {
+                // Строка поиска — у своей вкладки: на другой вкладке её нет.
+                Some((tab, _)) if Some(*tab) != active => self.stop_find(true),
+                None if active.is_none() => self.sidebar.close_find(),
+                // Новый адрес — новая страница: прежний счёт к ней не относится.
+                Some((_, was)) if url.as_ref() != Some(was) => self.sidebar.set_find_result(None),
+                _ => {}
+            }
         }
         self.place_pages();
         let placed = &self.placed;
         self.videos.retain(|id, _| placed.contains_key(id));
         // Без страницы нет ни звука, ни камеры.
-        self.sounding.retain(|id| placed.contains_key(id));
+        self.hearing.retain(|id, _| placed.contains_key(id));
         self.capturing.retain(|id| placed.contains_key(id));
         self.cosmetic.retain(|id, _| placed.contains_key(id));
         self.scriptlets.retain(|id, _| placed.contains_key(id));
         let alive: HashSet<TabId> = self.engine.view().tabs.iter().map(|tab| tab.id).collect();
         self.drop_asks(|ask| alive.contains(&ask.tab));
+        self.dev_tools_pending.retain(|id, _| alive.contains(id));
+        self.expire_once_permissions();
+        self.save_offers.retain(|offer| alive.contains(&offer.tab));
+        self.password_tries.retain(|id, _| alive.contains(id));
+        self.password_users.retain(|id, _| alive.contains(id));
         self.show_ask();
         self.touch();
         self.record_history();
@@ -1628,7 +2345,7 @@ impl Shell {
     fn record_history(&mut self) {
         let view = self.engine.view();
         self.visited.retain(|id, _| view.tabs.iter().any(|tab| tab.id == *id));
-        for tab in &view.tabs {
+        for tab in view.tabs.iter().filter(|tab| !tab.private) {
             let page = &tab.page;
             let seen = self.visited.entry(tab.id).or_insert_with(|| Seen { url: String::new(), title: String::new(), sleeping: true });
             let woke = seen.sleeping && !tab.sleeping;
@@ -1822,10 +2539,15 @@ impl Shell {
         };
         self.ask_layout();
         let page_ime = self.page_ime_area();
+        let mut view = self.engine.view();
+        let site_view = self.site_view(&view);
+        self.sidebar.set_site(site_view);
         let Some(gfx) = &mut self.gfx else {
             return;
         };
-        let view = self.engine.view();
+        for tab in &mut view.tabs {
+            tab.sound = self.hearing.get(&tab.id).is_some_and(video::Hearing::sounding);
+        }
         self.sidebar.set_maximized(gfx.window().is_maximized());
         let page_url = view.active_page().map(|page| page.url.as_str()).unwrap_or_default();
         let site = if engine::is_web_url(page_url) { tidy::site(page_url).to_owned() } else { String::new() };
@@ -1905,7 +2627,7 @@ impl Shell {
         // На переходе вне окна виден рабочий стол.
         let transparent = self.zoom.is_some() || self.resize.is_some();
         let present_start = Instant::now();
-        gfx.present(if transparent { egui::Color32::TRANSPARENT } else { BACKGROUND });
+        gfx.present(if transparent { egui::Color32::TRANSPARENT } else { super::ui::background() });
         let present = present_start.elapsed().as_micros();
         gfx.window().set_visible(true);
         if let Some(log) = &mut self.frame_log {
@@ -2239,8 +2961,9 @@ impl ApplicationHandler<AppEvent> for Shell {
             return;
         }
         // `PILOT_TEST_INPUT=1`: посланный тестом ввод. Настоящий курсор не над окном, и Windows сразу
-        // шлёт WM_MOUSELEAVE — egui забывает указатель до нажатия. Уход курсора не учитываем.
-        if matches!(event, WindowEvent::CursorLeft { .. }) && test_input() {
+        // шлёт WM_MOUSELEAVE — egui забывает указатель до нажатия. Уход курсора не учитываем, и вход
+        // тоже: на входе спрашиваем Windows, где настоящий курсор, а он там, где его держит человек.
+        if matches!(event, WindowEvent::CursorLeft { .. } | WindowEvent::CursorEntered { .. }) && test_input() {
             return;
         }
         match &event {
@@ -2319,6 +3042,12 @@ impl ApplicationHandler<AppEvent> for Shell {
                 self.request_redraw();
             }
             AppEvent::TabsChanged => self.on_tabs_changed(),
+            AppEvent::BrowserReady(tab) => {
+                if let Some(messages) = self.dev_tools_pending.remove(&tab) {
+                    crate::log!("tab {tab}: {} DevTools messages sent after the page appeared", messages.len());
+                    self.send_dev_tools_all(tab, messages);
+                }
+            }
             AppEvent::TabClosed => {
                 if self.engine.is_empty() && self.engine.is_exiting() {
                     return event_loop.exit();
@@ -2328,9 +3057,22 @@ impl ApplicationHandler<AppEvent> for Shell {
                     self.focus_page();
                 }
             }
+            AppEvent::ImageCopied(image) => {
+                if let Some(gfx) = &self.gfx {
+                    let note = match image {
+                        Some(image) => {
+                            gfx.ctx().copy_image(image);
+                            "Изображение скопировано"
+                        }
+                        None => "Не удалось скопировать изображение",
+                    };
+                    self.sidebar.toast(note);
+                    gfx.window().request_redraw();
+                }
+            }
             AppEvent::Favicon(tab, icon) => {
                 let (image, png) = icon.unzip();
-                if let Some(png) = png.filter(|png| !png.is_empty()) {
+                if let Some(png) = png.filter(|png| !png.is_empty() && !self.engine.is_private_tab(tab)) {
                     let view = self.engine.view();
                     if let Some(tab) = view.tabs.iter().find(|info| info.id == tab) {
                         self.favicons.save(&tab.page.url, &png);
@@ -2363,6 +3105,25 @@ impl ApplicationHandler<AppEvent> for Shell {
                 self.videos.insert(tab, video);
             }
             AppEvent::DevTools(tab, messages) => self.send_dev_tools_all(tab, messages),
+            AppEvent::Password(tab, signal) => self.password_signal(tab, signal),
+            AppEvent::Verified(verified) => {
+                let action = self.after_verify.take();
+                if verified {
+                    self.verified_until = Some(Instant::now() + VERIFIED_FOR);
+                    if let Some(action) = action {
+                        self.run_guarded(action);
+                    }
+                } else {
+                    crate::log!("passwords: verification declined");
+                    self.sidebar.toast("Не подтверждено — пароли скрыты");
+                }
+                self.request_redraw();
+            }
+            AppEvent::PasswordsRead(path, result) => self.passwords_read(path, result),
+            AppEvent::PasswordsSaved(note) => {
+                self.sidebar.set_import_note(Some((note, None)));
+                self.request_redraw();
+            }
             AppEvent::World(tab) => self.apply_cosmetic(tab),
             AppEvent::Download(download) => {
                 // Подсказка — на смене состояния: началась, закончилась.
@@ -2383,6 +3144,8 @@ impl ApplicationHandler<AppEvent> for Shell {
                 }
                 self.request_redraw();
             }
+            AppEvent::CookiesCollected(site, entries) => self.save_cookies(site, entries),
+            AppEvent::CookiesSaved(note) => self.sidebar.toast(&note),
             AppEvent::DownloadFolder(path) => {
                 self.settings.download_folder = path.to_string_lossy().into_owned();
                 downloads::set_folder(&path);
@@ -2413,6 +3176,11 @@ impl ApplicationHandler<AppEvent> for Shell {
                 if self.prefs_pending {
                     self.prefs_pending = !self.apply_prefs(None);
                 }
+            }
+            AppEvent::Renavigate(tab, url) => {
+                let expression = format!("location.replace({})", serde_json::Value::String(url));
+                let message = video::devtools_command("Runtime.evaluate", serde_json::json!({ "expression": expression }));
+                self.send_dev_tools_all(tab, [message]);
             }
             AppEvent::ScriptletAdded(tab, identifier) => {
                 // Два перехода подряд: прежний скрипт, если успел встать, — снять.
@@ -2458,11 +3226,27 @@ impl ApplicationHandler<AppEvent> for Shell {
             AppEvent::Video(tab, None) => {
                 self.videos.remove(&tab);
             }
-            AppEvent::Sound(tab, on) => {
-                if on && self.placed.contains_key(&tab) {
-                    self.sounding.insert(tab);
-                } else {
-                    self.sounding.remove(&tab);
+            AppEvent::FindResult { tab, active, count, final_update } => {
+                if self.find_tab.as_ref().is_some_and(|(id, _)| *id == tab) {
+                    self.sidebar.set_find_result(Some((active, count)));
+                    self.request_redraw();
+                }
+                if let Some((at, first)) = &mut self.find_at {
+                    let first = *first.get_or_insert_with(|| at.elapsed());
+                    if final_update {
+                        let all = at.elapsed().as_millis();
+                        crate::log!("find: tab {tab} {active}/{count}, first {} ms, all {all} ms", first.as_millis());
+                    }
+                }
+            }
+            AppEvent::Sound(tab, heard) => {
+                if self.placed.contains_key(&tab) {
+                    let before = self.sounds(tab);
+                    self.hearing.entry(tab).or_default().hear(heard, Instant::now());
+                    if self.sounds(tab) != before {
+                        crate::log!("tab {tab}: sound {}", if before { "off" } else { "on" });
+                        self.request_redraw();
+                    }
                 }
             }
             AppEvent::MediaAccess(tab, on) => {

@@ -16,6 +16,9 @@ pub struct Pin {
     /// Избранное — плиткой над закреплёнными (как в Arc), а не строкой.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub favorite: bool,
+    /// Избранная начинает новый ряд плиток (`engine::favorite_rows`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub row: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -132,7 +135,7 @@ mod tests {
                 SavedTab {
                     url: "https://a.io/".into(),
                     title: "A \"quoted\"\n".into(),
-                    pin: Some(Pin { url: "https://a.io/".into(), title: "A".into(), favorite: false }),
+                    pin: Some(Pin { url: "https://a.io/".into(), title: "A".into(), favorite: false, row: false }),
                     used: 7,
                 },
                 SavedTab { url: "https://b.io/".into(), title: String::new(), pin: None, used: 0 },

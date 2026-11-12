@@ -96,14 +96,23 @@ const SCRIPT: &str = r#"(() => {
   });
   // Звук: вкладку, где он играет, не убирают в архив. Только элементы `<video>`/`<audio>`
   // главного фрейма — Web Audio и встроенные плееры отсюда не видны.
+  // Играет, но данных ещё не было ни разу (YouTube на 0:00 перезапускает плеер, пока не получит
+  // вклеенную рекламу) — тишина. Получив данные (`playing`, `canplay`), элемент звучит и на
+  // подкачке и перемотке по кругу (`loop`), пока не сменит источник (`emptied`).
+  const fed = new WeakSet();
   let sound = false;
-  const hearing = () => {
+  const hearing = (event) => {
+    const target = event && event.target;
+    if (target instanceof HTMLMediaElement) {
+      if (event.type === 'playing' || event.type === 'canplay') fed.add(target);
+      else if (event.type === 'emptied') fed.delete(target);
+    }
     let now = false;
     for (const m of document.querySelectorAll('video, audio'))
-      if (!m.paused && !m.ended && !m.muted && m.volume > 0) { now = true; break; }
+      if (!m.paused && !m.ended && !m.muted && m.volume > 0 && (fed.has(m) || m.readyState >= 3)) { now = true; break; }
     if (now !== sound) { sound = now; send(now ? 'sound:1' : 'sound:0'); }
   };
-  for (const type of ['play', 'playing', 'pause', 'ended', 'volumechange', 'emptied'])
+  for (const type of ['play', 'playing', 'pause', 'ended', 'volumechange', 'emptied', 'canplay'])
     addEventListener(type, hearing, options);
   // Блокировщик (`shield`): стили скрытия рекламы и классы/id элементов для общих правил.
   let hiding = null;
@@ -175,12 +184,73 @@ pub struct VideoRect {
 /// Подписка на ответы живёт, пока жива страница. Сообщения DevTools отправляет `Shell`
 /// (`AppEvent::DevTools`), а не обработчик ответа CEF: тот вызывается посреди его рассылки.
 pub fn attach(browser: &Browser, tab: TabId, proxy: EventLoopProxy<AppEvent>) -> Option<Registration> {
-    let mut observer = Probe::new(proxy, tab);
+    let mut observer = Probe::new(proxy, tab, Default::default());
     browser.host()?.add_dev_tools_message_observer(Some(&mut observer))
 }
 
 const ID_FRAME_TREE: i64 = 1;
 const ID_WORLD: i64 = 2;
+const ID_MEDIA: i64 = 5;
+const ID_PASSWORDS: i64 = 6;
+/// Больше плееров на странице не считаем: список растёт от сообщений страницы.
+const MAX_PLAYERS: usize = 64;
+
+/// Что слышно о звуке вкладки. Точного «звучит / замолчала» CEF не отдаёт, собираем из трёх
+/// источников (`Hearing`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Heard {
+    /// Chromium: вкладка зазвучала (`engine::PilotAudioHandler`). О тишине он не сообщает.
+    Audible,
+    /// Скрипт замера: элемент `<video>`/`<audio>` страницы играет со звуком или перестал.
+    Element(bool),
+    /// DevTools (`Media`): сколько плееров играет — и тех, что не стоят на странице (музыка).
+    Players(usize),
+}
+
+/// Звучит ли вкладка. Плеер играет — ещё не звук (видео без звука в лентах), поэтому плееру
+/// верим, только если Chromium недавно слышал вкладку.
+#[derive(Debug, Default)]
+pub struct Hearing {
+    element: bool,
+    players: usize,
+    audible: bool,
+    /// Когда плееры последний раз молчали все.
+    idle: Option<std::time::Instant>,
+}
+
+impl Hearing {
+    /// Дольше этого без плееров — услышанное раньше к новому плееру не относим.
+    const MEMORY: std::time::Duration = std::time::Duration::from_secs(3);
+
+    pub fn hear(&mut self, heard: Heard, now: std::time::Instant) {
+        match heard {
+            Heard::Audible => {
+                self.audible = true;
+                if self.players == 0 {
+                    self.idle = Some(now);
+                }
+            }
+            Heard::Element(on) => {
+                self.element = on;
+                // Выключили звук или остановили: что слышали раньше, уже не в счёт.
+                self.audible &= on;
+            }
+            Heard::Players(count) => {
+                if self.players == 0 && count > 0 && self.idle.is_none_or(|idle| now.duration_since(idle) > Self::MEMORY) {
+                    self.audible = false;
+                }
+                if count == 0 {
+                    self.idle = Some(now);
+                }
+                self.players = count;
+            }
+        }
+    }
+
+    pub fn sounding(&self) -> bool {
+        self.element || (self.audible && self.players > 0)
+    }
+}
 /// Выражения блокировщика: каждое со своим номером (одинаковые DevTools отклоняет), от этого вверх.
 const ID_EVALUATE: i64 = 1000;
 static NEXT_EVALUATE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(ID_EVALUATE);
@@ -303,7 +373,11 @@ fn message(id: i64, method: &str, params: serde_json::Value) -> String {
 /// записанное в неё теряется. Привязка — к миру по номеру: по имени мира она ставится только с
 /// `Runtime.enable`, а его сайты замечают.
 pub fn setup() -> Vec<String> {
-    vec![message(ID_FRAME_TREE, "Page.getFrameTree", serde_json::json!({}))]
+    vec![
+        message(ID_FRAME_TREE, "Page.getFrameTree", serde_json::json!({})),
+        // Плееры страницы (`Heard::Players`); уже играющие придут сразу.
+        message(ID_MEDIA, "Media.enable", serde_json::json!({})),
+    ]
 }
 
 /// Ответ DevTools → что отправить дальше.
@@ -320,6 +394,8 @@ fn next(response: &serde_json::Value) -> Option<Vec<String>> {
             Some(vec![
                 message(3, "Runtime.addBinding", serde_json::json!({ "name": BINDING, "executionContextId": context })),
                 message(4, "Runtime.evaluate", serde_json::json!({ "expression": SCRIPT, "contextId": context })),
+                // Формы входа (`passwords`): в том же мире, через ту же привязку.
+                message(ID_PASSWORDS, "Runtime.evaluate", serde_json::json!({ "expression": super::passwords::SCRIPT, "contextId": context })),
             ])
         }
         _ => None,
@@ -330,6 +406,8 @@ wrap_dev_tools_message_observer! {
     struct Probe {
         proxy: EventLoopProxy<AppEvent>,
         tab: TabId,
+        // Плееры, которые сейчас играют (номера DevTools).
+        players: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Player>>>,
     }
 
     impl DevToolsMessageObserver {
@@ -339,6 +417,24 @@ wrap_dev_tools_message_observer! {
                 return 1;
             };
             let id = message["id"].as_i64();
+            if message["method"] == "Media.playerEventsAdded" || id == Some(ID_FRAME_TREE) {
+                if let Ok(mut players) = self.players.lock() {
+                    let before = heard_players(&players);
+                    if id.is_some() {
+                        // Новый документ: плееры прежнего ушли вместе с ним.
+                        players.clear();
+                    } else {
+                        track_players(&mut players, &message["params"]);
+                    }
+                    let now = heard_players(&players);
+                    if now != before {
+                        let _ = self.proxy.send_event(AppEvent::Sound(self.tab, Heard::Players(now)));
+                    }
+                }
+                if id.is_none() {
+                    return 1;
+                }
+            }
             if let Some(id @ (ID_LAYOUT_BEFORE | ID_LAYOUT_AFTER)) = id {
                 if let Some(layout) = parse_layout(&message["result"]["result"]["value"]) {
                     let _ = self.proxy.send_event(AppEvent::Layout(self.tab, id == ID_LAYOUT_AFTER, layout));
@@ -346,6 +442,9 @@ wrap_dev_tools_message_observer! {
                 return 1;
             }
             if id.is_some_and(|id| id >= ID_SCRIPTLET) {
+                if !message["error"].is_null() {
+                    crate::log!("devtools: tab {}: {}", self.tab, message["error"]);
+                }
                 if let Some(identifier) = message["result"]["identifier"].as_str() {
                     let _ = self.proxy.send_event(AppEvent::ScriptletAdded(self.tab, identifier.to_owned()));
                 } else if let Some(error) = message.get("error") {
@@ -359,8 +458,11 @@ wrap_dev_tools_message_observer! {
                 }
             }
             if message["method"] == "Runtime.bindingCalled" {
-                if let Some(sound) = parse_sound(&message["params"]) {
-                    let _ = self.proxy.send_event(AppEvent::Sound(self.tab, sound));
+                let called = BindingCalled::deserialize(&message["params"]).ok().filter(|called| called.name == BINDING);
+                if let Some(signal) = called.and_then(|called| super::passwords::parse(&called.payload)) {
+                    let _ = self.proxy.send_event(AppEvent::Password(self.tab, signal));
+                } else if let Some(sound) = parse_sound(&message["params"]) {
+                    let _ = self.proxy.send_event(AppEvent::Sound(self.tab, Heard::Element(sound)));
                 } else if let Some((classes, ids)) = parse_classes(&message["params"]) {
                     let _ = self.proxy.send_event(AppEvent::Classes(self.tab, classes, ids));
                 } else if let Some(video) = parse(&message["params"]) {
@@ -417,6 +519,63 @@ fn parse_classes(params: &serde_json::Value) -> Option<(Vec<String>, Vec<String>
     Some((keep(names.c), keep(names.i)))
 }
 
+/// События плееров DevTools: `kPlay` — играет; `kPause`, уничтожен — нет. Конец записи сам
+/// ставит паузу, а зацикленная играет дальше без нового `kPlay` — `kEnded` не смотрим.
+/// Плеер страницы по событиям DevTools `Media`.
+#[derive(Debug, Default)]
+struct Player {
+    playing: bool,
+    /// Свой конвейер (файл, MSE), а не поток WebRTC: тот о буфере не сообщает.
+    pipeline: bool,
+    /// Данных хватило хоть раз. Плеер, застрявший на 0:00 («играет», но данных не было), — не звук:
+    /// так YouTube крутится, пока не получит вклеенную рекламу. Подкачка потом (и перемотка по
+    /// кругу) значок не гасит.
+    fed: bool,
+}
+
+impl Player {
+    fn heard(&self) -> bool {
+        self.playing && (!self.pipeline || self.fed)
+    }
+}
+
+/// Сколько плееров сейчас может звучать.
+fn heard_players(players: &std::collections::HashMap<String, Player>) -> usize {
+    players.values().filter(|player| player.heard()).count()
+}
+
+fn track_players(players: &mut std::collections::HashMap<String, Player>, params: &serde_json::Value) {
+    let (Some(id), Some(events)) = (params["playerId"].as_str(), params["events"].as_array()) else {
+        return;
+    };
+    if id.len() > 64 || (!players.contains_key(id) && players.len() >= MAX_PLAYERS) {
+        return;
+    }
+    for event in events {
+        let Some(value) = event["value"].as_str().and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
+        else {
+            continue;
+        };
+        if value["event"] == "kWebMediaPlayerDestroyed" {
+            players.remove(id);
+            return;
+        }
+        let player = players.entry(id.to_owned()).or_default();
+        match value["event"].as_str() {
+            Some("kPlay") => player.playing = true,
+            Some("kPause") => player.playing = false,
+            Some("kPipelineStateChange") => player.pipeline = true,
+            Some("kBufferingStateChanged") => {
+                if let Some(state) = value["pipeline_buffering_state"]["state"].as_str() {
+                    player.pipeline = true;
+                    player.fed |= state.starts_with("BUFFERING_HAVE_ENOUGH");
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn parse_sound(params: &serde_json::Value) -> Option<bool> {
     let called = BindingCalled::deserialize(params).ok()?;
     if called.name != BINDING {
@@ -450,4 +609,68 @@ fn parse(params: &serde_json::Value) -> Option<Option<VideoRect>> {
     }
     let aspect = (0.05..20.0).contains(&m.a).then_some(m.a);
     Some(Some(VideoRect { rect, aspect, viewport: m.vw / m.vh, at: std::time::Instant::now() }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Heard, Hearing, heard_players, track_players};
+    use std::time::{Duration, Instant};
+
+    fn heard(steps: &[(u64, Heard)]) -> bool {
+        let start = Instant::now();
+        let mut hearing = Hearing::default();
+        for &(second, step) in steps {
+            hearing.hear(step, start + Duration::from_secs(second));
+        }
+        hearing.sounding()
+    }
+
+    #[test]
+    fn sounding_needs_a_player_and_real_sound() {
+        use Heard::{Audible, Element, Players};
+        assert!(heard(&[(0, Element(true))]), "an element of the page plays with sound");
+        assert!(!heard(&[(0, Players(1))]), "a player alone may be silent: muted feed video");
+        assert!(!heard(&[(0, Audible)]), "sound without a player we see (Web Audio, frame): unknown when it ends");
+        // Музыка без элемента на странице: в любом порядке.
+        assert!(heard(&[(0, Players(1)), (0, Audible)]));
+        assert!(heard(&[(0, Audible), (1, Players(1))]));
+        assert!(!heard(&[(0, Audible), (0, Players(1)), (9, Players(0))]), "paused");
+        assert!(heard(&[(0, Audible), (0, Players(1)), (9, Players(0)), (10, Players(1))]), "resumed at once: no new word from Chromium");
+        assert!(!heard(&[(0, Audible), (9, Players(1))]), "a beep long ago does not vouch for a new player");
+        assert!(!heard(&[(0, Audible), (0, Players(1)), (5, Players(0)), (60, Players(1))]));
+        // Звук выключили на странице: плеер играет дальше, но молча.
+        assert!(!heard(&[(0, Players(1)), (0, Audible), (0, Element(true)), (5, Element(false))]));
+        assert!(heard(&[(0, Players(1)), (0, Audible), (0, Element(true)), (5, Element(false)), (6, Element(true))]));
+    }
+
+    #[test]
+    fn players_from_devtools_events() {
+        let mut players = std::collections::HashMap::new();
+        let mut events = |player: &str, names: &[&str]| {
+            let events: Vec<_> = names
+                .iter()
+                .map(|name| {
+                    let value = match *name {
+                        "enough" | "nothing" => serde_json::json!({ "event": "kBufferingStateChanged",
+                            "pipeline_buffering_state": { "state": if *name == "enough" { "BUFFERING_HAVE_ENOUGH" } else { "BUFFERING_HAVE_NOTHING (DEMUXER_UNDERFLOW)" } } }),
+                        name => serde_json::json!({ "event": name }),
+                    };
+                    serde_json::json!({ "timestamp": 1.0, "value": value.to_string() })
+                })
+                .collect();
+            track_players(&mut players, &serde_json::json!({ "playerId": player, "events": events }));
+            heard_players(&players)
+        };
+        assert_eq!(events("a", &["kLoad", "kPlay"]), 1);
+        assert_eq!(events("b", &["kPlay"]), 2, "a stream (WebRTC) says nothing about buffering");
+        assert_eq!(events("a", &["kEnded", "kSeek"]), 2, "a looped record plays on");
+        assert_eq!(events("a", &["kEnded", "kPause"]), 1);
+        assert_eq!(events("b", &["kWebMediaPlayerDestroyed"]), 0);
+        assert_eq!(events("c", &["kPlay", "kPause", "kPlay"]), 1);
+        // Конвейер: играет, только когда данных хватает.
+        assert_eq!(events("d", &["kPipelineStateChange", "kPlay"]), 1, "stuck at 0:00 waiting for data");
+        assert_eq!(events("d", &["enough"]), 2);
+        assert_eq!(events("d", &["nothing", "kSeek"]), 2, "a loop or a rebuffer is no silence");
+        assert_eq!(events("e", &["kPlay", "nothing"]), 2);
+    }
 }

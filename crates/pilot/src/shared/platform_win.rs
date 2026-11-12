@@ -94,6 +94,29 @@ pub fn minimize(window: &Window) {
     window.set_minimized(true);
 }
 
+/// Открыт ли уже Pilot с этой папкой Chromium (`root_cache_path`): его окно-приёмник запусков —
+/// по нему же второй экземпляр Chromium находит первый. Не нашли, а он есть — не беда: Chromium
+/// проверит сам, только позже.
+pub fn instance_running(cef_root: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let wide = |text: &std::ffi::OsStr| text.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let class = wide(std::ffi::OsStr::new("Chrome_MessageWindow"));
+    let title = wide(cef_root.as_os_str());
+    !unsafe { FindWindowExW(HWND_MESSAGE, std::ptr::null_mut(), class.as_ptr(), title.as_ptr()) }.is_null()
+}
+
+/// Окно — вперёд, из свёрнутого тоже: Pilot запустили ещё раз или отдали ему ссылку.
+pub fn bring_to_front(window: &Window) {
+    let hwnd = hwnd(window);
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            set_transitions(hwnd, true);
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(hwnd);
+    }
+}
+
 /// Шторка (`Gfx::cover`) точно на `rect` (экран, физические пиксели): без фокуса, без скругления,
 /// без анимации.
 pub fn show_curtain(window: &Window, rect: egui::Rect) {
@@ -418,6 +441,124 @@ pub fn pick_folder(window: &Window, title: &str, start: &Path, done: impl FnOnce
     std::thread::spawn(move || done(pick_folder_now(owner, &title, &start)));
 }
 
+/// Окно сертификата Windows поверх `window` (своим потоком): сертификат сайта первым, за ним
+/// выдавшие (DER) — по ним Windows строит цепочку, даже если промежуточных нет в системе.
+pub fn show_certificate(window: &Window, chain: Vec<Vec<u8>>, title: &str) {
+    let owner = hwnd(window) as isize;
+    let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    std::thread::spawn(move || {
+        use windows_sys::Win32::Security::Cryptography::UI::CryptUIDlgViewContext;
+        use windows_sys::Win32::Security::Cryptography::{
+            CERT_CONTEXT, CERT_STORE_ADD_ALWAYS, CERT_STORE_CERTIFICATE_CONTEXT, CERT_STORE_PROV_MEMORY, CertAddEncodedCertificateToStore,
+            CertCloseStore, CertFreeCertificateContext, CertOpenStore, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+        };
+        let encoding = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+        // SAFETY: хранилище в памяти и контекст сертификата живут до закрытия ниже; DER — наши
+        // буферы, длина из них же.
+        unsafe {
+            let store = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, std::ptr::null());
+            if store.is_null() {
+                return;
+            }
+            let mut leaf: *mut CERT_CONTEXT = std::ptr::null_mut();
+            for (index, der) in chain.iter().enumerate() {
+                let out = if index == 0 { &mut leaf as *mut _ } else { std::ptr::null_mut() };
+                CertAddEncodedCertificateToStore(store, encoding, der.as_ptr(), der.len() as u32, CERT_STORE_ADD_ALWAYS, out);
+            }
+            if !leaf.is_null() {
+                CryptUIDlgViewContext(CERT_STORE_CERTIFICATE_CONTEXT, leaf.cast(), owner as _, title.as_ptr(), 0, std::ptr::null());
+                CertFreeCertificateContext(leaf);
+            }
+            CertCloseStore(store, 0);
+        }
+    });
+}
+
+/// Вид файла в окнах «Открыть» и «Сохранить как»: название и расширение без точки.
+#[derive(Clone, Copy)]
+pub struct FileKind {
+    pub name: &'static str,
+    pub ext: &'static str,
+}
+
+pub const TEXT_FILE: FileKind = FileKind { name: "Текстовый файл (*.txt)", ext: "txt" };
+pub const CSV_FILE: FileKind = FileKind { name: "Таблица CSV (*.csv)", ext: "csv" };
+
+/// Окно «Сохранить как» Windows поверх `window` (своим потоком): папка `start`, имя `name`,
+/// только `.txt`. Ответ — в `done`, из того потока; `None` — отменили.
+pub fn save_text_file(window: &Window, title: &str, start: &Path, name: &str, done: impl FnOnce(Option<PathBuf>) + Send + 'static) {
+    save_file(window, title, start, name, TEXT_FILE, done);
+}
+
+/// Окно «Сохранить как» для файла вида `kind`.
+pub fn save_file(window: &Window, title: &str, start: &Path, name: &str, kind: FileKind, done: impl FnOnce(Option<PathBuf>) + Send + 'static) {
+    let owner = hwnd(window) as isize;
+    // Тесты вне экрана (`PILOT_TEST_OFFSCREEN`): окно Windows всё равно вышло бы на экран —
+    // путь берём из `PILOT_TEST_SAVE_TO`.
+    if let Some(path) = test_path("PILOT_TEST_SAVE_TO") {
+        return done(Some(path));
+    }
+    let (title, start, name) = (title.to_owned(), start.to_owned(), name.to_owned());
+    std::thread::spawn(move || done(file_dialog_now(owner, &title, &start, Some(&name), kind)));
+}
+
+/// Окно «Открыть» Windows для файла вида `kind` (своим потоком). Тесты вне экрана — путь из
+/// `PILOT_TEST_OPEN`.
+pub fn open_file(window: &Window, title: &str, start: &Path, kind: FileKind, done: impl FnOnce(Option<PathBuf>) + Send + 'static) {
+    let owner = hwnd(window) as isize;
+    if let Some(path) = test_path("PILOT_TEST_OPEN") {
+        return done(Some(path));
+    }
+    let (title, start) = (title.to_owned(), start.to_owned());
+    std::thread::spawn(move || done(file_dialog_now(owner, &title, &start, None, kind)));
+}
+
+fn test_path(variable: &str) -> Option<PathBuf> {
+    let offscreen = std::env::var_os("PILOT_TEST_OFFSCREEN").is_some_and(|value| value == "1");
+    offscreen.then(|| std::env::var_os(variable).map(PathBuf::from)).flatten()
+}
+
+/// `save` — имя для «Сохранить как»; `None` — окно «Открыть».
+fn file_dialog_now(owner: isize, title: &str, start: &Path, save: Option<&str>, kind: FileKind) -> Option<PathBuf> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FileOpenDialog, FileSaveDialog, IFileDialog, IShellItem,
+        SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    };
+    use windows::core::{HSTRING, PCWSTR};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let result = (|| -> windows::core::Result<PathBuf> {
+            let dialog: IFileDialog = match save {
+                Some(_) => CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?,
+                None => CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?,
+            };
+            let extra = if save.is_some() { FOS_OVERWRITEPROMPT } else { FOS_FILEMUSTEXIST };
+            dialog.SetOptions(dialog.GetOptions()? | extra | FOS_FORCEFILESYSTEM)?;
+            dialog.SetTitle(&HSTRING::from(title))?;
+            let (name, spec, ext) = (HSTRING::from(kind.name), HSTRING::from(format!("*.{}", kind.ext)), HSTRING::from(kind.ext));
+            let types = [COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) }];
+            dialog.SetFileTypes(&types)?;
+            dialog.SetDefaultExtension(&ext)?;
+            if let Some(file) = save {
+                dialog.SetFileName(&HSTRING::from(file))?;
+            }
+            if let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(start.as_os_str()), None) {
+                let _ = dialog.SetFolder(&folder);
+            }
+            dialog.Show(Some(HWND(owner as *mut _)))?;
+            let path = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let chosen = PathBuf::from(String::from_utf16_lossy(path.as_wide()));
+            CoTaskMemFree(Some(path.0 as *const _));
+            Ok(chosen)
+        })();
+        CoUninitialize();
+        result.ok()
+    }
+}
+
 fn pick_folder_now(owner: isize, title: &str, start: &Path) -> Option<PathBuf> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize};
@@ -442,5 +583,216 @@ fn pick_folder_now(owner: isize, title: &str, start: &Path) -> Option<PathBuf> {
         })();
         CoUninitialize();
         result.ok()
+    }
+}
+
+/// Дополнительный ключ DPAPI: чужая программа той же учётной записи без него файл не откроет
+/// одним `CryptUnprotectData` вслепую (защита от случайного, не от целевой атаки).
+const PROTECT_ENTROPY: &[u8] = b"Pilot passwords v1";
+
+/// Зашифровать для текущей учётной записи Windows (DPAPI, как ключ паролей Chrome).
+pub fn protect(plain: &[u8]) -> Option<Vec<u8>> {
+    dpapi(plain, true)
+}
+
+pub fn unprotect(sealed: &[u8]) -> Option<Vec<u8>> {
+    dpapi(sealed, false)
+}
+
+fn dpapi(input: &[u8], seal: bool) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData};
+    let blob = |bytes: &[u8]| CRYPT_INTEGER_BLOB { cbData: bytes.len() as u32, pbData: bytes.as_ptr() as *mut u8 };
+    let (data, entropy) = (blob(input), blob(PROTECT_ENTROPY));
+    let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+    // SAFETY: входные буферы живы на время вызова и только читаются; выход выделяет система,
+    // освобождаем `LocalFree` после копирования.
+    unsafe {
+        let ok = if seal {
+            CryptProtectData(&data, std::ptr::null(), &entropy, std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        } else {
+            CryptUnprotectData(&data, std::ptr::null_mut(), &entropy, std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        };
+        if ok == 0 || out.pbData.is_null() {
+            return None;
+        }
+        let result = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        std::ptr::write_bytes(out.pbData, 0, out.cbData as usize);
+        LocalFree(out.pbData as _);
+        Some(result)
+    }
+}
+
+/// Подтвердить, что за компьютером владелец учётной записи: Windows Hello (PIN, лицо, палец);
+/// без него — пароль Windows (так же делает Chrome перед показом паролей). Своим потоком,
+/// ответ — в `done`.
+pub fn verify_user(window: &Window, message: &str, done: impl FnOnce(bool) + Send + 'static) {
+    let owner = hwnd(window) as isize;
+    // Тесты без рук: только в отладочной сборке.
+    if cfg!(debug_assertions) && std::env::var_os("PILOT_TEST_VERIFY").is_some_and(|value| value == "1") {
+        return done(true);
+    }
+    let message = message.to_owned();
+    std::thread::spawn(move || {
+        let verified = match verify_hello(owner, &message) {
+            Some(verified) => verified,
+            None => verify_password(owner, &message),
+        };
+        done(verified);
+    });
+}
+
+/// `None` — Windows Hello не настроен или недоступен: спросить пароль.
+fn verify_hello(owner: isize, message: &str) -> Option<bool> {
+    use windows::Security::Credentials::UI::{UserConsentVerificationResult as Result, UserConsentVerifier};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
+    use windows_future::IAsyncOperation;
+    // SAFETY: COM этого потока; окно-владелец живо, пока открыт Pilot.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let result = (|| -> windows::core::Result<Result> {
+            let interop = windows::core::factory::<UserConsentVerifier, IUserConsentVerifierInterop>()?;
+            let operation: IAsyncOperation<Result> =
+                interop.RequestVerificationForWindowAsync(HWND(owner as *mut _), &windows::core::HSTRING::from(message))?;
+            operation.join()
+        })();
+        CoUninitialize();
+        match result {
+            Ok(Result::Verified) => Some(true),
+            Ok(Result::Canceled | Result::RetriesExhausted) => Some(false),
+            Ok(other) => {
+                crate::log!("passwords: Windows Hello unavailable ({}), asking for the Windows password", other.0);
+                None
+            }
+            Err(error) => {
+                crate::log!("passwords: Windows Hello failed ({error}), asking for the Windows password");
+                None
+            }
+        }
+    }
+}
+
+/// Пароль (или PIN, смарт-карта) учётной записи в окне Windows; проверка — входом через LSA и
+/// сверкой SID с текущим: в окне можно выбрать и чужую учётную запись. Пароля у учётной записи
+/// нет — пропускаем, как Chrome.
+fn verify_password(owner: isize, message: &str) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCOUNT_RESTRICTION, GetLastError, HANDLE, LUID};
+    use windows_sys::Win32::Security::Authentication::Identity::{
+        GetUserNameExW, LSA_STRING, LsaConnectUntrusted, LsaDeregisterLogonProcess, LsaFreeReturnBuffer, LsaLogonUser, NameSamCompatible,
+        SECURITY_LOGON_TYPE,
+    };
+    use windows_sys::Win32::Security::Credentials::{CREDUI_INFOW, CREDUIWIN_ENUMERATE_CURRENT_USER, CredUIPromptForWindowsCredentialsW};
+    use windows_sys::Win32::Security::{AllocateLocallyUniqueId, LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, LogonUserW, QUOTA_LIMITS, TOKEN_SOURCE};
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    // SAFETY: все буферы живут до конца вызовов; описатели закрываются здесь же.
+    unsafe {
+        let mut name = [0u16; 514];
+        let mut length = name.len() as u32;
+        if !GetUserNameExW(NameSamCompatible, name.as_mut_ptr(), &mut length) {
+            return false;
+        }
+        let full = String::from_utf16_lossy(&name[..length as usize]);
+        let user = full.rsplit_once('\\').map_or(full.as_str(), |(_, user)| user);
+        // Пустой ли пароль — раз за запуск: неудачная попытка входа идёт в счёт блокировки.
+        static BLANK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let blank = *BLANK.get_or_init(|| {
+            let (user_w, dot, empty) = (wide(user), wide("."), wide(""));
+            let mut token: HANDLE = std::ptr::null_mut();
+            if LogonUserW(user_w.as_ptr(), dot.as_ptr(), empty.as_ptr(), LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, &mut token) != 0 {
+                CloseHandle(token);
+                return true;
+            }
+            // Так Windows отвечает на вход без пароля, когда такие входы разрешены только у экрана.
+            GetLastError() == ERROR_ACCOUNT_RESTRICTION
+        });
+        if blank {
+            return true;
+        }
+        let Some(current) = token_sid(None) else {
+            return false;
+        };
+        let mut lsa: HANDLE = std::ptr::null_mut();
+        if LsaConnectUntrusted(&mut lsa) != 0 {
+            return false;
+        }
+        let (text, caption) = (wide(message), wide("Pilot"));
+        let info = CREDUI_INFOW {
+            cbSize: std::mem::size_of::<CREDUI_INFOW>() as u32,
+            hwndParent: owner as _,
+            pszMessageText: text.as_ptr(),
+            pszCaptionText: caption.as_ptr(),
+            hbmBanner: std::ptr::null_mut(),
+        };
+        let mut error = 0;
+        let mut verified = false;
+        for _ in 0..3 {
+            let (mut package, mut buffer, mut size) = (0u32, std::ptr::null_mut(), 0u32);
+            error = CredUIPromptForWindowsCredentialsW(
+                &info, error, &mut package, std::ptr::null(), 0, &mut buffer, &mut size, std::ptr::null_mut(), CREDUIWIN_ENUMERATE_CURRENT_USER,
+            );
+            if error != 0 {
+                break;
+            }
+            let origin_name = b"Pilot\0";
+            let origin = LSA_STRING { Length: 5, MaximumLength: 6, Buffer: origin_name.as_ptr() as *mut u8 };
+            let mut source = TOKEN_SOURCE { SourceName: [b'P' as i8, b'i' as i8, b'l' as i8, b'o' as i8, b't' as i8, 0, 0, 0], SourceIdentifier: LUID { LowPart: 0, HighPart: 0 } };
+            AllocateLocallyUniqueId(&mut source.SourceIdentifier);
+            let (mut profile, mut profile_size, mut luid) = (std::ptr::null_mut(), 0u32, LUID { LowPart: 0, HighPart: 0 });
+            let (mut logon, mut quotas, mut substatus): (HANDLE, QUOTA_LIMITS, i32) = (std::ptr::null_mut(), std::mem::zeroed(), 0);
+            let status = LsaLogonUser(
+                lsa, &origin, SECURITY_LOGON_TYPE::Interactive, package, buffer, size, std::ptr::null(), &source, &mut profile,
+                &mut profile_size, &mut luid, &mut logon, &mut quotas, &mut substatus,
+            );
+            std::ptr::write_bytes(buffer as *mut u8, 0, size as usize);
+            CoTaskMemFree(buffer);
+            if !profile.is_null() {
+                LsaFreeReturnBuffer(profile);
+            }
+            if status == 0 {
+                verified = token_sid(Some(logon)).is_some_and(|sid| sid == current);
+                CloseHandle(logon);
+            }
+            if verified {
+                break;
+            }
+            error = windows_sys::Win32::Foundation::ERROR_LOGON_FAILURE;
+        }
+        LsaDeregisterLogonProcess(lsa);
+        verified
+    }
+}
+
+/// SID пользователя маркера (`None` — своего процесса) байтами: для сравнения.
+fn token_sid(token: Option<windows_sys::Win32::Foundation::HANDLE>) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{GetLengthSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    // SAFETY: буфер под `TOKEN_USER` нужного размера; SID внутри него читаем до освобождения.
+    unsafe {
+        let (handle, own) = match token {
+            Some(token) => (token, false),
+            None => {
+                let mut own: HANDLE = std::ptr::null_mut();
+                if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut own) == 0 {
+                    return None;
+                }
+                (own, true)
+            }
+        };
+        let mut size = 0u32;
+        GetTokenInformation(handle, TokenUser, std::ptr::null_mut(), 0, &mut size);
+        let mut buffer = vec![0u64; (size as usize).div_ceil(8).max(1)];
+        let ok = GetTokenInformation(handle, TokenUser, buffer.as_mut_ptr() as *mut _, size, &mut size) != 0;
+        let sid = ok.then(|| {
+            let user = &*(buffer.as_ptr() as *const TOKEN_USER);
+            std::slice::from_raw_parts(user.User.Sid as *const u8, GetLengthSid(user.User.Sid) as usize).to_vec()
+        });
+        if own {
+            CloseHandle(handle);
+        }
+        sid
     }
 }

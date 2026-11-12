@@ -3,6 +3,9 @@
 use cef::*;
 use winit::event_loop::EventLoop;
 
+pub mod cookies;
+#[cfg_attr(target_os = "windows", path = "default_win.rs")]
+pub mod default_browser;
 #[cfg_attr(target_os = "windows", path = "dnd_win.rs")]
 pub mod dnd;
 pub mod downloads;
@@ -16,6 +19,7 @@ pub mod import_win;
 pub mod keys;
 pub mod log;
 pub mod osr;
+pub mod passwords;
 pub mod permissions;
 #[cfg_attr(target_os = "windows", path = "platform_win.rs")]
 pub mod platform;
@@ -23,6 +27,7 @@ pub mod session;
 pub mod settings;
 pub mod shell;
 pub mod shield;
+pub mod site;
 pub mod tidy;
 pub mod ui;
 pub mod video;
@@ -62,6 +67,14 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
     assert_eq!(ret, -1, "cannot execute browser process");
 
     let switch = |name: &str| cmd_line.has_switch(Some(&CefString::from(name))) == 1;
+    // Установщик: записать Pilot в список браузеров Windows; при удалении — убрать запись.
+    if switch("pilot-register") {
+        let _ = default_browser::register();
+        return;
+    }
+    if switch("pilot-unregister") {
+        return default_browser::unregister();
+    }
     // `--pilot-software`: как на машине без видеокарты (WARP, Chromium без GPU, кадры в памяти).
     let software = switch("pilot-software");
     // `--pilot-dev`: ползунки параметров анимации в сайдбаре.
@@ -88,10 +101,14 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
     let engine = engine::Engine::new(proxy.clone());
     keyboard.attach(engine.clone());
 
+    let cef_root = profile.join("cef");
+    // Pilot с этим профилем уже открыт (ссылка из другой программы): этот запуск только отдаст
+    // ему командную строку. Видеокарта для этого не нужна, а её выбор — две трети времени запуска.
+    let second = platform::instance_running(&cef_root);
     // Видеокарту выбираем до Chromium и отдаём ему её же: кадры страниц живут на ней.
-    let gpu = gpu::Gpu::new(software, None, &proxy);
+    let gpu = (!second).then(|| gpu::Gpu::new(software, None, &proxy));
     let mut switches = Vec::new();
-    if let Some(luid) = gpu.luid.filter(|_| !software) {
+    if let Some(luid) = gpu.as_ref().and_then(|gpu| gpu.luid).filter(|_| !software) {
         switches.push(("use-adapter-luid".to_owned(), Some(luid.switch_value())));
     }
     if software {
@@ -99,7 +116,6 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
         switches.push(("disable-gpu-compositing".to_owned(), None));
     }
 
-    let cef_root = profile.join("cef");
     let path = |path: &std::path::Path| CefString::from(path.to_string_lossy().as_ref());
 
     let mut app = engine::PilotApp::new(engine.clone(), switches);
@@ -115,16 +131,18 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
         log_severity: LogSeverity::INFO,
         ..Default::default()
     };
-    assert_eq!(
-        initialize(
-            Some(main_args),
-            Some(&settings),
-            Some(&mut app),
-            sandbox_info,
-        ),
-        1
-    );
+    if initialize(Some(main_args), Some(&settings), Some(&mut app), sandbox_info) != 1 {
+        // Pilot с этим профилем уже открыт: командная строка ушла ему
+        // (`on_already_running_app_relaunch`), он откроет ссылку и выйдет вперёд. Иначе — сбой.
+        let code = get_exit_code();
+        let notified = sys::cef_resultcode_t::CEF_RESULT_CODE_NORMAL_EXIT_PROCESS_NOTIFIED as i32;
+        assert_eq!(code, notified, "cannot start the browser engine");
+        return;
+    }
     log::open();
+    // Первый экземпляр закрылся, пока мы запускались, и браузер теперь мы; видеокарту Chromium
+    // уже выбрал сам (разойдётся с нашей — кадры пойдут через память, `SharedTexturesFailed`).
+    let gpu = gpu.unwrap_or_else(|| gpu::Gpu::new(software, None, &proxy));
 
     {
         shield::start(profile.join("Shield"));
@@ -134,7 +152,8 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
         let downloads = session::Store::new(profile.join("downloads.json"));
         let favicons = favicons::Favicons::new(profile.join("Favicons"));
         let history = history::History::load(profile.join("history.json"));
-        let mut shell = shell::Shell::new(engine, proxy, store, archive, settings, downloads, favicons, history, gpu, dev, keyboard);
+        let passwords = passwords::Vault::load(profile.join("passwords.dat"));
+        let mut shell = shell::Shell::new(engine, proxy, store, archive, settings, downloads, favicons, history, passwords, gpu, dev, keyboard);
         event_loop.run_app(&mut shell).expect("event loop failed");
     }
 

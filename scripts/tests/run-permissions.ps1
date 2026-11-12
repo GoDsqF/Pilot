@@ -5,7 +5,8 @@ param(
     [string]$Profile = "E:\Projects\browser\target\test-profile-permissions",
     [string]$Out     = "E:\Projects\browser\target\test-out\permissions",
     [string]$Page    = "http://127.0.0.1:8765/permissions-test.html",
-    # Card buttons (DIP, from the window's left edge / top): "Разрешить" and "Запретить".
+    # Card buttons (DIP, from the window's left edge / top): any answers for location and microphone
+    # ("Только сейчас" 642,109 / "Разрешить всегда" 763,109 / "Запретить" 545,109).
     [string]$Allow   = "",
     [string]$Deny    = "",
     # "Разрешено" of the microphone row in the settings (after scrolling), e.g. "586,576".

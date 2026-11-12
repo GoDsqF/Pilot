@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>once</title>
+<p id="out"></p>
+<script>
+  // «Только сейчас» (permissions::set_session): 127.0.0.1 asks for location, then in 9 s leaves
+  // for another site (localhost), which comes back in 2 s — the site must ask again.
+  const away = location.hostname === 'localhost';
+  const visit = away ? 'away' : location.search === '?back' ? 'back' : 'first';
+  document.title = document.getElementById('out').textContent = visit;
+  if (away) setTimeout(() => { location = 'http://127.0.0.1:8765/once-test.html?back'; }, 2000);
+  else navigator.geolocation.getCurrentPosition(() => {}, () => {});
+  if (visit === 'first') setTimeout(() => { location = 'http://localhost:8765/once-test.html'; }, 9000);
+</script>

@@ -1,6 +1,7 @@
 //! Разрешения сайтов: камера, микрофон, местоположение, уведомления… Спрашиваем в интерфейсе
 //! (`Ask`), решение по сайту и виду храним сами (`Settings::site_permissions`) и отвечаем по нему
-//! без вопроса. Показ экрана не запоминаем: его каждый раз выбирают заново.
+//! без вопроса. Показ экрана не запоминаем: его каждый раз выбирают заново. «Только сейчас» —
+//! решение на сеанс (`session`): живёт, пока сайт открыт хоть в одной вкладке.
 
 use cef::ContentSettingTypes;
 use std::collections::{BTreeMap, HashMap};
@@ -20,18 +21,20 @@ pub struct Kind {
     /// Как Chromium хранит решение у себя: при смене в настройках правим и там.
     content: Option<fn() -> ContentSettingTypes>,
     remember: bool,
+    /// Можно разрешить только сейчас (уведомлениям это бессмысленно: им нужно и без сайта).
+    pub once: bool,
 }
 
 const fn kind(key: &'static str, name: &'static str, prompt: u32, media: u32, content: Option<fn() -> ContentSettingTypes>) -> Kind {
-    Kind { key, name, prompt, media, content, remember: true }
+    Kind { key, name, prompt, media, content, remember: true, once: true }
 }
 
 pub const KINDS: [Kind; 12] = [
     kind("camera", "камера", 1 << 2, 1 << 1, Some(|| ContentSettingTypes::MEDIASTREAM_CAMERA)),
     kind("microphone", "микрофон", 1 << 12, 1 << 0, Some(|| ContentSettingTypes::MEDIASTREAM_MIC)),
-    Kind { remember: false, ..kind("screen", "показ экрана", 0, (1 << 2) | (1 << 3), None) },
+    Kind { remember: false, once: false, ..kind("screen", "показ экрана", 0, (1 << 2) | (1 << 3), None) },
     kind("location", "местоположение", 1 << 8, 0, Some(|| ContentSettingTypes::GEOLOCATION)),
-    kind("notifications", "уведомления", 1 << 15, 0, Some(|| ContentSettingTypes::NOTIFICATIONS)),
+    Kind { once: false, ..kind("notifications", "уведомления", 1 << 15, 0, Some(|| ContentSettingTypes::NOTIFICATIONS)) },
     kind("clipboard", "чтение буфера обмена", 1 << 4, 0, Some(|| ContentSettingTypes::CLIPBOARD_READ_WRITE)),
     kind("downloads", "несколько загрузок подряд", 1 << 14, 0, Some(|| ContentSettingTypes::AUTOMATIC_DOWNLOADS)),
     kind("midi", "MIDI-устройства", 1 << 13, 0, Some(|| ContentSettingTypes::MIDI_SYSEX)),
@@ -42,7 +45,7 @@ pub const KINDS: [Kind; 12] = [
 ];
 
 /// Ссылка не для браузера (`tg:`, `mailto:`…) — отдать Windows. Спрашиваем каждый раз, как Chrome.
-pub const APPS: Kind = Kind { key: "apps", name: "открыть приложение", prompt: 0, media: 0, content: None, remember: false };
+pub const APPS: Kind = Kind { key: "apps", name: "открыть приложение", prompt: 0, media: 0, content: None, remember: false, once: false };
 
 /// Схемы, которые Chromium открывает сам: их `external_scheme` не трогает.
 const BROWSER_SCHEMES: [&str; 16] = [
@@ -80,7 +83,7 @@ pub fn external_scheme(url: &str) -> Option<External> {
 }
 
 /// Запрос без своего вида в списке: решение не запоминаем, имя общее.
-const OTHER: Kind = Kind { key: "other", name: "особый доступ", prompt: 0, media: 0, content: None, remember: false };
+const OTHER: Kind = Kind { key: "other", name: "особый доступ", prompt: 0, media: 0, content: None, remember: false, once: false };
 
 /// Вид узнаётся по ключу.
 impl PartialEq for Kind {
@@ -92,6 +95,11 @@ impl PartialEq for Kind {
 impl Kind {
     pub fn by_key(key: &str) -> Option<&'static Kind> {
         KINDS.iter().find(|kind| kind.key == key)
+    }
+
+    /// Решение запоминается (не спрашивается каждый раз, как показ экрана).
+    pub fn remembered(&self) -> bool {
+        self.remember
     }
 
     pub fn content_type(&self) -> Option<ContentSettingTypes> {
@@ -129,19 +137,81 @@ fn decisions() -> &'static Mutex<Decisions> {
     DECISIONS.get_or_init(Default::default)
 }
 
+/// Решения на сеанс: «только сейчас» и ответы в инкогнито. Не на диск.
+fn session() -> &'static Mutex<Decisions> {
+    static SESSION: OnceLock<Mutex<Decisions>> = OnceLock::new();
+    SESSION.get_or_init(Default::default)
+}
+
 /// Решения из настроек — для ответов без вопроса (потоки CEF).
 pub fn configure(decided: &Decisions) {
     *decisions().lock().unwrap() = decided.clone();
 }
 
+/// Решение на сеанс; `None` — снять.
+pub fn set_session(origin: &str, kinds: &[Kind], allow: Option<bool>) {
+    let mut all = session().lock().unwrap();
+    match allow {
+        Some(allow) => remember(&mut all, origin, kinds, allow),
+        None => {
+            if let Some(site) = all.get_mut(origin) {
+                for kind in kinds {
+                    site.remove(kind.key);
+                }
+                if site.is_empty() {
+                    all.remove(origin);
+                }
+            }
+        }
+    }
+}
+
+/// Снять решения сеанса сайтов, которых больше нет ни в одной вкладке: что снято.
+pub fn expire_session(open: impl Fn(&str) -> bool) -> Vec<(String, Vec<&'static Kind>)> {
+    let mut all = session().lock().unwrap();
+    let gone: Vec<String> = all.keys().filter(|origin| !open(origin)).cloned().collect();
+    gone.into_iter()
+        .filter_map(|origin| {
+            let site = all.remove(&origin)?;
+            Some((origin, site.keys().filter_map(|key| Kind::by_key(key)).collect()))
+        })
+        .collect()
+}
+
+/// Как сейчас решено для сайта.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Ask,
+    Allow,
+    Block,
+    /// Разрешено только сейчас (или в инкогнито).
+    AllowOnce,
+    BlockOnce,
+}
+
+pub fn state(origin: &str, kind: &Kind) -> State {
+    let saved = decisions().lock().unwrap().get(origin).and_then(|site| site.get(kind.key)).copied();
+    let once = session().lock().unwrap().get(origin).and_then(|site| site.get(kind.key)).copied();
+    match (once, saved) {
+        (Some(true), _) => State::AllowOnce,
+        (Some(false), _) => State::BlockOnce,
+        (None, Some(true)) => State::Allow,
+        (None, Some(false)) => State::Block,
+        (None, None) => State::Ask,
+    }
+}
+
 /// Ответ без вопроса: `Some(true)` — все виды разрешены, `Some(false)` — хоть один запрещён,
-/// `None` — надо спросить.
+/// `None` — надо спросить. Решение сеанса важнее сохранённого.
 pub fn decided(origin: &str, kinds: &[Kind]) -> Option<bool> {
     let all = decisions().lock().unwrap();
+    let once = session().lock().unwrap();
     let site = all.get(origin);
+    let site_once = once.get(origin);
     let mut allowed = true;
     for kind in kinds {
-        match site.and_then(|site| site.get(kind.key)).filter(|_| kind.remember) {
+        let decision = site_once.and_then(|site| site.get(kind.key)).or_else(|| site.and_then(|site| site.get(kind.key)));
+        match decision.filter(|_| kind.remember) {
             Some(false) => return Some(false),
             Some(true) => {}
             None => allowed = false,
@@ -159,6 +229,18 @@ pub fn remember(decided: &mut Decisions, origin: &str, kinds: &[Kind], allow: bo
     if site.is_empty() {
         decided.remove(origin);
     }
+}
+
+/// Ответ человека в карточке вопроса.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// Разрешить всегда (для сайта).
+    Allow,
+    /// Только сейчас: пока сайт открыт.
+    Once,
+    Block,
+    /// Закрыть: спросят снова.
+    Dismiss,
 }
 
 /// Вопрос странице, ждущий ответа в интерфейсе.
@@ -232,6 +314,22 @@ mod tests {
         configure(&decided);
         assert_eq!(super::decided(site, &screen), None, "screen is asked every time");
         configure(&Decisions::new());
+    }
+
+    #[test]
+    fn session_decisions_expire_with_the_site() {
+        let site = "https://maps.example";
+        let location = from_prompt(1 << 8);
+        assert_eq!(super::decided(site, &location), None);
+        set_session(site, &location, Some(true));
+        assert_eq!(super::decided(site, &location), Some(true));
+        assert_eq!(state(site, &location[0]), State::AllowOnce);
+        assert!(expire_session(|origin| origin == site).is_empty(), "site still open");
+        let gone = expire_session(|_| false);
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].1[0].key, "location");
+        assert_eq!(super::decided(site, &location), None);
+        assert_eq!(state(site, &location[0]), State::Ask);
     }
 
     #[test]

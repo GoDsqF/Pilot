@@ -1,0 +1,37 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>login test</title>
+<style>
+  body { margin: 0; font: 16px sans-serif; background: #fff; }
+  input { position: absolute; left: 100px; width: 300px; height: 32px; font-size: 18px; }
+  #user { top: 100px; }
+  #pass { top: 160px; }
+  button { position: absolute; left: 100px; top: 220px; width: 120px; height: 36px; }
+  #state { position: absolute; left: 100px; top: 300px; font-size: 24px; }
+</style>
+<!-- Вход: форма уходит на ?welcome (страница без пароля) — признак успешного входа. -->
+<form id="form">
+  <input id="user" name="username" autocomplete="username" placeholder="имя">
+  <input id="pass" name="password" type="password" autocomplete="current-password" placeholder="пароль">
+  <button type="submit">Войти</button>
+</form>
+<div id="state"></div>
+<script>
+  const form = document.getElementById('form');
+  if (location.search.includes('welcome')) {
+    form.remove();
+    document.getElementById('state').innerHTML = 'Вы вошли. <a id="again" href="login-test.html">Выйти</a>';
+    document.title = 'welcome';
+  }
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    location.href = 'login-test.html?welcome';
+  });
+  // Подстановку видно в журнале Pilot (консоль страницы) и в заголовке.
+  const show = () => {
+    const text = `filled user=${document.getElementById('user').value} pass=${document.getElementById('pass').value}`;
+    document.title = text;
+    console.log('login-test: ' + text);
+  };
+  document.addEventListener('input', show);
+</script>

@@ -37,6 +37,9 @@ pub struct Settings {
     /// Решения о разрешениях по сайтам (`permissions`).
     #[serde(default)]
     pub site_permissions: Decisions,
+    /// Предлагать сохранить пароль после входа (`passwords`).
+    #[serde(default = "yes")]
+    pub save_passwords: bool,
 }
 
 impl Default for Settings {
@@ -53,6 +56,7 @@ impl Default for Settings {
             do_not_track: false,
             download_folder: String::new(),
             site_permissions: Decisions::new(),
+            save_passwords: true,
         }
     }
 }

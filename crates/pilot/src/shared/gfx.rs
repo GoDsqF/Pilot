@@ -23,6 +23,16 @@ fn window_attributes() -> WindowAttributes {
         // Без своей поверхности GDI: прозрачные места окна (`present` с прозрачным цветом) прозрачны.
         attributes.with_drag_and_drop(false).with_no_redirection_bitmap(true)
     };
+    // `PILOT_TEST_OFFSCREEN=1` (тесты): окно за краем экрана, без фокуса и значка на панели задач —
+    // человек за компьютером его не видит и не теряет своё окно. Снимки (`PrintWindow`) и посланный
+    // ввод работают и так.
+    #[cfg(target_os = "windows")]
+    let attributes = if std::env::var_os("PILOT_TEST_OFFSCREEN").is_some_and(|value| value == "1") {
+        use winit::platform::windows::WindowAttributesExtWindows as _;
+        attributes.with_position(winit::dpi::PhysicalPosition::new(-30_000, -30_000)).with_active(false).with_skip_taskbar(true)
+    } else {
+        attributes
+    };
     attributes
 }
 

@@ -37,14 +37,17 @@ const LISTS: [(&str, &str); 10] = [
     ("adguard-dns.txt", "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt"),
 ];
 const TRUSTED: PermissionMask = PermissionMask::from_bits(1);
-/// Скриптлеты uBlock Origin в виде ресурсов движка (`fetch_resources`).
-const RESOURCES_FILE: &str = "resources.json";
+/// Скриптлеты uBlock Origin в виде ресурсов движка (`fetch_resources`); имя меняется, когда меняется
+/// разбор реестра.
+const RESOURCES_FILE: &str = "resources-2.json";
 const MAX_RESOURCES: usize = 8 * 1024 * 1024;
 const REFRESH: Duration = Duration::from_secs(24 * 60 * 60);
 /// Как часто смотреть, не пора ли обновить списки (и повторить неудачную загрузку).
 const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 const MAX_LIST: usize = 16 * 1024 * 1024;
-const ENGINE_FILE: &str = "engine.dat";
+/// Кеш движка; имя меняется, когда меняется то, как из списков собираются правила.
+const ENGINE_FILE: &str = "engine-2.dat";
+const OLD_FILES: [&str; 2] = ["engine.dat", "resources.json"];
 /// Сколько имён классов и id принимать за раз от страницы.
 pub const MAX_NAMES: usize = 4000;
 
@@ -84,6 +87,9 @@ fn rules() -> Option<Arc<Rules>> {
 
 /// Папка блокировщика; движок с прошлого раза поднимается в фоне.
 pub fn start(dir: PathBuf) {
+    for old in OLD_FILES {
+        let _ = fs::remove_file(dir.join(old));
+    }
     let _ = state().dir.set(dir.clone());
     state().loading.store(dir.join(ENGINE_FILE).exists(), Ordering::Release);
     std::thread::spawn(move || {
@@ -144,7 +150,7 @@ fn build(dir: &Path) {
         // Свои правила (`user.txt`, пишет человек) — доверенные, как списки uBlock Origin.
         let user = [(USER_FILE, "")];
         for (file, _) in LISTS.iter().chain(&user) {
-            if let Ok(text) = fs::read_to_string(dir.join(file)) {
+            if let Some(text) = list_text(dir, file) {
                 set.add_filter_list(text, options(file));
                 any = true;
             }
@@ -178,7 +184,151 @@ fn list_url(source: &str) -> String {
 
 fn stale(path: &Path) -> bool {
     let modified = fs::metadata(path).and_then(|meta| meta.modified());
-    modified.map_or(true, |at| SystemTime::now().duration_since(at).map_or(false, |age| age > REFRESH))
+    let max_age = fs::read_to_string(path).ok().and_then(|text| expires(&text)).map_or(REFRESH, |age| age.clamp(CHECK_EVERY, REFRESH));
+    modified.map_or(true, |at| SystemTime::now().duration_since(at).map_or(false, |age| age > max_age))
+}
+
+/// Срок из шапки списка: `! Expires: 8 hours`, `! Expires: 4 days (update frequency)`. uBlock Origin
+/// по нему обновляет, например, «быстрые исправления» для YouTube — раз в 8 часов.
+fn expires(text: &str) -> Option<Duration> {
+    let line = text.lines().take(40).find_map(|line| line.strip_prefix("! Expires:"))?;
+    let mut words = line.split_whitespace();
+    let count: u64 = words.next()?.parse().ok()?;
+    let unit = words.next().unwrap_or("days");
+    let secs = if unit.starts_with("hour") { 3600 } else if unit.starts_with("day") { 86400 } else { return None };
+    Some(Duration::from_secs(count * secs))
+}
+
+/// Части, которые список подключает строками `!#include имя.txt` (основной список uBlock Origin
+/// почти весь в них: `filters-general.txt`, `filters-2026.txt`…). Только имена рядом со списком.
+fn includes(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| line.strip_prefix("!#include "))
+        .map(str::trim)
+        .filter(|name| name.ends_with(".txt") && name.len() < 100 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Файл части `name` списка `file`: `ublock-filters~filters-2026.txt`.
+fn part_file(file: &str, name: &str) -> String {
+    format!("{}~{name}", file.trim_end_matches(".txt"))
+}
+
+/// Адрес части — в той же папке, что список.
+fn part_url(source: &str, name: &str) -> String {
+    let url = list_url(source);
+    let base = url.rfind('/').map_or(url.as_str(), |slash| &url[..=slash]);
+    format!("{base}{name}")
+}
+
+/// Текст списка для движка: условия `!#if` разобраны, части `!#include` вставлены.
+fn list_text(dir: &Path, file: &str) -> Option<String> {
+    let text = preprocess(&fs::read_to_string(dir.join(file)).ok()?);
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        match includes(line).first() {
+            Some(name) => {
+                if let Ok(part) = fs::read_to_string(dir.join(part_file(file, name))) {
+                    out.push_str(&preprocess(&part));
+                }
+            }
+            None => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    Some(out)
+}
+
+/// Условия `!#if … !#else … !#endif` — как их видит uBlock Origin в Chromium (adblock-rust их не
+/// разбирает и брал все ветки: правила для Firefox, Safari, телефонов и uBO Lite сразу).
+fn preprocess(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    // Для каждого открытого `!#if`: (ветка выше по вложенности включена, текущая ветка включена).
+    let mut stack: Vec<(bool, bool)> = Vec::new();
+    let mut on = true;
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(expr) = line.strip_prefix("!#if ") {
+            let branch = condition(expr.trim());
+            stack.push((on, branch));
+            on = on && branch;
+        } else if line.trim_end() == "!#else" {
+            if let Some((outer, branch)) = stack.last_mut() {
+                *branch = !*branch;
+                on = *outer && *branch;
+            }
+        } else if line.trim_end() == "!#endif" {
+            if let Some((outer, _)) = stack.pop() {
+                on = outer;
+            }
+        } else if on {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Значение условия `!#if`: `env_chromium`, `!env_mobile`, `(a || b) && !c`. Неизвестное — ложь.
+fn condition(expr: &str) -> bool {
+    fn token(name: &str) -> bool {
+        matches!(name, "env_chromium" | "cap_user_stylesheet" | "ext_ublock")
+    }
+    fn parse_or(tokens: &[&str], at: &mut usize) -> bool {
+        let mut value = parse_and(tokens, at);
+        while tokens.get(*at) == Some(&"||") {
+            *at += 1;
+            value |= parse_and(tokens, at);
+        }
+        value
+    }
+    fn parse_and(tokens: &[&str], at: &mut usize) -> bool {
+        let mut value = parse_not(tokens, at);
+        while tokens.get(*at) == Some(&"&&") {
+            *at += 1;
+            value &= parse_not(tokens, at);
+        }
+        value
+    }
+    fn parse_not(tokens: &[&str], at: &mut usize) -> bool {
+        match tokens.get(*at).copied() {
+            Some("!") => {
+                *at += 1;
+                !parse_not(tokens, at)
+            }
+            Some("(") => {
+                *at += 1;
+                let value = parse_or(tokens, at);
+                if tokens.get(*at) == Some(&")") {
+                    *at += 1;
+                }
+                value
+            }
+            Some(name) => {
+                *at += 1;
+                token(name)
+            }
+            None => false,
+        }
+    }
+    let mut tokens = Vec::new();
+    let mut rest = expr;
+    while let Some(c) = rest.chars().next() {
+        let len = match c {
+            ' ' | '\t' => {
+                rest = &rest[1..];
+                continue;
+            }
+            '!' | '(' | ')' => 1,
+            '&' | '|' => 2.min(rest.len()),
+            _ => rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len()).max(c.len_utf8()),
+        };
+        tokens.push(&rest[..len]);
+        rest = &rest[len..];
+    }
+    let mut at = 0;
+    parse_or(&tokens, &mut at)
 }
 
 thread_local! {
@@ -206,21 +356,35 @@ pub fn refresh_lists() {
     }
     for (file, source) in LISTS {
         let path = dir.join(file);
-        if !stale(&path) {
+        if stale(&path) {
+            // Части скачаются вслед за свежим списком (`on_request_complete`).
+            download(path, list_url(source), Some((file, source)));
             continue;
         }
-        let Some(mut request) = request_create() else {
-            continue;
-        };
-        request.set_url(Some(&CefString::from(list_url(source).as_str())));
-        request.set_method(Some(&CefString::from("GET")));
-        let mut client = ListDownload::new(path, Arc::new(Mutex::new(Vec::new())));
-        state.downloads.fetch_add(1, Ordering::AcqRel);
-        match urlrequest_create(Some(&mut request), Some(&mut client), None) {
-            Some(running) => REQUESTS.with(|requests| requests.borrow_mut().push(running)),
-            None => {
-                state.downloads.fetch_sub(1, Ordering::AcqRel);
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        for name in includes(&text) {
+            let part = dir.join(part_file(file, &name));
+            if stale(&part) {
+                download(part, part_url(source, &name), None);
             }
+        }
+    }
+}
+
+/// Скачать список `url` в `path`; `parent` — у списка, чьи части `!#include` качать следом.
+fn download(path: PathBuf, url: String, parent: Option<(&'static str, &'static str)>) {
+    let state = state();
+    let Some(mut request) = request_create() else {
+        return;
+    };
+    request.set_url(Some(&CefString::from(url.as_str())));
+    request.set_method(Some(&CefString::from("GET")));
+    let mut client = ListDownload::new(path, Arc::new(Mutex::new(Vec::new())), parent);
+    state.downloads.fetch_add(1, Ordering::AcqRel);
+    match urlrequest_create(Some(&mut request), Some(&mut client), None) {
+        Some(running) => REQUESTS.with(|requests| requests.borrow_mut().push(running)),
+        None => {
+            state.downloads.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -244,6 +408,7 @@ wrap_urlrequest_client! {
     struct ListDownload {
         path: PathBuf,
         data: Arc<Mutex<Vec<u8>>>,
+        parent: Option<(&'static str, &'static str)>,
     }
 
     impl UrlrequestClient {
@@ -274,6 +439,12 @@ wrap_urlrequest_client! {
                 && write_atomic(&self.path, &data).is_ok();
             if !ok {
                 crate::log!("adblock: download failed: {}", self.path.display());
+            }
+            // Части свежего списка — до `download_finished`, чтобы движок собрался уже с ними.
+            if let (true, Some((file, source)), Some(dir)) = (saved, self.parent, self.path.parent()) {
+                for name in includes(&String::from_utf8_lossy(&data)) {
+                    download(dir.join(part_file(file, &name)), part_url(source, &name), None);
+                }
             }
             download_finished(saved);
         }
@@ -349,6 +520,10 @@ fn resources_received(json: &str) {
     let Ok(text) = serde_json::to_string(&resources) else {
         return;
     };
+    let missing = missing_dependencies(&resources);
+    if !missing.is_empty() {
+        crate::log!("adblock: scriptlets: missing helpers {missing:?}");
+    }
     if write_atomic(&dir.join(RESOURCES_FILE), text.as_bytes()).is_ok() {
         crate::log!("adblock: {} scriptlets", resources.len());
         std::thread::spawn(move || build(&dir));
@@ -369,8 +544,10 @@ struct ScriptletList {
     list: Vec<Scriptlet>,
 }
 
-/// Реестр uBlock Origin → ресурсы движка: функции (`function имя(...)`), зависимости по именам;
-/// `*.fn` — вспомогательные, `trusted` — только для доверенных списков.
+/// Реестр uBlock Origin → ресурсы движка: скриптлеты — `function имя(...)`, зависимости по именам;
+/// `*.fn` — вспомогательные, среди них и классы (`JSONPath`, `ArglistParser`) и `async function`:
+/// без них скриптлет падает на первом обращении (молча — вызовы обёрнуты в `try`). `trusted` —
+/// только для доверенных списков.
 fn convert_resources(json: &str) -> Option<Vec<Resource>> {
     if json.len() > MAX_RESOURCES {
         return None;
@@ -379,7 +556,7 @@ fn convert_resources(json: &str) -> Option<Vec<Resource>> {
     let resources: Vec<Resource> = list
         .list
         .into_iter()
-        .filter(|item| item.code.starts_with("function ") && !item.name.is_empty())
+        .filter(|item| !item.name.is_empty() && usable(&item.name, &item.code))
         .map(|item| Resource {
             kind: Kind::Mime(if item.name.ends_with(".fn") { MimeType::FnJavascript } else { MimeType::ApplicationJavascript }),
             content: base64::engine::general_purpose::STANDARD.encode(item.code),
@@ -390,6 +567,22 @@ fn convert_resources(json: &str) -> Option<Vec<Resource>> {
         })
         .collect();
     (resources.len() > 20).then_some(resources)
+}
+
+/// Зависимости, которых нет в наборе: новый вид записи в реестре uBlock Origin, который мы не берём.
+fn missing_dependencies(resources: &[Resource]) -> Vec<String> {
+    let names: HashSet<&str> = resources.iter().map(|r| r.name.as_str()).collect();
+    let mut missing: Vec<String> =
+        resources.iter().flat_map(|r| &r.dependencies).filter(|dep| !names.contains(dep.as_str())).cloned().collect();
+    missing.sort();
+    missing.dedup();
+    missing
+}
+
+/// Движок вызывает скриптлет по имени функции (`function имя(`); вспомогательное вставляет как есть.
+fn usable(name: &str, code: &str) -> bool {
+    code.starts_with("function ")
+        || (name.ends_with(".fn") && (code.starts_with("async function ") || code.starts_with("class ")))
 }
 
 wrap_client! {
@@ -604,18 +797,24 @@ fn hide_css<'a>(selectors: impl Iterator<Item = &'a String>) -> String {
 mod tests {
     use super::*;
 
-    /// Скриптлет из кеша профиля: `PILOT_ADBLOCK_SHIELD=<папка Shield>`, `PILOT_ADBLOCK_URL`.
+    /// Скриптлет по спискам профиля: `PILOT_ADBLOCK_SHIELD=<папка Shield>`, `PILOT_ADBLOCK_URL`,
+    /// весь текст — в `PILOT_ADBLOCK_OUT`.
     #[test]
     #[ignore]
     fn eval_scriptlet() {
         let dir = PathBuf::from(std::env::var("PILOT_ADBLOCK_SHIELD").unwrap());
-        let mut engine = Rules::default();
-        engine.deserialize(&fs::read(dir.join(ENGINE_FILE)).unwrap()).unwrap();
-        install(with_resources(engine, &dir));
+        let mut set = FilterSet::new(false);
+        for (file, _) in LISTS {
+            set.add_filter_list(list_text(&dir, file).unwrap(), options(file));
+        }
+        install(with_resources(Rules::new_with_filter_set(set), &dir));
         configure(true, &[]);
         let url = std::env::var("PILOT_ADBLOCK_URL").unwrap();
         let resources = rules().unwrap().url_cosmetic_resources(&url);
         println!("injected {} bytes; scriptlet: {:?}", resources.injected_script.len(), scriptlet(&url).map(|s| s.chars().take(300).collect::<String>()));
+        if let Ok(out) = std::env::var("PILOT_ADBLOCK_OUT") {
+            fs::write(out, &resources.injected_script).unwrap();
+        }
     }
 
     /// Оценка наборов списков на адресах теста блокировщиков: `PILOT_ADBLOCK_EVAL=<папка>` со
@@ -661,7 +860,7 @@ mod tests {
         let page = std::env::var("PILOT_ADBLOCK_URL").unwrap();
         let mut set = FilterSet::new(true);
         for (file, _) in LISTS {
-            set.add_filter_list(fs::read_to_string(dir.join(file)).unwrap(), options(file));
+            set.add_filter_list(list_text(&dir, file).unwrap(), options(file));
         }
         let rules = Rules::new_with_filter_set(set);
         for line in fs::read_to_string(std::env::var("PILOT_ADBLOCK_URLS").unwrap()).unwrap().lines() {
@@ -745,6 +944,37 @@ mod tests {
             }
             println!("  {:>6.0} ns  {}", started.elapsed().as_nanos() as f64 / 20000.0, &url[..url.len().min(70)]);
         }
+    }
+
+    #[test]
+    fn helpers_classes_and_async_kept() {
+        let json = serde_json::json!({ "list": (0..25).map(|i| serde_json::json!({
+            "name": format!("s{i}.js"), "aliases": [], "dependencies": ["jsonpath.fn", "wait.fn"], "trusted": false,
+            "code": format!("function s{i}() {{ JSONPath.create(''); }}"),
+        })).chain([
+            serde_json::json!({ "name": "jsonpath.fn", "aliases": [], "dependencies": [], "trusted": false, "code": "class JSONPath {}" }),
+            serde_json::json!({ "name": "wait.fn", "aliases": [], "dependencies": [], "trusted": false, "code": "async function waitFn() {}" }),
+            serde_json::json!({ "name": "bad.js", "aliases": [], "dependencies": [], "trusted": false, "code": "class Bad {}" }),
+        ]).collect::<Vec<_>>() });
+        let resources = convert_resources(&json.to_string()).unwrap();
+        assert!(missing_dependencies(&resources).is_empty());
+        assert!(!resources.iter().any(|r| r.name == "bad.js"));
+        let mut set = FilterSet::new(false);
+        set.add_filter_list("example.com##+js(s1)".to_string(), ParseOptions::default());
+        let mut rules = Rules::new_with_filter_set(set);
+        rules.use_resources(convert_resources(&json.to_string()).unwrap());
+        let script = rules.url_cosmetic_resources("https://example.com/").injected_script;
+        assert!(script.contains("class JSONPath {}") && script.contains("s1()"), "{script}");
+    }
+
+    #[test]
+    fn preprocess_like_ubo_in_chromium() {
+        let text = "a\n!#if env_firefox\nfirefox\n!#else\nnot-firefox\n!#endif\n!#if !env_mobile\n!#if cap_html_filtering\nhtml\n!#else\nno-html\n!#endif\n!#endif\n!#if (env_chromium && !ext_ubol) || env_safari\nchromium\n!#endif\nz\n";
+        assert_eq!(preprocess(text), "a\nnot-firefox\nno-html\nchromium\nz\n");
+        assert_eq!(includes("x\n!#include filters-2026.txt\n!#include ../evil.txt\n"), ["filters-2026.txt"]);
+        assert_eq!(part_url("filters.txt", "filters-2026.txt"), format!("{UBO}filters-2026.txt"));
+        assert_eq!(expires("! Title: x\n! Expires: 8 hours\n"), Some(Duration::from_secs(8 * 3600)));
+        assert_eq!(expires("! Expires: 4 days (update frequency)\n"), Some(Duration::from_secs(4 * 86400)));
     }
 
     #[test]

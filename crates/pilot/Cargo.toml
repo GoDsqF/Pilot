@@ -42,19 +42,24 @@ psl = "2"
 base64 = "0.22"
 adblock = { version = "=0.13.3", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 winit = "0.30"
+# Источник страницы для паролей (`passwords::origin`): хост, порт по умолчанию, IDN.
+url = "2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_SystemInformation", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authentication_Identity", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Security_Cryptography_UI", "Win32_System_Com", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 # Тот же windows, что у wgpu-hal: описание адаптера DXGI (LUID); общие текстуры кадров (D3D12);
-# COM для перетаскивания (OLE).
+# COM для перетаскивания (OLE); Windows Hello перед показом паролей.
 windows = { version = "0.62", features = [
+    "Security_Credentials_UI", "Win32_System_WinRT",
     "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_System_Threading",
     "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging",
 ] }
 # Макрос `implement` (COM-объекты перетаскивания) ссылается на windows_core напрямую.
 windows-core = "0.62"
+# Ожидание ответа Windows Hello (`IAsyncOperation`): тот же, что у windows.
+windows-future = "0.3"
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 winres = "0.1"

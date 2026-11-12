@@ -1,0 +1,10 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SPA download</title>
+<p>Переход внутри страницы (pushState), затем ссылка на файл в этой же вкладке.</p>
+<script>
+  // Как одностраничный сайт: адрес меняется без загрузки страницы.
+  history.pushState({}, "", "?page=1");
+  history.pushState({}, "", "?page=2");
+  setTimeout(() => { location.href = "dl-test.bin"; }, 1500);
+</script>

@@ -58,8 +58,12 @@ impl Clock {
 
 /// Сайт для очистки — регистрируемый домен: `mail.google.com` и `docs.google.com` — один сайт,
 /// `a.github.io` и `b.github.io` — разные (список публичных суффиксов).
+/// Адрес-IP — сайт целиком (`127.0.0.1`, не «0.1»).
 pub fn site(url: &str) -> &str {
     let host = hostname(url);
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return host;
+    }
     psl::domain_str(host).unwrap_or(host)
 }
 
@@ -162,8 +166,12 @@ mod tests {
             page: PageState { url: url.to_owned(), ..Default::default() },
             pinned,
             favorite: false,
+            row_start: false,
+            away: false,
+            sound: false,
             sleeping: true,
             used,
+            private: false,
         }
     }
 

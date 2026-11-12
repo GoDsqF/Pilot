@@ -1,12 +1,14 @@
 //! Интерфейс на egui: сайдбар с адресной строкой и вкладками. С CEF говорит только через `Command`.
 
-use super::engine::{ClearData, Command, EditAction, PageMenu, PageState, Section, TabId, TabInfo, TabsView};
+use super::engine::{ClearData, Command, EditAction, FAVORITE_ROW, PageMenu, PageState, Section, TabId, TabInfo, TabsView};
 use super::history::{self, History};
+use super::passwords::Key as PasswordKey;
 use super::tidy::{self, Archive, Archived};
 use super::downloads::{self, State as DownloadState};
-use super::permissions::{self, Ask};
+use super::permissions::{self, Ask, State as PermissionState};
+use super::site::Security;
 use super::settings::{self, Search, Settings, Theme};
-use super::{keys, platform};
+use super::{default_browser, keys, platform};
 use egui::text::{CCursorRange, LayoutJob, TextWrapping};
 use egui::{
     Align2, Color32, Modifiers, Pos2, Popup, RectAlign, RichText, ColorImage, Event, FontData, FontId, FontInsert, Id, Key, Rect,
@@ -19,7 +21,16 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-pub const BACKGROUND: Color32 = Color32::from_rgb(30, 30, 34);
+const NORMAL_BACKGROUND: Color32 = Color32::from_rgb(30, 30, 34);
+/// Инкогнито: окно фиолетовеет — не перепутать, где ты.
+const PRIVATE_BACKGROUND: Color32 = Color32::from_rgb(40, 30, 56);
+const PRIVATE_ACCENT: Color32 = Color32::from_rgb(132, 98, 210);
+static PRIVATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Фон окна: в инкогнито свой.
+pub fn background() -> Color32 {
+    if PRIVATE.load(std::sync::atomic::Ordering::Relaxed) { PRIVATE_BACKGROUND } else { NORMAL_BACKGROUND }
+}
 
 const DISABLED: Color32 = Color32::from_gray(80);
 const TAB_ACTIVE: Color32 = Color32::from_gray(56);
@@ -33,8 +44,6 @@ const ICON_SIZE: f32 = 16.0;
 const TAB_HEIGHT: f32 = 34.0;
 /// Избранное — плитки сверху, как в Arc.
 const TILE_HEIGHT: f32 = 44.0;
-const TILE_MIN_WIDTH: f32 = 52.0;
-const TILE_MAX_COLUMNS: usize = 4;
 const TILE_GAP: f32 = 6.0;
 const TILE_ICON: f32 = 20.0;
 const TILE_FILL: Color32 = Color32::from_gray(40);
@@ -49,6 +58,14 @@ const LAUNCHER_ROW: f32 = 38.0;
 const LAUNCHER_TABS: usize = 5;
 const LAUNCHER_HISTORY: usize = 5;
 const LAUNCHER_FILL: Color32 = Color32::from_rgb(40, 40, 45);
+/// Предупреждение: подключение без шифрования, удаление.
+const WARNING: Color32 = Color32::from_rgb(240, 130, 120);
+/// Замечание: защищено не полностью.
+const CAUTION: Color32 = Color32::from_rgb(230, 180, 90);
+/// Значок сайта слева в строке адреса.
+const SITE_BUTTON_WIDTH: f32 = 24.0;
+/// Карточка сайта: строка разрешения — название и три выбора.
+const SITE_CARD_WIDTH: f32 = 440.0;
 /// Кнопка блокировщика: щит и место под число.
 const SHIELD_WIDTH: f32 = 50.0;
 pub const SIDEBAR_WIDTH: f32 = 260.0;
@@ -81,6 +98,25 @@ pub struct Sidebar {
     /// Вопрос активной страницы о разрешении и где он на этом кадре.
     ask: Option<Ask>,
     ask_rect: Option<Rect>,
+    /// «Сохранить пароль?» активной вкладки и где карточка на этом кадре.
+    save_offer: Option<SaveOffer>,
+    save_rect: Option<Rect>,
+    /// Подсказка входов под полем страницы и где она на этом кадре.
+    fill: Option<FillMenu>,
+    fill_rect: Option<Rect>,
+    /// Панель паролей: список (пароли — только показанные), строка поиска, удаление ждёт
+    /// второго нажатия, итог импорта (и файл, который стоит удалить).
+    passwords: PasswordsView,
+    password_filter: String,
+    password_delete: Option<(PasswordKey, f64)>,
+    import_note: Option<(String, Option<PathBuf>)>,
+    /// Строка поиска по странице (Ctrl+F) и где она на этом кадре.
+    find: Option<FindBar>,
+    find_rect: Option<Rect>,
+    /// Что искали в прошлый раз: Ctrl+F подставит.
+    find_last: String,
+    /// Где страница на этом кадре.
+    page: Option<Rect>,
     /// «Очистить…» в настройках ждёт второго нажатия: что и с какого времени.
     confirm: Option<(ClearData, f64)>,
     archive_count: usize,
@@ -88,6 +124,10 @@ pub struct Sidebar {
     downloads_progress: Option<f32>,
     /// Блокировщик для активной вкладки: кнопка в верхней строке.
     shield: ShieldView,
+    /// Карточка сайта активной вкладки: значок слева в строке адреса.
+    site: SiteView,
+    /// Поиск по сайтам в разделе разрешений настроек.
+    permission_filter: String,
     /// Меню правого клика по странице: что под курсором и где (точки egui).
     page_menu: Option<(PageMenu, egui::Pos2)>,
     /// Короткая подсказка под верхней строкой («Адрес скопирован») и когда показана.
@@ -593,7 +633,7 @@ fn paint_overlay_panel(ui: &egui::Ui, rect: Rect) {
     let corner = egui::CornerRadius { nw: 0, sw: 0, ne: 12, se: 12 };
     let shadow = egui::Shadow { offset: [0, 0], blur: 24, spread: 0, color: Color32::from_black_alpha(120) };
     ui.painter().add(shadow.as_shape(rect, corner));
-    ui.painter().rect_filled(rect, corner, BACKGROUND);
+    ui.painter().rect_filled(rect, corner, background());
 }
 
 /// Положение сайдбара: 0 — открыт, 1 — спрятан. Время — часы egui, в секундах.
@@ -686,6 +726,10 @@ impl Sidebar {
         self.launcher = Some(Launcher::default());
     }
 
+    pub fn set_site(&mut self, site: SiteView) {
+        self.site = site;
+    }
+
     pub fn set_shield(&mut self, shield: ShieldView) {
         self.shield = shield;
     }
@@ -714,12 +758,78 @@ impl Sidebar {
     pub fn release_focus(&mut self) {
         self.release_requested = true;
         self.editing = false;
+        if let Some(bar) = &mut self.find {
+            bar.release = true;
+            bar.focused = false;
+        }
         self.launcher = None;
         self.panel = None;
     }
 
+    /// Строка поиска: открыть или взять клавиатуру и выделить текст. Только что открытая с
+    /// прошлым текстом — его и искать (возвращает).
+    pub fn open_find(&mut self) -> Option<String> {
+        if let Some(bar) = &mut self.find {
+            bar.focus = true;
+            return None;
+        }
+        let query = self.find_last.clone();
+        self.find = Some(FindBar { query: query.clone(), focus: true, ..Default::default() });
+        (!query.is_empty()).then_some(query)
+    }
+
+    pub fn close_find(&mut self) {
+        if let Some(bar) = self.find.take() {
+            self.find_last = bar.query;
+        }
+    }
+
+    pub fn is_find_open(&self) -> bool {
+        self.find.is_some()
+    }
+
+    /// Что ищем сейчас (или искали в прошлый раз).
+    pub fn find_query(&self) -> &str {
+        self.find.as_ref().map_or(&self.find_last, |bar| &bar.query)
+    }
+
+    pub fn set_find_result(&mut self, result: Option<(i32, i32)>) {
+        if let Some(bar) = &mut self.find {
+            bar.result = result;
+        }
+    }
+
     pub fn set_ask(&mut self, ask: Option<Ask>) {
         self.ask = ask;
+    }
+
+    pub fn set_save_offer(&mut self, offer: Option<SaveOffer>) {
+        self.save_offer = offer;
+    }
+
+    pub fn set_fill(&mut self, fill: Option<FillMenu>) {
+        self.fill = fill;
+    }
+
+    /// Вкладка, у чьего поля сейчас подсказка входов.
+    pub fn fill_tab(&self) -> Option<TabId> {
+        self.fill.as_ref().map(|fill| fill.tab)
+    }
+
+    pub fn set_passwords(&mut self, view: PasswordsView) {
+        self.passwords = view;
+    }
+
+    pub fn set_import_note(&mut self, note: Option<(String, Option<PathBuf>)>) {
+        self.import_note = note;
+    }
+
+    pub fn open_passwords(&mut self) {
+        self.launcher = None;
+        self.page_menu = None;
+        self.password_filter.clear();
+        self.password_delete = None;
+        self.panel = Some(Panel::Passwords);
     }
 
     pub fn open_downloads(&mut self) {
@@ -751,6 +861,14 @@ impl Sidebar {
         self.peek_hover = false;
     }
 
+    pub fn set_private(&mut self, private: bool) {
+        PRIVATE.store(private, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn is_private(&self) -> bool {
+        PRIVATE.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn set_maximized(&mut self, maximized: bool) {
         self.maximized = maximized;
     }
@@ -775,7 +893,7 @@ impl Sidebar {
 
     /// Клавиатура у интерфейса: адресная строка или панель новой вкладки.
     pub fn is_editing(&self) -> bool {
-        self.editing || self.launcher.is_some() || self.panel.is_some()
+        self.editing || self.launcher.is_some() || self.panel.is_some() || self.find.as_ref().is_some_and(|bar| bar.focused)
     }
 
     pub fn set_icon(&mut self, ctx: &egui::Context, tab: TabId, image: Option<ColorImage>) {
@@ -831,13 +949,36 @@ impl Sidebar {
                 Panel::Archive => self.archive_panel(ui, archive, settings.tidy_hours, commands),
                 Panel::Settings => self.settings_panel(ui, settings, commands),
                 Panel::Downloads => self.downloads_panel(ui, downloads, commands),
+                Panel::Passwords => self.passwords_panel(ui, commands),
             }
+        }
+        // Панель закрыта любым путём: показанные пароли снова скрыты.
+        if self.panel != Some(Panel::Passwords) && self.passwords.entries.iter().any(|entry| entry.revealed.is_some()) {
+            for entry in &mut self.passwords.entries {
+                entry.revealed = None;
+            }
+            self.import_note = None;
+            commands.push(Command::HidePasswords);
         }
         self.ask_rect = None;
         if !self.fullscreen && self.panel.is_none() && self.launcher.is_none() {
             if let Some(ask) = self.ask.clone() {
-                self.ask_rect = Some(ask_card(ui, &ask, commands));
+                self.ask_rect = Some(ask_card(ui, &ask, self.is_private(), commands));
             }
+        }
+        self.save_rect = None;
+        if !self.fullscreen && self.panel.is_none() && self.launcher.is_none() && self.ask.is_none() {
+            if let Some(offer) = self.save_offer.clone() {
+                self.save_rect = Some(save_card(ui, &offer, commands));
+            }
+        }
+        self.find_rect = None;
+        if !self.fullscreen && self.panel.is_none() && self.launcher.is_none() {
+            self.find_rect = self.find_bar(ui, commands);
+        }
+        self.fill_rect = None;
+        if !self.fullscreen && self.panel.is_none() && self.launcher.is_none() && self.page_menu.is_none() {
+            self.fill_rect = self.fill_menu(ui, commands);
         }
         if self.page_menu.is_some() {
             self.page_menu(ui, view, commands);
@@ -866,7 +1007,7 @@ impl Sidebar {
                     if let Some((window, corner)) = zoom.window {
                         // Прежний интерфейс гаснет там, где было окно.
                         ui.set_opacity(opacity * (1.0 - zoom.progress));
-                        ui.painter().rect_filled(window, corner, BACKGROUND);
+                        ui.painter().rect_filled(window, corner, background());
                         self.windowed(ui, window, None, view, false, page_layers, commands);
                         self.visible = None;
                         self.caption = None;
@@ -886,7 +1027,7 @@ impl Sidebar {
                 return self.windowed(ui, full, None, view, empty_hint, page_layers, commands);
             };
             // Окно меняет размер: рамка едет, вокруг неё рабочий стол.
-            ui.painter().rect_filled(frame.rect, frame.corner, BACKGROUND);
+            ui.painter().rect_filled(frame.rect, frame.corner, background());
             return self.windowed(ui, frame.rect, Some((frame.to, frame.progress)), view, empty_hint, page_layers, commands);
         };
         // Выход: окно ещё во весь экран. Чёрное вокруг уходит, интерфейс проявляется на месте
@@ -894,7 +1035,7 @@ impl Sidebar {
         let (area, corner) = zoom.window.unwrap_or((full, 0));
         ui.painter().rect_filled(full, 0, Color32::from_black_alpha(((1.0 - zoom.progress) * 255.0).round() as u8));
         ui.set_opacity(opacity * zoom.progress);
-        ui.painter().rect_filled(area, corner, BACKGROUND);
+        ui.painter().rect_filled(area, corner, background());
         let geometry = self.windowed(ui, area, None, view, empty_hint, page_layers, commands);
         self.caption = None;
         ui.set_opacity(opacity);
@@ -961,6 +1102,7 @@ impl Sidebar {
             sidebar_drag: held.is_some(),
         };
         paint_page(ui, page, page_layers, PAGE_CORNER);
+        self.page = Some(page);
 
         self.visible = None;
         if sidebar_hidden < 1.0 {
@@ -1002,7 +1144,11 @@ impl Sidebar {
             ui.painter().text(
                 page.center(),
                 Align2::CENTER_CENTER,
-                "Нет открытых вкладок · Ctrl+T — новая",
+                if self.is_private() {
+                    "Инкогнито · Ctrl+T — новая вкладка · Ctrl+Shift+N — выйти"
+                } else {
+                    "Нет открытых вкладок · Ctrl+T — новая"
+                },
                 FontId::proportional(14.0),
                 ui.visuals().weak_text_color(),
             );
@@ -1077,6 +1223,9 @@ impl Sidebar {
             || self.launcher.is_some()
             || self.panel.is_some()
             || self.ask_rect.is_some_and(|rect| rect.contains(pos))
+            || self.find_rect.is_some_and(|rect| rect.contains(pos))
+            || self.save_rect.is_some_and(|rect| rect.contains(pos))
+            || self.fill_rect.is_some_and(|rect| rect.contains(pos))
             || self.page_menu.is_some()
             || self.width_drag.is_some()
             || Popup::is_any_open(ctx)
@@ -1130,6 +1279,17 @@ impl Sidebar {
             holes.push(rect);
             if clicked {
                 commands.push(command);
+            }
+        }
+        if self.is_private() {
+            // Метка режима; щелчок — выйти из него.
+            row.add_space(6.0);
+            let text = RichText::new("Инкогнито").size(12.0).color(Color32::WHITE);
+            let badge = egui::Button::new(text).fill(PRIVATE_ACCENT).corner_radius(9).min_size(vec2(0.0, 20.0));
+            let response = row.add(badge).on_hover_text("Выйти из инкогнито — Ctrl+Shift+N. Приватные вкладки закроются, их данные сотрутся");
+            holes.push(response.rect);
+            if response.clicked() {
+                commands.push(Command::TogglePrivate);
             }
         }
         let nav_right = row.min_rect().right();
@@ -1399,6 +1559,105 @@ impl Sidebar {
         }
     }
 
+    /// Строка поиска в правом верхнем углу страницы, как в Chrome: поле, счёт, ↑ ↓ ✕. Enter —
+    /// следующее, Shift+Enter — предыдущее, Esc — закрыть. Ищет на каждый ввод: Chromium
+    /// находит первое совпадение сразу, остальные досчитывает сам, не задерживая ввод.
+    fn find_bar(&mut self, ui: &mut egui::Ui, commands: &mut Vec<Command>) -> Option<Rect> {
+        const WIDTH: f32 = 330.0;
+        const COUNT: f32 = 58.0;
+        let page = self.page?;
+        let bar = self.find.as_mut()?;
+        let id = Id::unique("find-field");
+        let focused = ui.ctx().memory(|memory| memory.has_focus(id));
+        // Сначала Shift+Enter: Enter без модификаторов совпадает и с ним. Нажатий за кадр бывает
+        // несколько — шагаем на каждое.
+        let (back, enter, escape) = if focused {
+            ui.input_mut(|input| {
+                (
+                    input.count_and_consume_key(Modifiers::SHIFT, Key::Enter),
+                    input.count_and_consume_key(Modifiers::NONE, Key::Enter),
+                    input.consume_key(Modifiers::NONE, Key::Escape),
+                )
+            })
+        } else {
+            (0, 0, false)
+        };
+        let width = WIDTH.min(page.width() - 20.0);
+        // Левее полосы прокрутки страницы: на ней отметки совпадений.
+        let at = pos2(page.right() - width - 24.0, page.top() + 8.0);
+        let mut step = None;
+        let mut close = escape;
+        let area = egui::Area::new(Id::unique("find-bar")).order(egui::Order::Foreground).fixed_pos(at).show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).fill(LAUNCHER_FILL).corner_radius(8).inner_margin(egui::Margin::symmetric(8, 3)).show(ui, |ui| {
+                ui.set_width(width - 16.0);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let buttons = 3.0 * (ICON_BUTTON_SIZE + 2.0);
+                    let output = TextEdit::singleline(&mut bar.query)
+                        .id(id)
+                        .hint_text("Найти на странице")
+                        .font(FontId::proportional(13.0))
+                        .frame(egui::Frame::NONE)
+                        // Esc закрывает строку, а не просто снимает фокус (это egui делает до нас).
+                        .event_filter(egui::EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: true })
+                        .desired_width(ui.available_width() - buttons - COUNT)
+                        .show(ui);
+                    let response = &output.response;
+                    if std::mem::take(&mut bar.release) {
+                        response.surrender_focus();
+                    }
+                    if std::mem::take(&mut bar.focus) {
+                        response.request_focus();
+                        bar.select_all = true;
+                        ui.ctx().request_repaint();
+                    }
+                    // egui ставит каретку в конец, получив фокус: выделяем после него.
+                    if bar.select_all && (response.gained_focus() || focused) {
+                        bar.select_all = false;
+                        let mut state = output.state.clone();
+                        state.cursor.set_char_range(Some(CCursorRange::select_all(&output.galley)));
+                        state.store(ui.ctx(), id);
+                        ui.ctx().request_repaint();
+                    }
+                    bar.focused = response.has_focus() || bar.select_all;
+                    if response.changed() {
+                        if bar.query.is_empty() {
+                            bar.result = None;
+                        }
+                        commands.push(Command::FindText { text: bar.query.clone(), forward: true });
+                    }
+                    let found = bar.result.filter(|_| !bar.query.is_empty());
+                    let (label, color) = match found {
+                        Some((_, 0)) => ("0/0".to_owned(), Color32::from_rgb(230, 120, 110)),
+                        Some((active, count)) => (format!("{active}/{count}"), ui.visuals().weak_text_color()),
+                        None => (String::new(), ui.visuals().weak_text_color()),
+                    };
+                    ui.add_sized([COUNT, ICON_BUTTON_SIZE], egui::Label::new(RichText::new(label).size(12.0).color(color)));
+                    let any = !bar.query.is_empty();
+                    if icon_button(ui, Icon::Up, any).0 {
+                        step = Some(false);
+                    }
+                    if icon_button(ui, Icon::Down, any).0 {
+                        step = Some(true);
+                    }
+                    if icon_button(ui, Icon::Stop, true).0 {
+                        close = true;
+                    }
+                });
+            });
+        });
+        let steps = step.into_iter().chain(std::iter::repeat_n(true, enter)).chain(std::iter::repeat_n(false, back));
+        for forward in steps.filter(|_| !bar.query.is_empty()) {
+            commands.push(Command::FindText { text: bar.query.clone(), forward });
+        }
+        // Кнопка забрала фокус у поля: печатать дальше.
+        bar.focus |= step.is_some();
+        if close {
+            commands.push(Command::FindClose);
+        }
+        Some(area.response.rect)
+    }
+
     fn paint_toast(&mut self, ui: &mut egui::Ui) {
         const SHOW: f64 = 1.6;
         let now = ui.input(|input| input.time);
@@ -1461,6 +1720,206 @@ impl Sidebar {
     }
 
     /// Загрузки по центру окна: куда сохраняются, список (новые сверху) с ходом и действиями.
+    /// Сохранённые входы под полем входа страницы (над ним, если внизу нет места). Щелчок —
+    /// подставить; строка внизу — панель паролей.
+    fn fill_menu(&mut self, ui: &mut egui::Ui, commands: &mut Vec<Command>) -> Option<Rect> {
+        const ROW: f32 = 40.0;
+        const SHOWN: usize = 5;
+        let page = self.page?;
+        let menu = self.fill.as_ref()?;
+        let field = Rect::from_min_size(page.min + menu.field.min.to_vec2() * page.size(), menu.field.size() * page.size());
+        if !page.intersects(field) {
+            return None;
+        }
+        let width = field.width().clamp(240.0, 360.0).min(page.width() - 16.0);
+        let height = ROW * menu.items.len().min(SHOWN) as f32 + 44.0;
+        let below = field.bottom() + 4.0;
+        let y = if below + height > page.bottom() && field.top() - 4.0 - height > page.top() { field.top() - 4.0 - height } else { below };
+        let x = field.left().min(page.right() - width - 8.0).max(page.left() + 8.0);
+        let mut chosen = None;
+        let area = egui::Area::new(Id::unique("password-fill")).order(egui::Order::Foreground).fixed_pos(pos2(x, y)).show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).fill(LAUNCHER_FILL).corner_radius(8).inner_margin(6).show(ui, |ui| {
+                ui.set_width(width - 12.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ScrollArea::vertical().max_height(ROW * SHOWN as f32).show(ui, |ui| {
+                    for key in &menu.items {
+                        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+                        if response.hovered() {
+                            ui.painter().rect_filled(rect, 6.0, TAB_HOVERED);
+                        }
+                        login_badge(ui, pos2(rect.left() + 20.0, rect.center().y), key);
+                        let name = if key.username.is_empty() { "Без имени" } else { key.username.as_str() };
+                        let text = rect.left() + 42.0;
+                        let strong = ui.visuals().strong_text_color();
+                        ui.painter().text(pos2(text, rect.top() + 12.0), Align2::LEFT_CENTER, name, FontId::proportional(14.0), strong);
+                        let mut detail = "••••••••".to_owned();
+                        if key.origin != menu.origin {
+                            detail = format!("{detail}  ·  {}", permissions::display(&key.origin));
+                        }
+                        let weak = ui.visuals().weak_text_color();
+                        ui.painter().text(pos2(text, rect.top() + 29.0), Align2::LEFT_CENTER, detail, FontId::proportional(12.0), weak);
+                        if response.clicked() {
+                            chosen = Some(key.clone());
+                        }
+                    }
+                });
+                ui.separator();
+                if ui.add(egui::Button::new(RichText::new("Управлять паролями…").size(12.5)).frame(false)).clicked() {
+                    commands.push(Command::OpenPasswords);
+                }
+            });
+        });
+        if let Some(key) = chosen {
+            commands.push(Command::FillPassword { tab: menu.tab, key });
+        }
+        Some(area.response.rect)
+    }
+
+    /// Сохранённые пароли: поиск, показать / скопировать (после проверки Windows), удалить;
+    /// импорт и экспорт CSV; сайты, где сохранять не предлагаем.
+    fn passwords_panel(&mut self, ui: &mut egui::Ui, commands: &mut Vec<Command>) {
+        let escape = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+        let now = ui.input(|input| input.time);
+        if self.password_delete.as_ref().is_some_and(|(_, since)| now - since > CONFIRM_SECONDS) {
+            self.password_delete = None;
+        }
+        let mut delete = self.password_delete.take();
+        let mut filter = std::mem::take(&mut self.password_filter);
+        let view = &self.passwords;
+        let import_note = &self.import_note;
+        let outside = center_panel(ui, "passwords", |body| {
+            body.horizontal(|ui| {
+                ui.label(RichText::new("Пароли").size(17.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !view.entries.is_empty() && ui.button("Экспорт…").on_hover_text("В файл CSV — для другого браузера").clicked() {
+                        commands.push(Command::ExportPasswords);
+                    }
+                    if ui.button("Импорт…").on_hover_text("Из файла CSV другого браузера").clicked() {
+                        commands.push(Command::ImportPasswords);
+                    }
+                });
+            });
+            note(
+                body,
+                "Хранятся только на этом компьютере, зашифрованы Windows для вашей учётной записи. Показать, скопировать и \
+                 выгрузить — после Windows Hello или пароля Windows.",
+            );
+            if let Some((text, file)) = import_note {
+                body.add_space(4.0);
+                body.label(text);
+                if let Some(path) = file {
+                    body.horizontal_wrapped(|ui| {
+                        note(ui, "В файле CSV пароли не зашифрованы — лучше его удалить.");
+                        if ui.small_button("Удалить файл").on_hover_text(path.display().to_string()).clicked() {
+                            commands.push(Command::DeleteImportFile(path.clone()));
+                        }
+                    });
+                }
+            }
+            egui::CollapsingHeader::new(RichText::new("Как перенести пароли из другого браузера").size(12.5)).show(body, |ui| {
+                for line in [
+                    "Chrome: chrome://password-manager/settings → «Экспортировать пароли».",
+                    "Edge: edge://settings/passwords → «…» → «Экспорт паролей».",
+                    "Firefox: about:logins → «…» → «Экспорт паролей».",
+                    "Яндекс Браузер, Opera, Brave, Vivaldi, Safari, Bitwarden, KeePass — тоже выгружают CSV.",
+                    "Затем здесь «Импорт…» и выберите файл. Совпадающие входы не дублируются, ваши пароли не заменяются.",
+                ] {
+                    note(ui, line);
+                }
+            });
+            body.add_space(4.0);
+            if view.entries.len() > 6 {
+                body.add(TextEdit::singleline(&mut filter).hint_text("Поиск по сайту или имени").desired_width(f32::INFINITY));
+            }
+            body.add_space(4.0);
+            let y = body.cursor().top();
+            body.painter().hline(body.max_rect().x_range(), y, Stroke::new(1.0, Color32::from_gray(56)));
+            body.add_space(6.0);
+            if view.entries.is_empty() {
+                body.label(
+                    RichText::new("Паролей пока нет. Pilot предложит сохранить пароль, когда вы войдёте на сайт, — или импортируйте их.")
+                        .weak(),
+                );
+            }
+            let needle = filter.trim().to_lowercase();
+            let mut entries: Vec<&PasswordEntry> = view
+                .entries
+                .iter()
+                .filter(|entry| {
+                    needle.is_empty()
+                        || entry.key.origin.to_lowercase().contains(&needle)
+                        || entry.key.username.to_lowercase().contains(&needle)
+                })
+                .collect();
+            entries.sort_by(|a, b| {
+                let site = |entry: &PasswordEntry| permissions::display(&entry.key.origin).to_owned();
+                site(a).cmp(&site(b)).then_with(|| a.key.username.cmp(&b.key.username))
+            });
+            ScrollArea::vertical().auto_shrink([false, true]).show(body, |ui| {
+                for entry in entries {
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(40.0);
+                        let (badge, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                        login_badge(ui, badge.center(), &entry.key);
+                        let actions = 250.0;
+                        ui.vertical(|ui| {
+                            ui.set_width((ui.available_width() - actions).max(80.0));
+                            ui.add(egui::Label::new(RichText::new(permissions::display(&entry.key.origin)).strong()).truncate())
+                                .on_hover_text(&entry.key.origin);
+                            let name = if entry.key.username.is_empty() { "без имени" } else { entry.key.username.as_str() };
+                            let password = entry.revealed.as_deref().unwrap_or("••••••••");
+                            ui.add(egui::Label::new(RichText::new(format!("{name} · {password}")).size(12.5).weak()).truncate());
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let asking = delete.as_ref().is_some_and(|(key, _)| *key == entry.key);
+                            let settled = delete.as_ref().is_some_and(|(_, since)| now - since > CONFIRM_DELAY);
+                            let text = if asking { RichText::new("Точно?").color(Color32::from_rgb(240, 130, 120)) } else { RichText::new("Удалить") };
+                            if ui.small_button(text).clicked() {
+                                if !asking {
+                                    delete = Some((entry.key.clone(), now));
+                                } else if settled {
+                                    delete = None;
+                                    commands.push(Command::DeletePassword(entry.key.clone()));
+                                }
+                            }
+                            if ui.small_button("Копировать").clicked() {
+                                commands.push(Command::CopyPassword(entry.key.clone()));
+                            }
+                            if entry.revealed.is_some() {
+                                if ui.small_button("Скрыть").clicked() {
+                                    commands.push(Command::HidePasswords);
+                                }
+                            } else if ui.small_button("Показать").clicked() {
+                                commands.push(Command::RevealPassword(entry.key.clone()));
+                            }
+                        });
+                    });
+                }
+                if !view.never.is_empty() {
+                    section(ui, "Не предлагать сохранять на сайтах");
+                    for origin in &view.never {
+                        ui.horizontal(|ui| {
+                            ui.label(permissions::display(origin));
+                            if ui.small_button("Убрать").clicked() {
+                                commands.push(Command::ForgetNever(origin.clone()));
+                            }
+                        });
+                    }
+                }
+                ui.add_space(8.0);
+            });
+        });
+        if delete.is_some() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(CONFIRM_SECONDS));
+        }
+        self.password_delete = delete;
+        self.password_filter = filter;
+        if escape || outside {
+            self.panel = None;
+            commands.push(Command::FocusPage);
+        }
+    }
+
     fn downloads_panel(&mut self, ui: &mut egui::Ui, list: &downloads::List, commands: &mut Vec<Command>) {
         let escape = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
         let folder = downloads::current_folder();
@@ -1523,6 +1982,16 @@ impl Sidebar {
                     }
                 });
 
+                section(ui, "Браузер по умолчанию");
+                if default_browser::is_default() {
+                    ui.label("Pilot — браузер по умолчанию: ссылки из других программ открываются в нём.");
+                } else {
+                    if ui.button("Сделать Pilot браузером по умолчанию").clicked() {
+                        commands.push(Command::MakeDefaultBrowser);
+                    }
+                    note(ui, "Выбор делается в «Параметрах» Windows — они откроются на нужной странице.");
+                }
+
                 section(ui, "Запуск");
                 ui.radio_value(&mut next.restore_tabs, true, "Открывать вкладки прошлого раза");
                 ui.radio_value(&mut next.restore_tabs, false, "Только закреплённые, остальные — в архив");
@@ -1583,31 +2052,43 @@ impl Sidebar {
                     }
                 });
 
+                section(ui, "Пароли");
+                ui.checkbox(&mut next.save_passwords, "Предлагать сохранять пароли");
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(format!("Сохранённые пароли ({})…", self.passwords.entries.len())).clicked() {
+                        commands.push(Command::OpenPasswords);
+                    }
+                    if ui.button("Импорт из другого браузера…").clicked() {
+                        commands.push(Command::ImportPasswords);
+                    }
+                });
+                note(ui, "Подставить сохранённый — щёлкните по полю входа на сайте и выберите вход в подсказке.");
+
                 section(ui, "Разрешения сайтов");
+                note(ui, "Разрешения открытого сайта — значок слева в строке адреса.");
                 if settings.site_permissions.is_empty() {
                     note(ui, "Сайты ещё не спрашивали камеру, местоположение и прочее.");
-                }
-                for (origin, kinds) in &settings.site_permissions {
-                    ui.label(RichText::new(permissions::display(origin)).strong());
-                    for (key, &allowed) in kinds {
-                        let Some(kind) = permissions::Kind::by_key(key) else {
-                            continue;
-                        };
-                        ui.horizontal(|ui| {
-                            ui.allocate_ui_with_layout(vec2(170.0, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                ui.set_min_width(170.0);
-                                ui.add(egui::Label::new(capitalized(kind.name)).truncate());
-                            });
-                            let mut choice = allowed;
-                            ui.selectable_value(&mut choice, true, "Разрешено");
-                            ui.selectable_value(&mut choice, false, "Запрещено");
-                            if choice != allowed {
-                                commands.push(Command::SetPermission { origin: origin.clone(), kind: kind.key, allow: Some(choice) });
-                            }
-                            if ui.small_button("Забыть").on_hover_text("Спросить снова в следующий раз").clicked() {
-                                commands.push(Command::SetPermission { origin: origin.clone(), kind: kind.key, allow: None });
+                } else {
+                    ui.add_space(4.0);
+                    ui.add(TextEdit::singleline(&mut self.permission_filter).hint_text("Найти сайт").desired_width(240.0));
+                    let query = self.permission_filter.trim().to_lowercase();
+                    let shown: Vec<_> = settings
+                        .site_permissions
+                        .iter()
+                        .filter(|(origin, _)| query.is_empty() || origin.to_lowercase().contains(&query))
+                        .collect();
+                    if query.is_empty() {
+                        egui::CollapsingHeader::new(format!("Все сайты ({})", shown.len())).id_salt("permission-sites").show(ui, |ui| {
+                            for (origin, kinds) in shown {
+                                saved_site_permissions(ui, origin, kinds, commands);
                             }
                         });
+                    } else if shown.is_empty() {
+                        note(ui, "Таких сайтов нет.");
+                    } else {
+                        for (origin, kinds) in shown {
+                            saved_site_permissions(ui, origin, kinds, commands);
+                        }
                     }
                 }
 
@@ -1615,6 +2096,11 @@ impl Sidebar {
                 ui.checkbox(&mut next.block_third_party_cookies, "Блокировать сторонние cookies");
                 note(ui, "Сайты не узнают вас на других сайтах. Редко ломает вход через чужие окна.");
                 ui.checkbox(&mut next.do_not_track, "Просить сайты не отслеживать (Do Not Track)");
+                ui.add_space(6.0);
+                if ui.button("Экспортировать cookies…").clicked() {
+                    commands.push(Command::ExportCookies(None));
+                }
+                note(ui, "Все сайты, файл cookies.txt — для yt-dlp, curl и других программ. В нём ваши входы на сайты: не отдавайте его никому. Cookies одного сайта — в меню его вкладки.");
                 ui.add_space(6.0);
                 for (kind, label, warning) in [
                     (ClearData::History, "Очистить историю", "Точно очистить историю?"),
@@ -1660,8 +2146,14 @@ impl Sidebar {
         }
         if !(self.editing || self.focus_requested) {
             let response = ui.interact(rect, Id::unique("address-pill"), Sense::click());
-            let fill = if response.hovered() { TAB_HOVERED } else { Color32::from_gray(38) };
+            let site_button = (self.site.info.security != Security::None)
+                .then(|| Rect::from_min_size(pos2(rect.left() + 3.0, rect.top() + 2.0), vec2(SITE_BUTTON_WIDTH, rect.height() - 4.0)));
+            let site_hovered = site_button.is_some_and(|button| ui.rect_contains_pointer(button));
+            let fill = if response.hovered() && !site_hovered { TAB_HOVERED } else { Color32::from_gray(38) };
             ui.painter().rect_filled(rect, 6.0, fill);
+            if let Some(button) = site_button {
+                site_button_ui(ui, button, &self.site, commands);
+            }
             let visuals = ui.visuals();
             let mut job = LayoutJob::default();
             let font = FontId::proportional(13.0);
@@ -1674,11 +2166,12 @@ impl Sidebar {
                     job.append(&format!("  ·  {title}"), 0.0, TextFormat::simple(font, visuals.weak_text_color()));
                 }
             }
-            job.wrap = TextWrapping::truncate_at_width(rect.width() - 24.0);
+            // Поля с обеих сторон под значок сайта: текст остаётся по центру.
+            job.wrap = TextWrapping::truncate_at_width(rect.width() - 24.0 - 2.0 * SITE_BUTTON_WIDTH);
             job.halign = egui::Align::Center;
             let galley = ui.painter().layout_job(job);
             ui.painter().galley(pos2(rect.center().x, rect.center().y - galley.size().y / 2.0), galley, Color32::WHITE);
-            if response.clicked() {
+            if response.clicked() && !site_hovered {
                 self.focus_requested = true;
                 ui.ctx().request_repaint();
             }
@@ -1778,28 +2271,37 @@ impl Sidebar {
         }
     }
 
+    /// Ряды плиток — как их сложил пользователь (`engine::favorite_rows`); ряд делится поровну.
     fn favorites_grid(
         &mut self,
         ui: &mut egui::Ui,
         tabs: &[&TabInfo],
         active: Option<TabId>,
         commands: &mut Vec<Command>,
-    ) -> Vec<Rect> {
+    ) -> Vec<Vec<(TabId, Rect)>> {
+        let mut rows: Vec<Vec<&TabInfo>> = Vec::new();
+        for &tab in tabs {
+            match rows.last_mut() {
+                Some(row) if !tab.row_start => row.push(tab),
+                _ => rows.push(vec![tab]),
+            }
+        }
         let width = ui.available_width();
-        let fit = ((width + TILE_GAP) / (TILE_MIN_WIDTH + TILE_GAP)).floor().max(1.0) as usize;
-        let columns = fit.min(TILE_MAX_COLUMNS).min(tabs.len());
-        let tile_width = (width - TILE_GAP * (columns - 1) as f32) / columns as f32;
-        let rows = tabs.len().div_ceil(columns);
-        let height = rows as f32 * (TILE_HEIGHT + TILE_GAP) - TILE_GAP;
+        let height = rows.len() as f32 * (TILE_HEIGHT + TILE_GAP) - TILE_GAP;
         let (area, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-        tabs.iter()
+        rows.iter()
             .enumerate()
-            .map(|(i, tab)| {
-                let step = vec2(tile_width + TILE_GAP, TILE_HEIGHT + TILE_GAP);
-                let min = area.min + vec2((i % columns) as f32 * step.x, (i / columns) as f32 * step.y);
-                let rect = Rect::from_min_size(min, vec2(tile_width, TILE_HEIGHT));
-                self.favorite_tile(ui, rect, tab, active == Some(tab.id), commands);
-                rect
+            .map(|(r, row)| {
+                let tile_width = (width - TILE_GAP * (row.len() - 1) as f32) / row.len() as f32;
+                row.iter()
+                    .enumerate()
+                    .map(|(i, tab)| {
+                        let min = area.min + vec2(i as f32 * (tile_width + TILE_GAP), r as f32 * (TILE_HEIGHT + TILE_GAP));
+                        let rect = Rect::from_min_size(min, vec2(tile_width, TILE_HEIGHT));
+                        self.favorite_tile(ui, rect, tab, active == Some(tab.id), commands);
+                        (tab.id, rect)
+                    })
+                    .collect()
             })
             .collect()
     }
@@ -1836,10 +2338,16 @@ impl Sidebar {
                 .text(icon_rect.center(), Align2::CENTER_CENTER, letter, FontId::proportional(12.0), color);
         }
 
+        if tab.sound {
+            paint_speaker(ui, rect.right_top() + vec2(-12.0, 11.0), 0.8, ui.visuals().text_color());
+        }
+
         let response = if self.drag.is_none() { response.on_hover_text(tab_title(&tab.page)) } else { response };
         tab_menu(&response, tab, commands);
-        // Колесо по избранной — убрать из избранного.
-        if response.middle_clicked() {
+        // Колесо по открытой избранной — выгрузить на её адрес, по выгруженной — убрать из избранного.
+        if response.middle_clicked() && !tab.sleeping {
+            commands.push(Command::Close(Some(tab.id)));
+        } else if response.middle_clicked() {
             commands.push(Command::Place(tab.id, Section::Normal));
         } else if response.clicked() {
             commands.push(Command::Select(tab.id));
@@ -1850,7 +2358,7 @@ impl Sidebar {
     fn drop_target(
         &mut self,
         ui: &egui::Ui,
-        tiles: &[Rect],
+        tiles: &[Vec<(TabId, Rect)>],
         favorites_end: f32,
         pinned: &[Rect],
         divider: f32,
@@ -1861,22 +2369,19 @@ impl Sidebar {
             return;
         };
         let accent = Stroke::new(2.0, ui.visuals().selection.stroke.color);
-        let (section, index) = if pointer.y < favorites_end {
-            let index = grid_index(tiles, pointer);
-            match (tiles.get(index), tiles.last()) {
-                (Some(rect), _) => {
-                    ui.painter().vline(rect.left() - TILE_GAP / 2.0, rect.y_range(), accent);
-                }
-                (None, Some(last)) => {
-                    ui.painter().vline(last.right() + TILE_GAP / 2.0, last.y_range(), accent);
-                }
-                (None, None) => {
-                    let y = favorites_end - 8.0 - TILE_HEIGHT / 2.0;
-                    ui.painter().hline(ui.max_rect().x_range(), y, accent);
-                }
+        if pointer.y < favorites_end {
+            let (rows, line) = favorite_drop(tiles, id, pointer, ui.max_rect().x_range(), favorites_end);
+            match line {
+                DropLine::Across(x, y) => ui.painter().hline(x, y, accent),
+                DropLine::Between(x, y) => ui.painter().vline(x, y, accent),
+            };
+            if ui.input(|input| input.pointer.any_released()) {
+                self.drag = None;
+                commands.push(Command::Arrange { id, rows });
             }
-            (Section::Favorite, index)
-        } else if pointer.y < divider {
+            return;
+        }
+        let (section, index) = if pointer.y < divider {
             (Section::Pinned, row_drop(ui, pinned, pointer, divider - TAB_HEIGHT / 2.0 - 4.0, accent))
         } else {
             (Section::Normal, row_drop(ui, rows, pointer, divider + 6.0 + TAB_HEIGHT + 3.0, accent))
@@ -1921,16 +2426,21 @@ impl Sidebar {
         let show_close = (active || hovered) && !(tab.pinned && tab.sleeping) && self.drag.is_none();
         let close_rect = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), Vec2::splat(22.0));
         let text_left = icon_rect.right() + 10.0;
-        let text_right = if show_close { close_rect.left() - 4.0 } else { rect.right() - 10.0 };
+        let mut text_right = if show_close { close_rect.left() - 4.0 } else { rect.right() - 10.0 };
         let visuals = ui.visuals();
         let color = if active { visuals.strong_text_color() } else { visuals.text_color() };
+        if tab.sound {
+            // Звук — значком справа от названия, перед крестиком.
+            text_right -= 16.0;
+            paint_speaker(ui, pos2(text_right + 9.0, rect.center().y), 1.0, color);
+        }
         let galley = ui.painter().layout_job(single_line(tab_title(&tab.page), text_right - text_left, color));
         let text_pos = pos2(text_left, rect.center().y - galley.size().y / 2.0);
         ui.painter().galley(text_pos, galley, color);
 
-        // Колесо по закреплённой — открепить, по обычной — закрыть.
+        // Колесо по обычной — закрыть; по открытой закреплённой — выгрузить на её адрес, по выгруженной — открепить.
         let middle = response.middle_clicked();
-        let mut close = middle && !tab.pinned;
+        let mut close = middle && !(tab.pinned && tab.sleeping);
         if show_close {
             let button = ui.interact(close_rect, Id::unique(("close-tab", tab.id)), Sense::click());
             if button.hovered() {
@@ -1947,7 +2457,7 @@ impl Sidebar {
             close |= button.clicked();
         }
         tab_menu(&response, tab, commands);
-        if middle && tab.pinned {
+        if middle && tab.pinned && tab.sleeping {
             commands.push(Command::Place(tab.id, Section::Normal));
         } else if close {
             commands.push(Command::Close(Some(tab.id)));
@@ -1970,7 +2480,8 @@ fn tab_menu(response: &egui::Response, tab: &TabInfo, commands: &mut Vec<Command
         let web = url.starts_with("http://") || url.starts_with("https://");
         item(ui, "Копировать адрес", !url.is_empty(), Command::CopyText(url.clone()));
         item(ui, "Обновить", !tab.sleeping, Command::ReloadTab(tab.id));
-        item(ui, "Дублировать", web, Command::Open { url, background: false, opener: Some(tab.id) });
+        item(ui, "Дублировать", web, Command::Open { url: url.clone(), background: false, opener: Some(tab.id) });
+        item(ui, "Экспорт cookies сайта…", web, Command::ExportCookies(Some(url)));
         ui.separator();
         let place = |section| Command::Place(tab.id, section);
         if tab.favorite {
@@ -1984,6 +2495,9 @@ fn tab_menu(response: &egui::Response, tab: &TabInfo, commands: &mut Vec<Command
             item(ui, "В избранное", true, place(Section::Favorite));
         }
         if tab.pinned {
+            // Закреплённая хранит свой адрес: уйдя с него, можно вернуться или закрепить новый.
+            item(ui, "Закрепить текущий адрес", tab.away, Command::Repin(tab.id));
+            item(ui, "На закреплённый адрес", tab.away && !tab.sleeping, Command::GoPinned(tab.id));
             item(ui, "Выгрузить", !tab.sleeping, Command::Close(Some(tab.id)));
         } else {
             item(ui, "Закрыть", true, Command::Close(Some(tab.id)));
@@ -2033,19 +2547,53 @@ fn row_drop(ui: &egui::Ui, rows: &[Rect], pointer: Pos2, empty_y: f32, stroke: S
 
 /// Куда в сетке плиток встанет перетаскиваемая: ряд — под курсором (или последний выше него),
 /// в ряду — по серединам плиток.
-fn grid_index(tiles: &[Rect], pointer: Pos2) -> usize {
-    let Some(first) = tiles.first() else {
-        return 0;
+/// Черта на месте броска: поперёк — новый ряд, между плитками — в этот ряд.
+enum DropLine {
+    Across(egui::Rangef, f32),
+    Between(f32, egui::Rangef),
+}
+
+/// Ряды избранного после броска `id` в `pointer`. Край плитки по высоте (четверть сверху или снизу),
+/// промежуток между рядами и полный ряд (`FAVORITE_ROW`) — новый ряд; середина — место в ряду.
+fn favorite_drop(
+    tiles: &[Vec<(TabId, Rect)>],
+    id: TabId,
+    pointer: Pos2,
+    width: egui::Rangef,
+    end: f32,
+) -> (Vec<Vec<TabId>>, DropLine) {
+    let mut rows: Vec<Vec<TabId>> = tiles.iter().map(|row| row.iter().map(|&(tab, _)| tab).filter(|&tab| tab != id).collect()).collect();
+    let bands: Vec<egui::Rangef> = tiles.iter().filter_map(|row| row.first().map(|(_, rect)| rect.y_range())).collect();
+    let Some(r) = bands.iter().position(|band| pointer.y < band.max + TILE_GAP / 2.0) else {
+        // Ниже всех рядов (или рядов нет) — новый ряд в конце.
+        let y = bands.last().map_or(end - 8.0 - TILE_HEIGHT / 2.0, |band| band.max + TILE_GAP / 2.0);
+        rows.push(vec![id]);
+        rows.retain(|row| !row.is_empty());
+        return (rows, DropLine::Across(width, y));
     };
-    let row = tiles
-        .iter()
-        .map(|rect| rect.top())
-        .filter(|&top| top <= pointer.y)
-        .fold(first.top(), f32::max);
-    tiles
-        .iter()
-        .filter(|rect| rect.top() < row - 0.5 || ((rect.top() - row).abs() < 0.5 && rect.center().x < pointer.x))
-        .count()
+    let band = bands[r];
+    let edge = TILE_HEIGHT / 4.0;
+    let full = rows[r].len() >= FAVORITE_ROW;
+    let line = if pointer.y < band.min + edge || (full && pointer.y < band.center()) {
+        rows.insert(r, vec![id]);
+        DropLine::Across(width, band.min - TILE_GAP / 2.0)
+    } else if pointer.y > band.max - edge || full {
+        rows.insert(r + 1, vec![id]);
+        DropLine::Across(width, band.max + TILE_GAP / 2.0)
+    } else {
+        let others: Vec<Rect> = tiles[r].iter().filter(|&&(tab, _)| tab != id).map(|&(_, rect)| rect).collect();
+        let at = others.iter().filter(|rect| rect.center().x < pointer.x).count();
+        rows[r].insert(at, id);
+        let x = match (others.get(at), others.last()) {
+            (Some(rect), _) => rect.left() - TILE_GAP / 2.0,
+            (None, Some(last)) => last.right() + TILE_GAP / 2.0,
+            // Ряд только из неё самой — бросок на место.
+            (None, None) => tiles[r][0].1.center().x,
+        };
+        DropLine::Between(x, band)
+    };
+    rows.retain(|row| !row.is_empty());
+    (rows, line)
 }
 
 fn new_tab_row(ui: &mut egui::Ui, pending: bool) -> bool {
@@ -2092,12 +2640,20 @@ fn page_menu_items(menu: &PageMenu, page: &PageState) -> Vec<MenuItem> {
     if web(&menu.link) {
         items.push(action("Открыть ссылку в новой вкладке", true, vec![open(&menu.link, false)]));
         items.push(action("Открыть в фоновой вкладке", true, vec![open(&menu.link, true)]));
+        if !PRIVATE.load(std::sync::atomic::Ordering::Relaxed) {
+            items.push(action("Открыть ссылку в инкогнито", true, vec![Command::OpenPrivate(menu.link.clone())]));
+        }
         items.push(action("Копировать адрес ссылки", true, vec![Command::CopyText(menu.link.clone())]));
         items.push(MenuItem::Separator);
     }
-    if web(&menu.image) {
-        items.push(action("Открыть изображение в новой вкладке", true, vec![open(&menu.image, false)]));
-        items.push(action("Копировать адрес изображения", true, vec![Command::CopyText(menu.image.clone())]));
+    if !menu.image.is_empty() {
+        if web(&menu.image) {
+            items.push(action("Открыть изображение в новой вкладке", true, vec![open(&menu.image, false)]));
+        }
+        items.push(action("Копировать изображение", true, vec![Command::CopyImage(menu.tab, menu.image.clone())]));
+        if web(&menu.image) {
+            items.push(action("Копировать адрес изображения", true, vec![Command::CopyText(menu.image.clone())]));
+        }
         items.push(MenuItem::Separator);
     }
     if menu.editable {
@@ -2250,11 +2806,14 @@ fn capitalized(text: &str) -> String {
 }
 
 /// Вопрос страницы о разрешении: карточка под адресом в верхней строке, как у Chrome.
-/// «Разрешить», «Запретить» запоминаются для сайта; крестик — закрыть, спросят снова.
-fn ask_card(ui: &mut egui::Ui, ask: &Ask, commands: &mut Vec<Command>) -> Rect {
-    const WIDTH: f32 = 360.0;
+/// «Разрешить всегда» и «Запретить» запоминаются для сайта, «Только сейчас» — пока сайт открыт;
+/// крестик — закрыть, спросят снова. В инкогнито ответ живёт, пока сайт открыт.
+fn ask_card(ui: &mut egui::Ui, ask: &Ask, private: bool, commands: &mut Vec<Command>) -> Rect {
+    use permissions::Answer;
+    const WIDTH: f32 = 380.0;
     let full = ui.max_rect();
     let at = pos2(full.center().x - WIDTH / 2.0, full.top() + BAR_HEIGHT + 6.0);
+    let remembered = ask.kinds.iter().all(|kind| kind.once);
     let area = egui::Area::new(Id::unique("permission-ask")).order(egui::Order::Foreground).fixed_pos(at).show(ui.ctx(), |ui| {
         egui::Frame::popup(ui.style()).fill(LAUNCHER_FILL).corner_radius(10).inner_margin(14).show(ui, |ui| {
             ui.set_width(WIDTH - 28.0);
@@ -2262,23 +2821,219 @@ fn ask_card(ui: &mut egui::Ui, ask: &Ask, commands: &mut Vec<Command>) -> Rect {
                 ui.label(RichText::new(permissions::display(&ask.origin)).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add(egui::Button::new("✕").frame(false)).on_hover_text("Спросить в следующий раз").clicked() {
-                        commands.push(Command::AnswerPermission(ask.id, None));
+                        commands.push(Command::AnswerPermission(ask.id, Answer::Dismiss));
                     }
                 });
             });
             ui.label(format!("просит доступ: {}", ask.what()));
+            if private && remembered {
+                note(ui, "В инкогнито ответ действует, пока сайт открыт.");
+            }
             ui.add_space(6.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(egui::Button::new(RichText::new("Разрешить").strong()).min_size(vec2(96.0, 26.0))).clicked() {
-                    commands.push(Command::AnswerPermission(ask.id, Some(true)));
+                let size = vec2(0.0, 26.0);
+                let (allow, answer) = if remembered && !private { ("Разрешить всегда", Answer::Allow) } else { ("Разрешить", Answer::Allow) };
+                if ui.add(egui::Button::new(RichText::new(allow).strong()).min_size(size)).clicked() {
+                    commands.push(Command::AnswerPermission(ask.id, answer));
                 }
-                if ui.add(egui::Button::new("Запретить").min_size(vec2(96.0, 26.0))).clicked() {
-                    commands.push(Command::AnswerPermission(ask.id, Some(false)));
+                if remembered && !private {
+                    let once = ui.add(egui::Button::new("Только сейчас").min_size(size)).on_hover_text("Пока сайт открыт; потом спросит снова");
+                    if once.clicked() {
+                        commands.push(Command::AnswerPermission(ask.id, Answer::Once));
+                    }
+                }
+                if ui.add(egui::Button::new("Запретить").min_size(size)).clicked() {
+                    commands.push(Command::AnswerPermission(ask.id, Answer::Block));
                 }
             });
         });
     });
     area.response.rect
+}
+
+/// Сохранённые решения одного сайта в настройках.
+fn saved_site_permissions(ui: &mut egui::Ui, origin: &str, kinds: &std::collections::BTreeMap<String, bool>, commands: &mut Vec<Command>) {
+    ui.label(RichText::new(permissions::display(origin)).strong());
+    for (key, &allowed) in kinds {
+        let Some(kind) = permissions::Kind::by_key(key) else {
+            continue;
+        };
+        let state = if allowed { PermissionState::Allow } else { PermissionState::Block };
+        permission_row(ui, origin, kind, state, commands);
+    }
+}
+
+/// Вид разрешения и выбор: спрашивать, разрешить, запретить.
+fn permission_row(ui: &mut egui::Ui, origin: &str, kind: &permissions::Kind, state: PermissionState, commands: &mut Vec<Command>) {
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(vec2(200.0, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_min_width(200.0);
+            let label = ui.add(egui::Label::new(capitalized(kind.name)).truncate());
+            if matches!(state, PermissionState::AllowOnce | PermissionState::BlockOnce) {
+                label.on_hover_text("Только сейчас: пока сайт открыт");
+            }
+        });
+        let current = match state {
+            PermissionState::Ask => None,
+            PermissionState::Allow | PermissionState::AllowOnce => Some(true),
+            PermissionState::Block | PermissionState::BlockOnce => Some(false),
+        };
+        let once = matches!(state, PermissionState::AllowOnce | PermissionState::BlockOnce);
+        for (choice, label) in [(None, "Спрашивать"), (Some(true), "Разрешить"), (Some(false), "Запретить")] {
+            let text = if once && choice == current && choice.is_some() { format!("{label} сейчас") } else { label.to_owned() };
+            if ui.selectable_label(current == choice, text).clicked() && (current != choice || once) {
+                commands.push(Command::SetPermission { origin: origin.to_owned(), kind: kind.key, allow: choice, once: false });
+            }
+        }
+    });
+}
+
+/// Сайт активной вкладки, как его показывает карточка в строке адреса.
+#[derive(Clone, Default)]
+pub struct SiteView {
+    /// Источник для разрешений (`permissions::origin`); пусто — разрешений у страницы нет.
+    pub origin: String,
+    pub info: super::site::Info,
+    /// Все запоминаемые виды и решение по каждому.
+    pub permissions: Vec<(&'static permissions::Kind, PermissionState)>,
+    pub private: bool,
+}
+
+/// Значок защиты подключения; клик — карточка сайта: подключение, сертификат, разрешения.
+fn site_button_ui(ui: &mut egui::Ui, rect: Rect, site: &SiteView, commands: &mut Vec<Command>) {
+    let response = ui.interact(rect, Id::unique("site-button"), Sense::click());
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 5.0, TAB_HOVERED);
+    }
+    let (icon, color) = match site.info.security {
+        Security::Secure => (Icon::Lock, ui.visuals().weak_text_color()),
+        Security::Mixed | Security::CertWarning => (Icon::Lock, CAUTION),
+        Security::Insecure => (Icon::Unlock, WARNING),
+        Security::Local | Security::None => (Icon::Info, ui.visuals().weak_text_color()),
+    };
+    paint_icon(ui, rect.center(), icon, color);
+    let response = response.on_hover_text("Сведения о сайте и разрешения");
+    Popup::menu(&response)
+        .align(RectAlign::BOTTOM_START)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .width(SITE_CARD_WIDTH)
+        .show(|ui| site_card(ui, site, commands));
+}
+
+fn site_card(ui: &mut egui::Ui, site: &SiteView, commands: &mut Vec<Command>) {
+    ui.set_width(SITE_CARD_WIDTH);
+    ui.add_space(2.0);
+    ui.label(RichText::new(permissions::display(&site.origin)).size(14.5).strong());
+    ui.add_space(4.0);
+    let (title, text, color) = match site.info.security {
+        Security::Secure => ("Подключение защищено", "Данные между вами и сайтом зашифрованы.", ui.visuals().strong_text_color()),
+        Security::Mixed => ("Защищено не полностью", "Часть содержимого страницы загружена без шифрования.", CAUTION),
+        Security::CertWarning => ("Сертификат с замечанием", "Сертификат не удалось проверить до конца (например, не отозван ли он).", CAUTION),
+        Security::Insecure => ("Подключение не защищено", "Не вводите здесь пароли и данные карт: их могут перехватить.", WARNING),
+        Security::Local | Security::None => ("Сайт на этом компьютере", "Без шифрования, но данные не покидают компьютер.", ui.visuals().strong_text_color()),
+    };
+    ui.label(RichText::new(title).color(color).strong());
+    note(ui, text);
+    if let Some(cert) = &site.info.cert {
+        ui.add_space(6.0);
+        egui::Grid::new("site-cert").num_columns(2).spacing(vec2(10.0, 2.0)).show(ui, |ui| {
+            let mut row = |name: &str, value: &str| {
+                if !value.is_empty() {
+                    ui.label(RichText::new(name).size(12.0).weak());
+                    ui.add(egui::Label::new(RichText::new(value).size(12.0)).truncate());
+                    ui.end_row();
+                }
+            };
+            row("Выдан", &cert.subject);
+            row("Владелец", &cert.organization);
+            row("Кем выдан", &cert.issuer);
+            if !cert.valid_to.is_empty() {
+                row("Действует", &format!("{} — {}", cert.valid_from, cert.valid_to));
+            }
+            row("Протокол", site.info.protocol);
+        });
+        ui.add_space(4.0);
+        if ui.button("Сертификат…").on_hover_text("Окно сертификата Windows: цепочка, отпечатки, поля").clicked() {
+            commands.push(Command::ShowCertificate);
+        }
+    }
+
+    if site.origin.is_empty() || site.permissions.is_empty() {
+        return;
+    }
+    ui.add_space(6.0);
+    ui.separator();
+    ui.label(RichText::new("Разрешения").strong());
+    if site.private {
+        note(ui, "В инкогнито решения действуют, пока сайт открыт.");
+    }
+    let (decided, rest): (Vec<_>, Vec<_>) = site.permissions.iter().partition(|(_, state)| *state != PermissionState::Ask);
+    if decided.is_empty() {
+        note(ui, "Сайт пока ничего не просил. Всё, что попросит, Pilot спросит у вас.");
+    }
+    for (kind, state) in &decided {
+        permission_row(ui, &site.origin, kind, *state, commands);
+    }
+    if !rest.is_empty() {
+        egui::CollapsingHeader::new(if decided.is_empty() { "Все разрешения" } else { "Остальные разрешения" })
+            .id_salt("site-permissions-rest")
+            .show(ui, |ui| {
+                for (kind, state) in &rest {
+                    permission_row(ui, &site.origin, kind, *state, commands);
+                }
+            });
+    }
+    if !decided.is_empty() {
+        ui.add_space(4.0);
+        if ui.button("Сбросить разрешения").on_hover_text("Сайт снова спросит, когда понадобится").clicked() {
+            for (kind, _) in &decided {
+                commands.push(Command::SetPermission { origin: site.origin.clone(), kind: kind.key, allow: None, once: false });
+            }
+        }
+    }
+}
+
+/// «Сохранить пароль?» после входа: карточка там же, где вопросы о разрешениях.
+fn save_card(ui: &mut egui::Ui, offer: &SaveOffer, commands: &mut Vec<Command>) -> Rect {
+    use super::engine::SaveAnswer;
+    const WIDTH: f32 = 360.0;
+    let full = ui.max_rect();
+    let at = pos2(full.center().x - WIDTH / 2.0, full.top() + BAR_HEIGHT + 6.0);
+    let area = egui::Area::new(Id::unique("password-save")).order(egui::Order::Foreground).fixed_pos(at).show(ui.ctx(), |ui| {
+        egui::Frame::popup(ui.style()).fill(LAUNCHER_FILL).corner_radius(10).inner_margin(14).show(ui, |ui| {
+            ui.set_width(WIDTH - 28.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(if offer.update { "Обновить пароль?" } else { "Сохранить пароль?" }).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new("✕").frame(false)).on_hover_text("Не сейчас").clicked() {
+                        commands.push(Command::AnswerSavePassword(offer.id, SaveAnswer::Dismiss));
+                    }
+                });
+            });
+            ui.label(permissions::display(&offer.origin));
+            let name = if offer.username.is_empty() { "без имени" } else { offer.username.as_str() };
+            ui.label(RichText::new(format!("{name} · ••••••••")).weak());
+            ui.add_space(6.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let text = if offer.update { "Обновить" } else { "Сохранить" };
+                if ui.add(egui::Button::new(RichText::new(text).strong()).min_size(vec2(96.0, 26.0))).clicked() {
+                    commands.push(Command::AnswerSavePassword(offer.id, SaveAnswer::Save));
+                }
+                if !offer.update && ui.add(egui::Button::new("Никогда для этого сайта").min_size(vec2(96.0, 26.0))).clicked() {
+                    commands.push(Command::AnswerSavePassword(offer.id, SaveAnswer::Never));
+                }
+            });
+        });
+    });
+    area.response.rect
+}
+
+/// Значок входа в подсказках и панели: первая буква имени (или сайта) в кружке.
+fn login_badge(ui: &egui::Ui, center: Pos2, key: &PasswordKey) {
+    let source = if key.username.is_empty() { permissions::display(&key.origin) } else { key.username.as_str() };
+    let letter = source.chars().next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
+    ui.painter().circle_filled(center, 12.0, Color32::from_rgb(20, 126, 158));
+    ui.painter().text(center, Align2::CENTER_CENTER, letter, FontId::proportional(12.5), Color32::WHITE);
 }
 
 /// Строка загрузки: имя, состояние, полоса хода; щелчок по готовой — открыть файл.
@@ -2459,6 +3214,20 @@ fn single_line(text: &str, width: f32, color: Color32) -> LayoutJob {
     job
 }
 
+/// Динамик с двумя волнами: на вкладке играет звук.
+fn paint_speaker(ui: &egui::Ui, c: Pos2, scale: f32, color: Color32) {
+    let painter = ui.painter();
+    let at = |x: f32, y: f32| c + vec2(x, y) * scale;
+    painter.rect_filled(Rect::from_min_max(at(-6.0, -1.8), at(-3.4, 1.8)), 0.5, color);
+    painter.add(Shape::convex_polygon(vec![at(-3.6, -1.8), at(-0.6, -4.6), at(-0.6, 4.6), at(-3.6, 1.8)], color, Stroke::NONE));
+    for radius in [2.6, 5.2] {
+        let points = (0..=8)
+            .map(|step| at(-0.2, 0.0) + radius * scale * Vec2::angled(emath::lerp(-0.9..=0.9, step as f32 / 8.0)))
+            .collect();
+        painter.add(Shape::line(points, Stroke::new(1.2 * scale, color)));
+    }
+}
+
 fn paint_cross(ui: &egui::Ui, center: egui::Pos2, half: f32, stroke: Stroke) {
     let painter = ui.painter();
     painter.line_segment([center + vec2(-half, -half), center + vec2(half, half)], stroke);
@@ -2482,6 +3251,20 @@ pub fn install_font_fallback(ctx: &egui::Context) {
 }
 
 /// Панель новой вкладки: что введено и какая подсказка выбрана.
+/// Строка поиска по странице.
+#[derive(Default)]
+struct FindBar {
+    query: String,
+    /// Текущее совпадение (с 1) и сколько всего; `None` — ещё не искали.
+    result: Option<(i32, i32)>,
+    /// Взять клавиатуру и выделить текст (Ctrl+F).
+    focus: bool,
+    select_all: bool,
+    /// Клавиатура ушла странице.
+    release: bool,
+    focused: bool,
+}
+
 #[derive(Default)]
 struct Launcher {
     query: String,
@@ -2562,6 +3345,11 @@ enum Icon {
     Shield,
     Gear,
     Download,
+    Up,
+    Down,
+    Lock,
+    Unlock,
+    Info,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2569,6 +3357,39 @@ enum Panel {
     Archive,
     Downloads,
     Settings,
+    Passwords,
+}
+
+/// «Сохранить пароль?» — что показать (сам пароль остаётся в `Shell`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SaveOffer {
+    pub id: u64,
+    pub origin: String,
+    pub username: String,
+    pub update: bool,
+}
+
+/// Подсказка входов под полем страницы: поле — доли области страницы.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FillMenu {
+    pub tab: TabId,
+    pub origin: String,
+    pub field: Rect,
+    pub items: Vec<PasswordKey>,
+}
+
+/// Сохранённый вход в панели; пароль — только если показан (после проверки Windows).
+#[derive(Clone, PartialEq)]
+pub struct PasswordEntry {
+    pub key: PasswordKey,
+    pub revealed: Option<String>,
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub struct PasswordsView {
+    pub entries: Vec<PasswordEntry>,
+    /// Сайты, где сохранять не предлагаем.
+    pub never: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2659,6 +3480,10 @@ fn paint_icon(ui: &egui::Ui, c: Pos2, icon: Icon, color: Color32) {
             line(vec2(-6.0 * x, 0.0), vec2(-1.0 * x, 5.0));
         }
         Icon::Stop => paint_cross(ui, c, 5.0, stroke),
+        Icon::Up | Icon::Down => {
+            let y = if matches!(icon, Icon::Up) { 1.0 } else { -1.0 };
+            painter.add(Shape::line(vec![c + vec2(-5.0, 2.5 * y), c + vec2(0.0, -2.5 * y), c + vec2(5.0, 2.5 * y)], stroke));
+        }
         Icon::Sidebar => {
             let frame = Rect::from_center_size(c, vec2(14.0, 11.0));
             let thin = Stroke::new(1.3, color);
@@ -2723,6 +3548,25 @@ fn paint_icon(ui: &egui::Ui, c: Pos2, icon: Icon, color: Color32) {
                 let along = Vec2::angled(tooth as f32 * TAU / 8.0);
                 painter.line_segment([c + along * 4.6, c + along * 7.0], Stroke::new(2.2, color));
             }
+        }
+        Icon::Lock | Icon::Unlock => {
+            // Корпус и дужка; у открытого дужка поднята, левая ножка выходит из корпуса.
+            let thin = Stroke::new(1.4, color);
+            let body = Rect::from_center_size(c + vec2(0.0, 2.5), vec2(10.0, 7.5));
+            painter.rect_stroke(body, 1.5, thin, egui::StrokeKind::Middle);
+            let open = matches!(icon, Icon::Unlock);
+            let top = c + vec2(0.0, if open { -5.5 } else { -3.0 });
+            let points: Vec<Pos2> = (0..=12).map(|step| top + 3.0 * Vec2::angled(TAU / 2.0 + step as f32 / 12.0 * TAU / 2.0)).collect();
+            painter.add(Shape::line(points, thin));
+            painter.line_segment([top + vec2(3.0, 0.0), pos2(top.x + 3.0, body.top())], thin);
+            if !open {
+                painter.line_segment([top + vec2(-3.0, 0.0), pos2(top.x - 3.0, body.top())], thin);
+            }
+        }
+        Icon::Info => {
+            painter.circle_stroke(c, 6.0, Stroke::new(1.3, color));
+            painter.circle_filled(c + vec2(0.0, -2.8), 0.9, color);
+            painter.line_segment([c + vec2(0.0, -0.8), c + vec2(0.0, 3.5)], Stroke::new(1.4, color));
         }
         Icon::Search => {
             let lens = c + vec2(-1.5, -1.5);
@@ -2809,22 +3653,31 @@ fn loading_mark(ui: &egui::Ui, rect: Rect) {
 
 #[cfg(test)]
 mod tests {
-    use super::{History, Tuning, grid_index, resolve_input, suggestions};
+    use super::{DropLine, History, Tuning, favorite_drop, resolve_input, suggestions};
     use crate::shared::engine::{Command, PageState, TabInfo, TabsView};
 
     #[test]
-    fn grid_drop_index() {
-        use egui::{Rect, pos2, vec2};
-        // Два ряда по три плитки 10×10 с шагом 20, во втором — одна.
-        let tiles: Vec<Rect> = (0..4)
-            .map(|i| Rect::from_min_size(pos2((i % 3) as f32 * 20.0, (i / 3) as f32 * 20.0), vec2(10.0, 10.0)))
-            .collect();
-        assert_eq!(grid_index(&tiles, pos2(-5.0, 5.0)), 0, "before first");
-        assert_eq!(grid_index(&tiles, pos2(26.0, 5.0)), 2, "past middle tile");
-        assert_eq!(grid_index(&tiles, pos2(99.0, 15.0)), 3, "end of first row, in the gap");
-        assert_eq!(grid_index(&tiles, pos2(1.0, 25.0)), 3, "before last tile");
-        assert_eq!(grid_index(&tiles, pos2(30.0, 40.0)), 4, "after all");
-        assert_eq!(grid_index(&[], pos2(0.0, 0.0)), 0);
+    fn favorite_drops() {
+        use egui::{Rangef, Rect, pos2, vec2};
+        // Ряды 2+1, плитки 40×40, ряды с шагом 50: [1, 2] на y 0..40, [3] на 50..90.
+        let tile = |x: f32, y: f32| Rect::from_min_size(pos2(x, y), vec2(40.0, 40.0));
+        let tiles = vec![vec![(1, tile(0.0, 0.0)), (2, tile(50.0, 0.0))], vec![(3, tile(0.0, 50.0))]];
+        let width = Rangef::new(0.0, 90.0);
+        let drop = |id, x, y| favorite_drop(&tiles, id, pos2(x, y), width, 100.0).0;
+        assert_eq!(drop(9, 45.0, 20.0), [vec![1, 9, 2], vec![3]], "between tiles: into the row");
+        assert_eq!(drop(9, 60.0, 70.0), [vec![1, 2], vec![3, 9]], "after the lone tile");
+        assert_eq!(drop(9, 20.0, 2.0), [vec![9], vec![1, 2], vec![3]], "top edge: new row above");
+        assert_eq!(drop(9, 20.0, 45.0), [vec![1, 2], vec![9], vec![3]], "gap between rows: new row");
+        assert_eq!(drop(9, 20.0, 95.0), [vec![1, 2], vec![3], vec![9]], "below all: new last row");
+        assert_eq!(drop(3, 20.0, 2.0), [vec![3], vec![1, 2]], "own tile up: 1+2");
+        assert_eq!(drop(1, 60.0, 70.0), [vec![2], vec![3, 1]], "own tile down: 1+2");
+        assert_eq!(drop(2, 70.0, 20.0), [vec![1, 2], vec![3]], "own place: no change");
+        let full = vec![vec![(1, tile(0.0, 0.0)), (2, tile(30.0, 0.0)), (4, tile(60.0, 0.0))]];
+        let rows = favorite_drop(&full, 9, pos2(35.0, 25.0), width, 50.0).0;
+        assert_eq!(rows, [vec![1, 2, 4], vec![9]], "full row: new row below");
+        let (rows, line) = favorite_drop(&[], 9, pos2(10.0, 10.0), width, 52.0);
+        assert_eq!(rows, [vec![9]]);
+        assert!(matches!(line, DropLine::Across(..)));
     }
 
     #[test]
@@ -2834,8 +3687,12 @@ mod tests {
             page: PageState { url: url.into(), title: title.into(), ..Default::default() },
             pinned: false,
             favorite: false,
+            row_start: false,
+            away: false,
+            sound: false,
             sleeping: false,
             used: 0,
+            private: false,
         };
         let view = TabsView {
             tabs: vec![tab(1, "https://example.com/", "Example Domain"), tab(2, "https://rust-lang.org/", "Rust")],

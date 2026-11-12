@@ -35,6 +35,9 @@ pub struct Download {
     /// Начало, секунды Unix.
     #[serde(default)]
     pub at: u64,
+    /// Из инкогнито: в списке до выхода из него, на диск не пишется (файл остаётся).
+    #[serde(skip)]
+    pub private: bool,
 }
 
 impl Download {
@@ -105,6 +108,16 @@ impl List {
 
     pub fn active(&self) -> impl Iterator<Item = &Download> {
         self.items.iter().filter(|item| item.state == State::Active)
+    }
+
+    /// Что пишется на диск: без загрузок инкогнито.
+    pub fn saved(&self) -> Self {
+        Self { items: self.items.iter().filter(|item| !item.private).cloned().collect() }
+    }
+
+    /// Инкогнито кончилось: его загрузки — из списка.
+    pub fn forget_private(&mut self) {
+        self.items.retain(|item| !item.private);
     }
 
     /// После перезапуска незаконченные — прерваны: Chromium их не продолжит.
@@ -197,6 +210,7 @@ mod tests {
             speed: 0,
             state,
             at: 7,
+            private: false,
         };
         let mut list = List::default();
         list.update(item(1, State::Active, 0));

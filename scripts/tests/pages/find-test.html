@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>find test</title>
+<style>body{font:14px sans-serif;margin:16px;background:#fff;color:#222}</style>
+<h1>Поиск по странице</h1>
+<p id="one">Единственное слово: zebra.</p>
+<div id="big"></div>
+<script>
+// ?n=<paragraphs>: each holds "42" twice — 2n matches, a heavy page for timing.
+const n = +(new URLSearchParams(location.search).get("n") || 2000);
+const parts = [];
+for (let i = 0; i < n; i++) parts.push(`<p>Абзац ${i + 100000}: число 42 и ещё раз 42, остальной текст для объёма страницы.</p>`);
+document.getElementById("big").innerHTML = parts.join("");
+</script>

@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>private test</title>
+<style>body{margin:0;font:16px sans-serif} a{display:block;height:300px;font-size:40px;background:#dde}</style>
+<a href="private-test.html?private">ссылка для инкогнито</a>
+<script>
+// Title = what this storage already had: "cookie <value> · ls <value>". ?set=<v> and ?private store v.
+const q = location.search.slice(1);
+const cookie = (document.cookie.match(/who=(\w+)/) || [, "none"])[1];
+document.title = `cookie ${cookie} · ls ${localStorage.getItem("who") || "none"}`;
+const value = q.startsWith("set=") ? q.slice(4) : q === "private" ? "private" : "";
+if (value) { document.cookie = `who=${value}; max-age=3600`; localStorage.setItem("who", value); }
+</script>
