@@ -537,6 +537,20 @@ mod tests {
         assert!(!valid_version(""));
     }
 
+    /// Выпуск 1.0.0 с GitLab: `pilot-sign` и Pilot читают подпись одинаково, ключ — тот.
+    #[test]
+    fn published_release_verifies() {
+        let manifest: Manifest = serde_json::from_str(
+            r#"{"file": "Pilot-1.0.0-setup.exe",
+                "sha256": "a40c8baf4b1dbdca0cdeeafe89eaa56d52345f73ae198f139bf24d684aca94ba",
+                "signature": "ebefe0d573bf171c1c1dceb437476954bce62a1002292652974f6742d34939b90b13388e2aff273562b6f599eafbf7ee47dc629578a85e36dcefedd46cf21406",
+                "size": 152237897, "version": "1.0.0"}"#,
+        )
+        .unwrap();
+        assert!(verify_with(&manifest, PUBLIC_KEY));
+        assert!(!verify_with(&Manifest { version: "1.0.1".into(), ..manifest }, PUBLIC_KEY));
+    }
+
     #[test]
     fn signature_binds_every_field() {
         let key = SigningKey::from_bytes(&[7u8; 32]);
