@@ -172,6 +172,7 @@ mod tests {
             sleeping: true,
             used,
             private: false,
+            space: 0,
         }
     }
 

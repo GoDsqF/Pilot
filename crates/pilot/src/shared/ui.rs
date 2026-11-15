@@ -1,6 +1,6 @@
 //! Интерфейс на egui: сайдбар с адресной строкой и вкладками. С CEF говорит только через `Command`.
 
-use super::engine::{ClearData, Command, EditAction, FAVORITE_ROW, PageMenu, PageState, Section, TabId, TabInfo, TabsView};
+use super::engine::{ClearData, Command, EditAction, FAVORITE_ROW, PageMenu, PageState, Section, Space, SpaceId, TabId, TabInfo, TabsView};
 use super::history::{self, History};
 use super::passwords::Key as PasswordKey;
 use super::tidy::{self, Archive, Archived};
@@ -8,7 +8,7 @@ use super::downloads::{self, State as DownloadState};
 use super::permissions::{self, Ask, State as PermissionState};
 use super::site::Security;
 use super::settings::{self, Search, Settings, Theme};
-use super::{default_browser, keys, platform};
+use super::{default_browser, keys, platform, update};
 use egui::text::{CCursorRange, LayoutJob, TextWrapping};
 use egui::{
     Align2, Color32, Modifiers, Pos2, Popup, RectAlign, RichText, ColorImage, Event, FontData, FontId, FontInsert, Id, Key, Rect,
@@ -26,11 +26,55 @@ const NORMAL_BACKGROUND: Color32 = Color32::from_rgb(30, 30, 34);
 const PRIVATE_BACKGROUND: Color32 = Color32::from_rgb(40, 30, 56);
 const PRIVATE_ACCENT: Color32 = Color32::from_rgb(132, 98, 210);
 static PRIVATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Фон текущего пространства (`space_background`), RGB.
+static SPACE_BACKGROUND: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(pack(NORMAL_BACKGROUND));
 
-/// Фон окна: в инкогнито свой.
-pub fn background() -> Color32 {
-    if PRIVATE.load(std::sync::atomic::Ordering::Relaxed) { PRIVATE_BACKGROUND } else { NORMAL_BACKGROUND }
+const fn pack(color: Color32) -> u32 {
+    u32::from_le_bytes([color.r(), color.g(), color.b(), 255])
 }
+
+/// Фон окна: в инкогнито свой, в пространстве — с оттенком его цвета.
+pub fn background() -> Color32 {
+    if PRIVATE.load(std::sync::atomic::Ordering::Relaxed) {
+        return PRIVATE_BACKGROUND;
+    }
+    let [r, g, b, _] = SPACE_BACKGROUND.load(std::sync::atomic::Ordering::Relaxed).to_le_bytes();
+    Color32::from_rgb(r, g, b)
+}
+
+/// Цвета пространств, как темы в Arc; 0 — без цвета (обычный фон).
+pub const SPACE_COLORS: [Color32; 9] = [
+    Color32::from_gray(150),
+    Color32::from_rgb(86, 146, 240),
+    Color32::from_rgb(78, 190, 124),
+    Color32::from_rgb(232, 184, 72),
+    Color32::from_rgb(240, 134, 74),
+    Color32::from_rgb(234, 92, 104),
+    Color32::from_rgb(226, 104, 182),
+    Color32::from_rgb(152, 112, 232),
+    Color32::from_rgb(62, 186, 198),
+];
+
+fn space_color(color: u8) -> Color32 {
+    SPACE_COLORS[color as usize % SPACE_COLORS.len()]
+}
+
+/// Обычный фон с долей цвета пространства: окно узнаётся, страница не спорит с ним.
+fn space_background(color: u8) -> Color32 {
+    if color == 0 {
+        return NORMAL_BACKGROUND;
+    }
+    let tint = space_color(color);
+    let mix = |from: u8, to: u8| (f32::from(from) + (f32::from(to) - f32::from(from)) * 0.12).round() as u8;
+    Color32::from_rgb(mix(NORMAL_BACKGROUND.r(), tint.r()), mix(NORMAL_BACKGROUND.g(), tint.g()), mix(NORMAL_BACKGROUND.b(), tint.b()))
+}
+
+/// Переход между пространствами: список вкладок въезжает сбоку.
+const SPACE_SWITCH_SECONDS: f64 = 0.2;
+const SPACE_SLIDE: f32 = 24.0;
+const SPACE_HEADER_HEIGHT: f32 = 26.0;
+/// Значок пространства внизу сайдбара: ширина места под него.
+const SPACE_DOT_WIDTH: f32 = 18.0;
 
 const DISABLED: Color32 = Color32::from_gray(80);
 const TAB_ACTIVE: Color32 = Color32::from_gray(56);
@@ -160,6 +204,15 @@ pub struct Sidebar {
     /// Тянут за край: ширина до начала, страница пока разложена под неё.
     width_drag: Option<f32>,
     width_changed: bool,
+    /// Пространства из последнего `TabsView` и текущее.
+    spaces: Vec<Space>,
+    space: SpaceId,
+    /// Переход между пространствами: когда начался и с какой стороны въезжает список (±1).
+    space_switch: Option<(f64, f32)>,
+    /// Имя пространства правится в заголовке списка; `true` — полю ещё дать фокус.
+    renaming: Option<(SpaceId, String, bool)>,
+    /// «Удалить пространство» ждёт второго нажатия: какое и с какого времени.
+    space_delete: Option<(SpaceId, f64)>,
 }
 
 /// Параметры анимации сайдбара; с `--pilot-dev` крутятся на лету.
@@ -861,6 +914,11 @@ impl Sidebar {
         self.peek_hover = false;
     }
 
+    /// Сразу после создания: имя — в поле над вкладками.
+    pub fn rename_space(&mut self, id: SpaceId, name: &str) {
+        self.renaming = Some((id, name.to_owned(), true));
+    }
+
     pub fn set_private(&mut self, private: bool) {
         PRIVATE.store(private, std::sync::atomic::Ordering::Relaxed);
     }
@@ -893,7 +951,11 @@ impl Sidebar {
 
     /// Клавиатура у интерфейса: адресная строка или панель новой вкладки.
     pub fn is_editing(&self) -> bool {
-        self.editing || self.launcher.is_some() || self.panel.is_some() || self.find.as_ref().is_some_and(|bar| bar.focused)
+        self.editing
+            || self.renaming.is_some()
+            || self.launcher.is_some()
+            || self.panel.is_some()
+            || self.find.as_ref().is_some_and(|bar| bar.focused)
     }
 
     pub fn set_icon(&mut self, ctx: &egui::Context, tab: TabId, image: Option<ColorImage>) {
@@ -936,6 +998,16 @@ impl Sidebar {
             });
         });
         self.icons.retain(|id, _| view.tabs.iter().any(|tab| tab.id == *id));
+        if !self.spaces.is_empty() && self.space != view.space {
+            let index = |id: SpaceId| view.spaces.iter().position(|space| space.id == id);
+            let from_left = matches!((index(self.space), index(view.space)), (Some(old), Some(new)) if new < old);
+            self.space_switch = Some((ui.input(|input| input.time), if from_left { -1.0 } else { 1.0 }));
+            self.space_delete = None;
+        }
+        self.spaces.clone_from(&view.spaces);
+        self.space = view.space;
+        let color = view.current_space().map_or(0, |space| space.color);
+        SPACE_BACKGROUND.store(pack(space_background(color)), std::sync::atomic::Ordering::Relaxed);
         self.archive_count = archive.tabs.len();
         self.downloads_progress = downloads_progress(downloads);
         let geometry = self.layout(ui, view, empty_hint, page_layers, commands);
@@ -1140,7 +1212,7 @@ impl Sidebar {
         if let Some(rect) = self.visible.filter(|_| !resizing && !self.is_moving(now)) {
             self.width_grip(ui, rect, full);
         }
-        if empty_hint && view.tabs.is_empty() {
+        if empty_hint && view.active.is_none() {
             ui.painter().text(
                 page.center(),
                 Align2::CENTER_CENTER,
@@ -1334,7 +1406,12 @@ impl Sidebar {
             ui.colored_label(Color32::LIGHT_RED, format!("Не загрузилось: {error}"));
             ui.add_space(8.0);
         }
-        let tabs_height = ui.available_height() - TAB_HEIGHT - 4.0 - if self.dev { DEV_PANEL_HEIGHT } else { 0.0 };
+        let ready = match update::status() {
+            update::Status::Ready(version) => Some(version),
+            _ => None,
+        };
+        let update_height = if ready.is_some() { TAB_HEIGHT + 4.0 } else { 0.0 };
+        let tabs_height = ui.available_height() - TAB_HEIGHT - 4.0 - update_height - if self.dev { DEV_PANEL_HEIGHT } else { 0.0 };
         ScrollArea::vertical()
             .auto_shrink(false)
             // Пустое место под вкладками тащит окно, а не прокрутку.
@@ -1342,10 +1419,18 @@ impl Sidebar {
             .max_height(tabs_height.max(0.0))
             .show(ui, |ui| self.tab_list(ui, view, commands));
         ui.add_space(4.0);
+        if let Some(version) = ready {
+            if update_button(ui, &version) {
+                commands.push(Command::InstallUpdate);
+            }
+            ui.add_space(4.0);
+        }
         let (archive, downloads, settings) = ui
             .horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                let archive = archive_row(ui, self.panel == Some(Panel::Archive), self.archive_count, ui.available_width() - 2.0 * (TAB_HEIGHT + 4.0));
+                let archive = archive_button(ui, self.panel == Some(Panel::Archive), self.archive_count);
+                let strip = ui.available_width() - 2.0 * (TAB_HEIGHT + 4.0);
+                self.space_strip(ui, strip.max(0.0), commands);
                 let downloads = downloads_button(ui, self.panel == Some(Panel::Downloads), self.downloads_progress);
                 (archive, downloads, settings_button(ui, self.panel == Some(Panel::Settings)))
             })
@@ -2092,10 +2177,14 @@ impl Sidebar {
                     }
                 }
 
+                update_section(ui, &mut next, commands);
+
                 section(ui, "Приватность");
                 ui.checkbox(&mut next.block_third_party_cookies, "Блокировать сторонние cookies");
                 note(ui, "Сайты не узнают вас на других сайтах. Редко ломает вход через чужие окна.");
                 ui.checkbox(&mut next.do_not_track, "Просить сайты не отслеживать (Do Not Track)");
+                ui.checkbox(&mut next.hide_ip, "Скрывать IP-адрес в звонках (WebRTC)");
+                note(ui, "Сайт не узнает адрес компьютера в обход прокси или VPN. Звонки идут через прокси, без него — запасным путём; если на сайте пропала связь, выключите.");
                 ui.add_space(6.0);
                 if ui.button("Экспортировать cookies…").clicked() {
                     commands.push(Command::ExportCookies(None));
@@ -2237,35 +2326,61 @@ impl Sidebar {
             tiles
         };
         let favorites_end = ui.cursor().top();
-        let pinned: Vec<Rect> = view
-            .tabs
-            .iter()
-            .filter(|tab| tab.pinned && !tab.favorite)
-            .map(|tab| self.tab_row(ui, tab, view.active == Some(tab.id), commands))
-            .collect();
-        if pinned.is_empty() && dragging {
-            drop_zone(ui, TAB_HEIGHT, "Сюда — закрепить");
-        }
-        let divider = (!pinned.is_empty() || dragging).then(|| {
-            ui.add_space(4.0);
-            let y = ui.cursor().top();
-            let x = ui.max_rect().x_range();
-            ui.painter()
-                .hline(x.shrink(4.0), y, Stroke::new(1.0, Color32::from_gray(52)));
-            ui.add_space(6.0);
-            y
-        });
-        // Новые вкладки встают сверху обычных — кнопка там же.
-        if new_tab_row(ui, self.launcher.is_some()) {
-            commands.push(Command::NewTab);
-        }
-        ui.add_space(4.0);
-        let rows: Vec<Rect> = view
-            .tabs
-            .iter()
-            .filter(|tab| !tab.pinned)
-            .map(|tab| self.tab_row(ui, tab, view.active == Some(tab.id), commands))
-            .collect();
+        // Избранное общее; ниже — вкладки пространства, при смене пространства они въезжают сбоку.
+        let (shift, alpha) = match self.space_switch {
+            Some((start, side)) => {
+                let progress = ((ui.input(|input| input.time) - start) / SPACE_SWITCH_SECONDS).clamp(0.0, 1.0) as f32;
+                if progress >= 1.0 {
+                    self.space_switch = None;
+                }
+                ui.ctx().request_repaint();
+                let eased = emath::easing::cubic_out(progress);
+                (side * SPACE_SLIDE * (1.0 - eased), eased)
+            }
+            None => (0.0, 1.0),
+        };
+        let area = ui.available_rect_before_wrap().translate(vec2(shift, 0.0));
+        let (pinned, divider, rows) = ui
+            .scope_builder(UiBuilder::new().max_rect(area).layout(*ui.layout()), |ui| {
+                ui.multiply_opacity(alpha);
+                if view.spaces.len() > 1 && !self.is_private() {
+                    if let Some(space) = view.current_space().cloned() {
+                        self.space_header(ui, &space, commands);
+                        ui.add_space(2.0);
+                    }
+                }
+                let pinned: Vec<Rect> = view
+                    .tabs
+                    .iter()
+                    .filter(|tab| tab.pinned && !tab.favorite && view.shows(tab))
+                    .map(|tab| self.tab_row(ui, tab, view.active == Some(tab.id), commands))
+                    .collect();
+                if pinned.is_empty() && dragging {
+                    drop_zone(ui, TAB_HEIGHT, "Сюда — закрепить");
+                }
+                let divider = (!pinned.is_empty() || dragging).then(|| {
+                    ui.add_space(4.0);
+                    let y = ui.cursor().top();
+                    let x = ui.max_rect().x_range();
+                    ui.painter()
+                        .hline(x.shrink(4.0), y, Stroke::new(1.0, Color32::from_gray(52)));
+                    ui.add_space(6.0);
+                    y
+                });
+                // Новые вкладки встают сверху обычных — кнопка там же.
+                if new_tab_row(ui, self.launcher.is_some()) {
+                    commands.push(Command::NewTab);
+                }
+                ui.add_space(4.0);
+                let rows: Vec<Rect> = view
+                    .tabs
+                    .iter()
+                    .filter(|tab| !tab.pinned && view.shows(tab))
+                    .map(|tab| self.tab_row(ui, tab, view.active == Some(tab.id), commands))
+                    .collect();
+                (pinned, divider, rows)
+            })
+            .inner;
         if let Some(divider) = divider {
             self.drop_target(ui, &tiles, favorites_end, &pinned, divider, &rows, commands);
         }
@@ -2343,7 +2458,7 @@ impl Sidebar {
         }
 
         let response = if self.drag.is_none() { response.on_hover_text(tab_title(&tab.page)) } else { response };
-        tab_menu(&response, tab, commands);
+        tab_menu(&response, tab, &[], commands);
         // Колесо по открытой избранной — выгрузить на её адрес, по выгруженной — убрать из избранного.
         if response.middle_clicked() && !tab.sleeping {
             commands.push(Command::Close(Some(tab.id)));
@@ -2456,7 +2571,8 @@ impl Sidebar {
             }
             close |= button.clicked();
         }
-        tab_menu(&response, tab, commands);
+        let spaces = if tab.private { &[][..] } else { &self.spaces[..] };
+        tab_menu(&response, tab, spaces, commands);
         if middle && tab.pinned && tab.sleeping {
             commands.push(Command::Place(tab.id, Section::Normal));
         } else if close {
@@ -2466,9 +2582,153 @@ impl Sidebar {
         }
         rect
     }
+
+    /// Имя текущего пространства над его вкладками; щелчок — меню пространства.
+    fn space_header(&mut self, ui: &mut egui::Ui, space: &Space, commands: &mut Vec<Command>) {
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), SPACE_HEADER_HEIGHT), Sense::click());
+        if response.hovered() && self.renaming.is_none() {
+            ui.painter().rect_filled(rect, 8.0, TAB_HOVERED);
+        }
+        let dot = pos2(rect.left() + 10.0 + ICON_SIZE / 2.0, rect.center().y);
+        ui.painter().circle_filled(dot, 4.5, space_color(space.color));
+        let text_left = dot.x + ICON_SIZE / 2.0 + 10.0;
+        if let Some((_, name, focus)) = self.renaming.as_mut().filter(|(id, ..)| *id == space.id) {
+            let field = Rect::from_min_max(pos2(text_left - 6.0, rect.top() + 2.0), pos2(rect.right() - 4.0, rect.bottom() - 2.0));
+            let id = Id::unique(("space-name", space.id));
+            let output = ui
+                .scope_builder(UiBuilder::new().max_rect(field), |ui| {
+                    TextEdit::singleline(name)
+                        .id(id)
+                        .font(FontId::proportional(13.0))
+                        .desired_width(field.width())
+                        .margin(egui::Margin::symmetric(5, 2))
+                        .show(ui)
+                })
+                .inner;
+            if std::mem::take(focus) {
+                output.response.request_focus();
+                let mut state = output.state.clone();
+                state.cursor.set_char_range(Some(CCursorRange::select_all(&output.galley)));
+                state.store(ui.ctx(), id);
+            }
+            let cancel = ui.input(|input| input.key_pressed(Key::Escape));
+            if cancel || output.response.lost_focus() {
+                let name = name.trim().to_owned();
+                if !cancel && !name.is_empty() && name != space.name {
+                    commands.push(Command::RenameSpace(space.id, name));
+                }
+                self.renaming = None;
+                commands.push(Command::FocusPage);
+            }
+            return;
+        }
+        let color = ui.visuals().weak_text_color();
+        let galley = ui.painter().layout_job(single_line(&space.name, rect.right() - 10.0 - text_left, color));
+        ui.painter().galley(pos2(text_left, rect.center().y - galley.size().y / 2.0), galley, color);
+        // Закрывается щелчком мимо: удаление ждёт второго нажатия, цвет виден сразу.
+        Popup::menu(&response)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .width(MENU_WIDTH)
+            .show(|ui| self.space_menu(ui, space, commands));
+    }
+
+    /// Внизу сайдбара: точка на пространство (текущее крупнее), «+» — новое. Alt+1…9 — по номеру.
+    fn space_strip(&mut self, ui: &mut egui::Ui, width: f32, commands: &mut Vec<Command>) {
+        let (strip, _) = ui.allocate_exact_size(vec2(width, TAB_HEIGHT), Sense::hover());
+        if self.is_private() {
+            return;
+        }
+        let spaces = if self.spaces.len() > 1 { self.spaces.clone() } else { Vec::new() };
+        let plus = TAB_HEIGHT - 8.0;
+        let step = SPACE_DOT_WIDTH.min((width - plus) / spaces.len().max(1) as f32);
+        let total = step * spaces.len() as f32 + plus;
+        let mut x = strip.center().x - total / 2.0;
+        for (index, space) in spaces.iter().enumerate() {
+            let rect = Rect::from_min_size(pos2(x, strip.top()), vec2(step, TAB_HEIGHT));
+            x += step;
+            let response = ui.interact(rect, Id::unique(("space-dot", space.id)), Sense::click());
+            let current = space.id == self.space;
+            let radius = if current { 5.0 } else if response.hovered() { 4.0 } else { 3.0 };
+            let color = space_color(space.color);
+            ui.painter().circle_filled(rect.center(), radius, if current || response.hovered() { color } else { color.gamma_multiply(0.7) });
+            if current {
+                ui.painter().circle_stroke(rect.center(), radius + 2.5, Stroke::new(1.0, color.gamma_multiply(0.6)));
+            }
+            let key = match index {
+                0..8 => format!(" · Alt+{}", index + 1),
+                _ if index + 1 == spaces.len() => " · Alt+9".to_owned(),
+                _ => String::new(),
+            };
+            let response = response.on_hover_text(format!("{}{key}", space.name));
+            if response.clicked() {
+                commands.push(Command::SelectSpace(space.id));
+            }
+            Popup::context_menu(&response)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .width(MENU_WIDTH)
+                .show(|ui| self.space_menu(ui, space, commands));
+        }
+        let rect = Rect::from_min_size(pos2(x + 4.0, strip.center().y - plus / 2.0), Vec2::splat(plus));
+        let response = ui.interact(rect, Id::unique("new-space"), Sense::click());
+        if response.hovered() {
+            ui.painter().rect_filled(rect, 6.0, TAB_HOVERED);
+        }
+        let stroke = Stroke::new(1.3, ui.visuals().weak_text_color());
+        let c = rect.center();
+        ui.painter().line_segment([c - vec2(5.0, 0.0), c + vec2(5.0, 0.0)], stroke);
+        ui.painter().line_segment([c - vec2(0.0, 5.0), c + vec2(0.0, 5.0)], stroke);
+        if response.on_hover_text("Новое пространство").clicked() {
+            commands.push(Command::NewSpace);
+        }
+    }
+
+    /// Меню пространства: имя, цвет, удаление (второе нажатие; вкладки — в архив).
+    fn space_menu(&mut self, ui: &mut egui::Ui, space: &Space, commands: &mut Vec<Command>) {
+        if ui.button("Переименовать").clicked() {
+            if space.id != self.space {
+                commands.push(Command::SelectSpace(space.id));
+            }
+            self.renaming = Some((space.id, space.name.clone(), true));
+            ui.close();
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (index, &color) in SPACE_COLORS.iter().enumerate() {
+                let (rect, response) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                let chosen = usize::from(space.color) == index;
+                ui.painter().circle_filled(rect.center(), if response.hovered() { 7.0 } else { 6.0 }, color);
+                if chosen {
+                    ui.painter().circle_stroke(rect.center(), 8.5, Stroke::new(1.2, ui.visuals().strong_text_color()));
+                }
+                let name = if index == 0 { "Без цвета" } else { "" };
+                let response = if name.is_empty() { response } else { response.on_hover_text(name) };
+                if response.clicked() && !chosen {
+                    commands.push(Command::SetSpaceColor(space.id, index as u8));
+                }
+            }
+        });
+        ui.separator();
+        let now = ui.input(|input| input.time);
+        let armed = self.space_delete.is_some_and(|(id, since)| id == space.id && now - since < CONFIRM_SECONDS);
+        let label = if armed { "Точно удалить? Вкладки — в архив" } else { "Удалить пространство" };
+        let button = ui.add_enabled(self.spaces.len() > 1, egui::Button::new(RichText::new(label).color(if armed { WARNING } else { ui.visuals().text_color() })));
+        if button.clicked() {
+            if armed && self.space_delete.is_some_and(|(_, since)| now - since > CONFIRM_DELAY) {
+                self.space_delete = None;
+                commands.push(Command::DeleteSpace(space.id));
+                ui.close();
+            } else if !armed {
+                self.space_delete = Some((space.id, now));
+            }
+        }
+        if armed {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
 }
 
-fn tab_menu(response: &egui::Response, tab: &TabInfo, commands: &mut Vec<Command>) {
+/// `spaces` — куда можно перенести вкладку (пусто — пункта нет: избранное общее, инкогнито без пространств).
+fn tab_menu(response: &egui::Response, tab: &TabInfo, spaces: &[Space], commands: &mut Vec<Command>) {
     Popup::context_menu(response).width(MENU_WIDTH).show(|ui| {
         let mut item = |ui: &mut egui::Ui, label: &str, enabled: bool, command: Command| {
             if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
@@ -2504,7 +2764,26 @@ fn tab_menu(response: &egui::Response, tab: &TabInfo, commands: &mut Vec<Command
             item(ui, "Закрыть другие вкладки", true, Command::CloseOthers(tab.id));
             item(ui, "Закрыть вкладки ниже", true, Command::CloseBelow(tab.id));
         }
+        if spaces.len() > 1 {
+            ui.separator();
+            ui.menu_button("В пространство", |ui| {
+                for space in spaces.iter().filter(|space| space.id != tab.space) {
+                    if space_item(ui, space).clicked() {
+                        commands.push(Command::MoveToSpace(tab.id, space.id));
+                        ui.close();
+                    }
+                }
+            });
+        }
     });
+}
+
+/// Пункт меню с цветной точкой пространства.
+fn space_item(ui: &mut egui::Ui, space: &Space) -> egui::Response {
+    let response = ui.add(egui::Button::new(format!("      {}", space.name)).min_size(vec2(ui.available_width(), 0.0)));
+    let dot = pos2(response.rect.left() + 12.0, response.rect.center().y);
+    ui.painter().circle_filled(dot, 4.5, space_color(space.color));
+    response
 }
 
 fn dev_panel(ui: &mut egui::Ui, tuning: &mut Tuning) {
@@ -2772,6 +3051,42 @@ fn center_panel(ui: &mut egui::Ui, id: &str, add_body: impl FnOnce(&mut egui::Ui
             outside = backdrop.clicked() && !backdrop.interact_pointer_pos().is_some_and(|pos| panel.contains(pos));
         });
     outside
+}
+
+/// Настройки → «Обновления»: версия, что с обновлением, проверка вручную.
+fn update_section(ui: &mut egui::Ui, next: &mut Settings, commands: &mut Vec<Command>) {
+    use update::Status;
+    section(ui, "Обновления");
+    ui.label(format!("Pilot {}", update::version()));
+    let status = update::status();
+    if status == Status::Off {
+        note(ui, "Сборка разработчика: обновляется только Pilot, поставленный установщиком.");
+        return;
+    }
+    ui.checkbox(&mut next.auto_update, "Скачивать новые версии автоматически");
+    note(ui, "Проверка раз в несколько часов. Новая версия ставится при перезапуске Pilot.");
+    let line = match &status {
+        Status::Off | Status::Idle => String::new(),
+        Status::Checking => "Проверяем…".to_owned(),
+        Status::Latest => "У вас последняя версия.".to_owned(),
+        Status::Downloading(Some(part)) => format!("Скачиваем новую версию: {:.0} %", part * 100.0),
+        Status::Downloading(None) => "Скачиваем новую версию…".to_owned(),
+        Status::Ready(version) => format!("Версия {version} скачана и проверена."),
+        Status::Failed(error) => format!("Не вышло: {error}."),
+    };
+    if !line.is_empty() {
+        let color = if matches!(status, Status::Failed(_)) { WARNING } else { ui.visuals().text_color() };
+        ui.label(RichText::new(line).color(color));
+    }
+    ui.horizontal(|ui| {
+        if matches!(status, Status::Ready(_)) {
+            if ui.button("Перезапустить и обновить").clicked() {
+                commands.push(Command::InstallUpdate);
+            }
+        } else if ui.add_enabled(!matches!(status, Status::Checking | Status::Downloading(_)), egui::Button::new("Проверить обновления")).clicked() {
+            commands.push(Command::CheckUpdate);
+        }
+    });
 }
 
 fn section(ui: &mut egui::Ui, title: &str) {
@@ -3113,6 +3428,21 @@ fn downloads_button(ui: &mut egui::Ui, open: bool, progress: Option<f32>) -> boo
     response.on_hover_text("Загрузки").clicked()
 }
 
+/// Скачанное обновление: Pilot перезапустится новой версией.
+fn update_button(ui: &mut egui::Ui, version: &str) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), TAB_HEIGHT), Sense::click());
+    let accent = Color32::from_rgb(90, 160, 250);
+    let fill = if response.hovered() { accent.gamma_multiply(0.35) } else { accent.gamma_multiply(0.22) };
+    ui.painter().rect_filled(rect, 8.0, fill);
+    let icon = pos2(rect.left() + 18.0, rect.center().y);
+    paint_icon(ui, icon, Icon::Up, accent);
+    let text = ui.painter().layout_no_wrap("Обновить Pilot".to_owned(), FontId::proportional(13.0), ui.visuals().strong_text_color());
+    ui.painter().galley(pos2(icon.x + ICON_SIZE / 2.0 + 8.0, rect.center().y - text.size().y / 2.0), text, Color32::WHITE);
+    response
+        .on_hover_text(format!("Версия {version} скачана. Pilot перезапустится, вкладки останутся."))
+        .clicked()
+}
+
 /// Шестерёнка справа от архива: окно настроек.
 fn settings_button(ui: &mut egui::Ui, open: bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(TAB_HEIGHT), Sense::click());
@@ -3124,31 +3454,22 @@ fn settings_button(ui: &mut egui::Ui, open: bool) -> bool {
 }
 
 /// Кнопка архива внизу сайдбара: коробка и сколько в ней вкладок.
-fn archive_row(ui: &mut egui::Ui, open: bool, count: usize, width: f32) -> bool {
+fn archive_button(ui: &mut egui::Ui, open: bool, count: usize) -> bool {
+    let font = FontId::proportional(12.0);
+    let color = ui.visuals().weak_text_color();
+    let label = (count > 0).then(|| ui.painter().layout_no_wrap(count.to_string(), font, color));
+    let width = TAB_HEIGHT + label.as_ref().map_or(0.0, |galley| galley.size().x + 2.0);
     let (rect, response) = ui.allocate_exact_size(vec2(width, TAB_HEIGHT), Sense::click());
     if open || response.hovered() {
         ui.painter().rect_filled(rect, 8.0, TAB_HOVERED);
     }
-    let color = ui.visuals().weak_text_color();
-    let center = pos2(rect.left() + 10.0 + ICON_SIZE / 2.0, rect.center().y);
+    let center = pos2(rect.left() + TAB_HEIGHT / 2.0, rect.center().y);
     paint_icon(ui, center, Icon::Archive, color);
-    ui.painter().text(
-        pos2(center.x + ICON_SIZE / 2.0 + 10.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        "Архив",
-        FontId::proportional(14.0),
-        color,
-    );
-    if count > 0 {
-        ui.painter().text(
-            pos2(rect.right() - 10.0, rect.center().y),
-            Align2::RIGHT_CENTER,
-            count.to_string(),
-            FontId::proportional(12.5),
-            color,
-        );
+    if let Some(galley) = label {
+        let at = pos2(center.x + ICON_SIZE / 2.0 + 3.0, rect.center().y - galley.size().y / 2.0);
+        ui.painter().galley(at, galley, color);
     }
-    response.clicked()
+    response.on_hover_text("Архив").clicked()
 }
 
 /// Строка архива: значок сайта, заголовок, сайт и когда убрана.
@@ -3693,10 +4014,12 @@ mod tests {
             sleeping: false,
             used: 0,
             private: false,
+            space: 0,
         };
         let view = TabsView {
             tabs: vec![tab(1, "https://example.com/", "Example Domain"), tab(2, "https://rust-lang.org/", "Rust")],
             active: Some(1),
+            ..Default::default()
         };
         let mut history = History::default();
         history.visit("https://example.com/");

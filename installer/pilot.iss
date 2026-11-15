@@ -5,10 +5,14 @@
 ; Обновление — тот же установщик поверх: тот же AppId, папка и ярлыки прежние, файлы прошлой
 ; сборки убираются, в конце Pilot запускается снова (и при /SILENT). Запущенный Pilot установщик
 ; не закрывает — просит закрыть его самому.
+;
+; Автообновление (crates/pilot/src/shared/update.rs): Pilot закрывается сам и запускает
+; установщик с /SILENT /SUPPRESSMSGBOXES /PILOTUPDATE — тогда установщик ждёт, пока выйдут все
+; процессы Pilot. Пока идёт установка, есть мьютекс PilotSetup: Pilot тогда не запускается.
 
 #define AppName "Pilot"
 #ifndef AppVersion
-  #define AppVersion "0.0.1"
+  #define AppVersion "1.0.0"
 #endif
 #define Bundle "..\target\bundle-release"
 ; Значок установщика — тот же, что у pilot.exe.
@@ -40,6 +44,7 @@ UninstallDisplayIcon={app}\pilot.exe
 ; Запущенный Pilot проверяем сами (PrepareToInstall), Restart Manager его не трогает.
 CloseApplications=no
 RestartApplications=no
+SetupMutex=PilotSetup
 
 [Languages]
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
@@ -71,7 +76,8 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\pilot.exe"; Tasks: desktopico
 ; Pilot — в список браузеров Windows (сам выбор по умолчанию — в настройках Pilot); при удалении
 ; запись убирается. Что именно пишется — default_win.rs.
 Filename: "{app}\pilot.exe"; Parameters: "--pilot-register"; Flags: runhidden
-Filename: "{app}\pilot.exe"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall
+; --pilot-after-setup: Pilot дождётся конца установки (мьютекс PilotSetup ещё держится).
+Filename: "{app}\pilot.exe"; Parameters: "--pilot-after-setup"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall
 
 [UninstallRun]
 Filename: "{app}\pilot.exe"; Parameters: "--pilot-unregister"; RunOnceId: "PilotUnregister"; Flags: runhidden
@@ -111,10 +117,38 @@ begin
   end;
 end;
 
+function HasSwitch(Name: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), Name) = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+end;
+
 // Pilot запущен — просим закрыть его самому (вкладки он сохранит сам), не закрываем.
+// Автообновление (/PILOTUPDATE): Pilot уже закрывается сам — ждём до минуты.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Waited: Integer;
 begin
   Result := '';
+  if HasSwitch('/PILOTUPDATE') then
+  begin
+    Waited := 0;
+    while PilotRunning and (Waited < 60000) do
+    begin
+      Sleep(500);
+      Waited := Waited + 500;
+    end;
+    if PilotRunning then
+      Result := 'Pilot не закрылся — обновление отложено.';
+    Exit;
+  end;
   while PilotRunning do
     if SuppressibleMsgBox('Pilot сейчас открыт. Закройте браузер и нажмите «Повторить».',
       mbInformation, MB_RETRYCANCEL, IDCANCEL) = IDCANCEL then

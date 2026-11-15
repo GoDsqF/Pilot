@@ -31,6 +31,25 @@ pub struct SavedTab {
     /// Когда была активной в последний раз, по часам `Session::clock` (`tidy`).
     #[serde(default)]
     pub used: u64,
+    /// Номер пространства в `Session::spaces`; у избранного не важен (оно общее).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub space: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+/// Пространство, как в Arc: свои закреплённые и обычные вкладки, избранное — общее.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedSpace {
+    pub name: String,
+    /// Номер цвета (`ui::SPACE_COLORS`), 0 — без цвета.
+    #[serde(default)]
+    pub color: u8,
+    /// Активная вкладка пространства — номер в `Session::tabs`.
+    #[serde(default)]
+    pub active: Option<usize>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -51,6 +70,12 @@ pub struct Session {
     /// Сайт → когда на нём были в последний раз, по тем же часам.
     #[serde(default)]
     pub sites: HashMap<String, u64>,
+    /// Пусто — одно пространство по умолчанию (сессии до пространств).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spaces: Vec<SavedSpace>,
+    /// Текущее пространство, номер в `spaces`; `active` — вкладка в нём.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub space: usize,
 }
 
 impl Session {
@@ -63,6 +88,8 @@ impl Session {
             sidebar_width: None,
             clock: 0,
             sites: HashMap::new(),
+            spaces: Vec::new(),
+            space: 0,
         }
     }
 }
@@ -137,11 +164,20 @@ mod tests {
                     title: "A \"quoted\"\n".into(),
                     pin: Some(Pin { url: "https://a.io/".into(), title: "A".into(), favorite: false, row: false }),
                     used: 7,
+                    space: 0,
                 },
-                SavedTab { url: "https://b.io/".into(), title: String::new(), pin: None, used: 0 },
+                SavedTab { url: "https://b.io/".into(), title: String::new(), pin: None, used: 0, space: 1 },
             ],
             Some(1),
         );
+        let session = Session {
+            spaces: vec![
+                SavedSpace { name: "Работа".into(), color: 0, active: Some(0) },
+                SavedSpace { name: "Дом".into(), color: 3, active: Some(1) },
+            ],
+            space: 1,
+            ..session
+        };
         let mut store = temp_store("round");
         store.save(&session).unwrap();
         assert_eq!(temp_store_at(&store).load(), session);

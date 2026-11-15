@@ -18,6 +18,7 @@ pub mod history;
 pub mod import_win;
 pub mod keys;
 pub mod log;
+pub mod memstat;
 pub mod osr;
 pub mod passwords;
 pub mod permissions;
@@ -30,6 +31,7 @@ pub mod shield;
 pub mod site;
 pub mod tidy;
 pub mod ui;
+pub mod update;
 pub mod video;
 
 #[cfg(target_os = "macos")]
@@ -75,6 +77,20 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
     if switch("pilot-unregister") {
         return default_browser::unregister();
     }
+    // Идёт установка: файлы Pilot меняются. Запуск из самого установщика (в конце) ждёт её конца,
+    // остальные — нет: установщик сам запустит Pilot.
+    if switch("pilot-after-setup") {
+        update::set_after_setup();
+    }
+    if platform::setup_running() {
+        if !switch("pilot-after-setup") {
+            return;
+        }
+        let since = std::time::Instant::now();
+        while platform::setup_running() && since.elapsed() < std::time::Duration::from_secs(60) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
     // `--pilot-software`: как на машине без видеокарты (WARP, Chromium без GPU, кадры в памяти).
     let software = switch("pilot-software");
     // `--pilot-dev`: ползунки параметров анимации в сайдбаре.
@@ -86,6 +102,7 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
         .map(std::path::PathBuf::from)
         .unwrap_or_else(platform::data_dir);
     let log_file = log::start(&profile);
+    memstat::mark("start");
     let keyboard = osr::Keyboard::new();
 
     // Цикл событий создаём до CEF: насос сообщений шлёт в него события с момента initialize.
@@ -105,16 +122,36 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
     // Pilot с этим профилем уже открыт (ссылка из другой программы): этот запуск только отдаст
     // ему командную строку. Видеокарта для этого не нужна, а её выбор — две трети времени запуска.
     let second = platform::instance_running(&cef_root);
+    // Скачанное обновление ставим до запуска (не когда открывают ссылку: она бы потерялась).
+    if !second && cmd_line.has_arguments() != 1 && update::install_pending(&profile) {
+        log::open();
+        return;
+    }
     // Видеокарту выбираем до Chromium и отдаём ему её же: кадры страниц живут на ней.
-    let gpu = (!second).then(|| gpu::Gpu::new(software, None, &proxy));
+    let gpu_started = std::time::Instant::now();
+    let picked = (!second).then(|| gpu::Gpu::pick(software, None));
+    let gpu_time = gpu_started.elapsed();
+    memstat::mark("gpu picked");
     let mut switches = Vec::new();
-    if let Some(luid) = gpu.as_ref().and_then(|gpu| gpu.luid).filter(|_| !software) {
+    if let Some(luid) = picked.as_ref().and_then(|picked| picked.luid).filter(|_| !software) {
         switches.push(("use-adapter-luid".to_owned(), Some(luid.switch_value())));
     }
+    // Устройство видеокарты — в своём потоке, пока запускается Chromium: на запуске это ~70 мс.
+    let gpu = picked.map(|picked| {
+        let proxy = proxy.clone();
+        std::thread::spawn(move || picked.open(&proxy))
+    });
     if software {
         switches.push(("disable-gpu".to_owned(), None));
         switches.push(("disable-gpu-compositing".to_owned(), None));
     }
+    switches.push(("disable-features".to_owned(), Some(engine::OFF_FEATURES.join(","))));
+    switches.push(("disable-blink-features".to_owned(), Some(engine::OFF_PAGE_FEATURES.join(","))));
+    // Встроенная ИИ-модель Chromium: «видеокарта не подходит» — иначе на третьей минуте после
+    // запуска отдельный процесс замеряет видеокарту (8 — `kGpuBlocked`, как в Chrome for Testing).
+    switches.push(("optimization-guide-performance-class".to_owned(), Some("8".to_owned())));
+    // `<a ping>`: страница не шлёт отчёт о переходе по ссылке.
+    switches.push(("no-pings".to_owned(), None));
 
     let path = |path: &std::path::Path| CefString::from(path.to_string_lossy().as_ref());
 
@@ -140,12 +177,21 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
         return;
     }
     log::open();
+    memstat::mark("engine started");
+    // В журнал: на что ушёл запуск до окна.
+    crate::log!("startup: GPU picked in {gpu_time:.0?}, engine started in {:.0?}", gpu_started.elapsed() - gpu_time);
     // Первый экземпляр закрылся, пока мы запускались, и браузер теперь мы; видеокарту Chromium
     // уже выбрал сам (разойдётся с нашей — кадры пойдут через память, `SharedTexturesFailed`).
-    let gpu = gpu.unwrap_or_else(|| gpu::Gpu::new(software, None, &proxy));
+    let gpu = match gpu {
+        Some(opening) => opening.join().expect("failed to create GPU device"),
+        None => gpu::Gpu::new(software, None, &proxy),
+    };
+    memstat::mark("gpu device");
+    memstat::watch();
 
     {
         shield::start(profile.join("Shield"));
+        update::start(&profile, proxy.clone());
         let store = session::Store::new(profile.join("session.json"));
         let archive = session::Store::new(profile.join("archive.json"));
         let settings = session::Store::new(profile.join("settings.json"));
@@ -153,9 +199,11 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
         let favicons = favicons::Favicons::new(profile.join("Favicons"));
         let history = history::History::load(profile.join("history.json"));
         let passwords = passwords::Vault::load(profile.join("passwords.dat"));
+        memstat::mark("stores loaded");
         let mut shell = shell::Shell::new(engine, proxy, store, archive, settings, downloads, favicons, history, passwords, gpu, dev, keyboard);
         event_loop.run_app(&mut shell).expect("event loop failed");
     }
 
     shutdown();
+    update::finish();
 }

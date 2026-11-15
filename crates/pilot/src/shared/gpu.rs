@@ -40,23 +40,28 @@ pub struct Gpu {
     pub generation: u64,
 }
 
-impl Gpu {
-    /// `software` — как без видеокарты: WARP и кадры в памяти. `prefer` — адаптер прежнего устройства.
-    pub fn new(software: bool, prefer: Option<Luid>, proxy: &EventLoopProxy<AppEvent>) -> Self {
-        let mut descriptor = wgpu::InstanceDescriptor {
-            backends: BACKENDS,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        };
-        // Иначе wgpu берёт `dxcompiler.dll` из папки программы — это сборка Chromium без `dxil.dll`,
-        // и WARP теряет устройство на первом же шейдере. FXC есть в любой Windows.
-        descriptor.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
-        // Цепочка показа через DirectComposition: окно может быть прозрачным. На переходе в
-        // полноэкранный режим и обратно за будущим и прежним окном виден рабочий стол.
-        descriptor.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
-        let instance = wgpu::Instance::new(descriptor);
-        let adapter = pick_adapter(&instance, software, prefer);
+/// Выбранная видеокарта без устройства: её номер нужен Chromium до запуска, а устройство
+/// создаётся ~70 мс — его открываем в другом потоке, пока Chromium запускается.
+pub struct Picked {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    software: bool,
+    pub luid: Option<Luid>,
+}
+
+impl Picked {
+    pub fn open(self, proxy: &EventLoopProxy<AppEvent>) -> Gpu {
+        let Self { instance, adapter, software, luid } = self;
         let info = adapter.get_info();
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        // Умолчания wgpu — для игр, и платим за них памятью процесса (замер с NVIDIA, −208 МБ из 381):
+        // куча дескрипторов на миллион (окну хватает сотен: дескриптор на текстуру egui) и блоки
+        // памяти по 64–128 МБ сразу при запуске.
+        let descriptor = wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits { max_non_sampler_bindings: 16_384, ..Default::default() },
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            ..Default::default()
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&descriptor))
             .expect("failed to create GPU device");
 
         let generation = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
@@ -69,14 +74,13 @@ impl Gpu {
         // По умолчанию wgpu паникует на любой ошибке; после потери устройства они ожидаемы.
         device.on_uncaptured_error(std::sync::Arc::new(|error| crate::log!("GPU error: {error}")));
 
-        let luid = adapter_luid(&adapter);
         let hardware = info.device_type != wgpu::DeviceType::Cpu;
         let shared_textures = !software && hardware && cfg!(target_os = "windows");
         crate::log!(
             "GPU: {} ({:?}, {:?}), luid {:?}, shared textures: {shared_textures}",
             info.name, info.device_type, info.backend, luid
         );
-        Self {
+        Gpu {
             instance,
             adapter,
             device,
@@ -85,6 +89,30 @@ impl Gpu {
             shared_textures,
             generation,
         }
+    }
+}
+
+impl Gpu {
+    /// `software` — как без видеокарты: WARP и кадры в памяти. `prefer` — адаптер прежнего устройства.
+    pub fn pick(software: bool, prefer: Option<Luid>) -> Picked {
+        let mut descriptor = wgpu::InstanceDescriptor {
+            backends: BACKENDS,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        };
+        // Иначе wgpu берёт `dxcompiler.dll` из папки программы — это сборка Chromium без `dxil.dll`,
+        // и WARP теряет устройство на первом же шейдере. FXC есть в любой Windows.
+        descriptor.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+        // Цепочка показа через DirectComposition: окно может быть прозрачным. На переходе в
+        // полноэкранный режим и обратно за будущим и прежним окном виден рабочий стол.
+        descriptor.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+        let instance = wgpu::Instance::new(descriptor);
+        let adapter = pick_adapter(&instance, software, prefer);
+        let luid = adapter_luid(&adapter);
+        Picked { instance, adapter, software, luid }
+    }
+
+    pub fn new(software: bool, prefer: Option<Luid>, proxy: &EventLoopProxy<AppEvent>) -> Self {
+        Self::pick(software, prefer).open(proxy)
     }
 
     pub fn is_current(generation: u64) -> bool {

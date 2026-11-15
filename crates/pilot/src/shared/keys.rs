@@ -29,6 +29,11 @@ pub fn shortcut(ctrl: bool, shift: bool, alt: bool, key: Key) -> Option<Command>
         (true, true, false, Key::Tab) | (true, false, false, Key::PageUp) => SelectOffset(-1),
         (true, false, false, Key::Num9) => SelectIndex(usize::MAX),
         (true, false, false, key) => SelectIndex(DIGITS.iter().position(|&digit| digit == key)?),
+        // Пространства: Alt+цифра — по номеру (9 — последнее), Ctrl+Alt+стрелка — соседнее.
+        (true, false, true, Key::ArrowLeft) => SelectSpaceOffset(-1),
+        (true, false, true, Key::ArrowRight) => SelectSpaceOffset(1),
+        (false, false, true, Key::Num9) => SelectSpaceIndex(usize::MAX),
+        (false, false, true, key) => SelectSpaceIndex(DIGITS.iter().position(|&digit| digit == key)?),
         _ => return None,
     };
     Some(command)
@@ -113,6 +118,19 @@ mod tests {
         assert_eq!(ctrl(Key::C), None, "Ctrl+C stays with the page");
         assert_eq!(ctrl(Key::A), None);
         assert_eq!(shortcut(false, false, false, Key::T), None);
+    }
+
+    #[test]
+    fn space_shortcuts() {
+        let alt = |key| shortcut(false, false, true, key);
+        assert_eq!(alt(Key::Num1), Some(Command::SelectSpaceIndex(0)));
+        assert_eq!(alt(Key::Num3), Some(Command::SelectSpaceIndex(2)));
+        assert_eq!(alt(Key::Num9), Some(Command::SelectSpaceIndex(usize::MAX)));
+        assert_eq!(alt(Key::ArrowLeft), Some(Command::Back), "Alt+arrows stay history");
+        assert_eq!(shortcut(true, false, true, Key::ArrowRight), Some(Command::SelectSpaceOffset(1)));
+        assert_eq!(shortcut(true, false, true, Key::ArrowLeft), Some(Command::SelectSpaceOffset(-1)));
+        assert_eq!(shortcut(true, false, true, Key::Num1), None, "AltGr+digit types a character");
+        assert_eq!(alt(Key::T), None);
     }
 
     #[test]

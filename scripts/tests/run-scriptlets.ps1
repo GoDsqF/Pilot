@@ -71,10 +71,10 @@ try {
     # Scriptlets go in per navigation: reload so the page gets the full set.
     Cdp $ws "Page.reload" @{} | Out-Null
     Start-Sleep -Seconds 8
-    # uBO quick-fixes: [?.attestationRequest][?.context.client.userAgent*="lactmilli"]+={"params":"8AUB"}.
-    $edited = Js $ws "JSON.stringify({ attestationRequest: 1, context: { client: { userAgent: 'Mozilla/5.0 (Windows NT 10.0; lactmilli) x' } } })"
+    # uBO quick-fixes: [?.attestationRequest][?.context.client.userAgent*="yahi"]+={"params":"YAHI"} (uBO renames these: the rule with "lactmilli" was dropped in 2026-11).
+    $edited = Js $ws "JSON.stringify({ attestationRequest: 1, context: { client: { userAgent: 'Mozilla/5.0 (Windows NT 10.0; yahi) x' } } })"
     Write-Host "  JSON.stringify -> $edited"
-    Check ($edited -match '"params":"8AUB"') "trusted-edit-inbound-object edits JSON.stringify (JSONPath works)"
+    Check ($edited -match '"params":"YAHI"') "trusted-edit-inbound-object edits JSON.stringify (JSONPath works)"
     # The video plays: muted (an unfocused off-screen window gets no autoplay with sound), time goes on.
     $played = Js $ws "(async () => { const v = document.querySelector('video'); if (!v) return 'none'; v.muted = true; await v.play().catch(() => {}); const a = v.currentTime; await new Promise((r) => setTimeout(r, 6000)); return a + ' ' + v.currentTime + ' ' + v.readyState; })()"
     Write-Host "  video (start, after 6 s, readyState): $played"
@@ -97,9 +97,9 @@ try {
         Start-Sleep -Seconds 6
         $pws = New-Object Net.WebSockets.ClientWebSocket
         $pws.ConnectAsync([Uri]$popup.webSocketDebuggerUrl, [Threading.CancellationToken]::None).Wait()
-        $edited = Js $pws "JSON.stringify({ attestationRequest: 1, context: { client: { userAgent: 'Mozilla/5.0 (Windows NT 10.0; lactmilli) x' } } })"
+        $edited = Js $pws "JSON.stringify({ attestationRequest: 1, context: { client: { userAgent: 'Mozilla/5.0 (Windows NT 10.0; yahi) x' } } })"
         Write-Host "  popup JSON.stringify -> $edited"
-        Check ($edited -match '"params":"8AUB"') "scriptlets work in the popup tab without a reload"
+        Check ($edited -match '"params":"YAHI"') "scriptlets work in the popup tab without a reload"
         # The first navigation is redone via about:blank: the window stays the same, opener kept.
         $opener = Js $pws "String(!!window.opener && window.opener.location.href.includes('youtube.com'))"
         Check ($opener -eq "true") "popup keeps window.opener"

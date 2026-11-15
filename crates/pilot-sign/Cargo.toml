@@ -1,0 +1,15 @@
+# Подпись выпусков Pilot для автообновления (`crates/pilot/src/shared/update.rs`).
+[package]
+name = "pilot-sign"
+description = "Ключ и подпись выпусков Pilot (update.json)."
+version.workspace = true
+edition = "2024"
+license.workspace = true
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+ed25519-dalek = "2"
+sha2 = "0.10"
+getrandom = "0.3"
+serde_json = "1"

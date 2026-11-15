@@ -105,6 +105,49 @@ pub fn instance_running(cef_root: &Path) -> bool {
     !unsafe { FindWindowExW(HWND_MESSAGE, std::ptr::null_mut(), class.as_ptr(), title.as_ptr()) }.is_null()
 }
 
+/// Версия Pilot — из сведений о файле `pilot.exe` (`stamp-exe.ps1`), напр. `0.0.1-dev.20261115.1200`.
+pub fn app_version() -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+    let exe = std::env::current_exe().ok()?;
+    let path: Vec<u16> = exe.to_string_lossy().encode_utf16().chain([0]).collect();
+    let size = unsafe { GetFileVersionInfoSizeW(path.as_ptr(), std::ptr::null_mut()) };
+    if size == 0 {
+        return None;
+    }
+    let mut data = vec![0u8; size as usize];
+    if unsafe { GetFileVersionInfoW(path.as_ptr(), 0, size, data.as_mut_ptr().cast()) } == 0 {
+        return None;
+    }
+    let key: Vec<u16> = "\\StringFileInfo\\040904B0\\ProductVersion".encode_utf16().chain([0]).collect();
+    let mut value = std::ptr::null_mut();
+    let mut chars = 0u32;
+    if unsafe { VerQueryValueW(data.as_ptr().cast(), key.as_ptr(), &mut value, &mut chars) } == 0 || value.is_null() {
+        return None;
+    }
+    // SAFETY: строка UTF-16 из `data` длиной `chars` (с нулём на конце).
+    let text = unsafe { std::slice::from_raw_parts(value as *const u16, chars as usize) };
+    let text = String::from_utf16_lossy(text).trim_end_matches('\0').trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Pilot поставлен установщиком (рядом его деинсталлятор), а не сборка разработчика.
+pub fn installed() -> bool {
+    std::env::current_exe().is_ok_and(|exe| exe.with_file_name("unins000.exe").is_file())
+}
+
+/// Идёт установка Pilot (`SetupMutex` в `installer/pilot.iss`): файлы меняются, запускаться нельзя.
+pub fn setup_running() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    let name: Vec<u16> = "PilotSetup".encode_utf16().chain([0]).collect();
+    let handle = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return false;
+    }
+    unsafe { CloseHandle(handle) };
+    true
+}
+
 /// Окно — вперёд, из свёрнутого тоже: Pilot запустили ещё раз или отдали ему ссылку.
 pub fn bring_to_front(window: &Window) {
     let hwnd = hwnd(window);

@@ -3,9 +3,12 @@
 param(
     [string]$Page    = "file:///E:/Projects/browser/scripts/tests/pages/osr-test.html",
     [string]$Profile = "E:\Projects\browser\target\test-profile",
-    [string]$Out     = "E:\Projects\browser\target\test-out\gpu"
+    [string]$Out     = "E:\Projects\browser\target\test-out\gpu",
+    # Window beyond the screen edge, no focus taken: the person at the PC sees nothing.
+    [switch]$Offscreen
 )
 Import-Module "$PSScriptRoot\pilot-test.psm1" -Force -DisableNameChecking
+if ($Offscreen) { Use-Offscreen }
 
 function Show-Log([string]$log) {
     Get-Content $log -ErrorAction SilentlyContinue | Where-Object { $_ -like "*[pilot]*" } | Select-Object -First 12 |

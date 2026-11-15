@@ -46,8 +46,22 @@ const REFRESH: Duration = Duration::from_secs(24 * 60 * 60);
 const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 const MAX_LIST: usize = 16 * 1024 * 1024;
 /// Кеш движка; имя меняется, когда меняется то, как из списков собираются правила.
-const ENGINE_FILE: &str = "engine-2.dat";
-const OLD_FILES: [&str; 2] = ["engine.dat", "resources.json"];
+const ENGINE_FILE: &str = "engine-3.dat";
+const OLD_FILES: [&str; 3] = ["engine.dat", "engine-2.dat", "resources.json"];
+/// Свои правила поверх списков. Метки рекламных кампаний (`utm_*`) в адресе страницы: списки uBlock
+/// Origin срезают личные метки щелчка (`gclid`, `fbclid`, `yclid`…), а эти оставляют.
+const OWN_RULES: &str = "\
+$doc,removeparam=utm_source
+$doc,removeparam=utm_medium
+$doc,removeparam=utm_campaign
+$doc,removeparam=utm_term
+$doc,removeparam=utm_content
+$doc,removeparam=utm_id
+$doc,removeparam=utm_source_platform
+$doc,removeparam=utm_creative_format
+$doc,removeparam=utm_marketing_tactic
+$doc,removeparam=utm_referrer
+";
 /// Сколько имён классов и id принимать за раз от страницы.
 pub const MAX_NAMES: usize = 4000;
 
@@ -102,6 +116,7 @@ pub fn start(dir: PathBuf) {
             Some(rules) => {
                 install(with_resources(rules, &dir));
                 crate::log!("adblock: engine loaded in {:?}", started.elapsed());
+                crate::shared::memstat::mark("adblock loaded");
             }
             // Кеша нет или он от другой версии движка: собрать из скачанных списков, если есть.
             None => {
@@ -156,6 +171,7 @@ fn build(dir: &Path) {
             }
         }
         if any {
+            set.add_filter_list(OWN_RULES.to_owned(), ParseOptions::default());
             let started = Instant::now();
             let rules = Rules::new_with_filter_set(set);
             let _ = write_atomic(&dir.join(ENGINE_FILE), &rules.serialize());
@@ -657,10 +673,10 @@ wrap_dev_tools_message_observer! {
 }
 
 /// Тип запроса Chromium → тип правил. Главный фрейм не проверяем: переход делает сам человек.
-fn kind(resource: ResourceType) -> Option<&'static str> {
+fn kind(resource: ResourceType) -> &'static str {
     use sys::cef_resource_type_t::*;
-    Some(match sys::cef_resource_type_t::from(resource) {
-        RT_MAIN_FRAME | RT_NAVIGATION_PRELOAD_MAIN_FRAME => return None,
+    match sys::cef_resource_type_t::from(resource) {
+        RT_MAIN_FRAME | RT_NAVIGATION_PRELOAD_MAIN_FRAME => DOCUMENT,
         RT_SUB_FRAME | RT_NAVIGATION_PRELOAD_SUB_FRAME => "sub_frame",
         RT_STYLESHEET => "stylesheet",
         RT_SCRIPT | RT_WORKER | RT_SHARED_WORKER | RT_SERVICE_WORKER => "script",
@@ -672,7 +688,19 @@ fn kind(resource: ResourceType) -> Option<&'static str> {
         RT_PING => "ping",
         RT_CSP_REPORT => "csp_report",
         _ => "other",
-    })
+    }
+}
+
+/// Сама страница вкладки: её не блокируем, только чистим адрес.
+const DOCUMENT: &str = "document";
+
+/// Что делать с запросом страницы.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Pass,
+    Block,
+    /// Запрос идёт по этому адресу: из него убраны метки отслеживания (правила `$removeparam`).
+    Clean(String),
 }
 
 /// Выключен ли блокировщик для страницы `page_url`.
@@ -682,30 +710,34 @@ fn off_for(page_url: &str) -> bool {
         || state.off.read().is_ok_and(|off| off.contains(tidy::site(page_url)))
 }
 
-/// Запрос страницы: блокировать? `page_url` — адрес вкладки, `frame_url` — документа, который
-/// просит (для своих и чужих сайтов в правилах), `method` — GET, POST… (правила `method=`).
+/// Запрос страницы: блокировать, пропустить или пустить по адресу без меток отслеживания.
+/// `page_url` — адрес вкладки, `frame_url` — документа, который просит (для своих и чужих сайтов
+/// в правилах), `method` — GET, POST… (правила `method=`). Переход самой вкладки не блокируется.
 /// Сетевой поток CEF. Заблокированное у самого сайта и его данные (не картинки и скрипты
 /// рекламных серверов) — в журнал: так видно, что блокировщик сломал на странице.
-pub fn check(url: &str, page_url: &str, frame_url: &str, resource: ResourceType, method: &str) -> bool {
-    let Some(kind) = kind(resource) else {
-        return false;
-    };
+pub fn check(url: &str, page_url: &str, frame_url: &str, resource: ResourceType, method: &str) -> Verdict {
+    let kind = kind(resource);
+    // Вкладка уходит на `url`: и выключатель сайта, и правила — по нему, а не по прежней странице.
+    let page_url = if kind == DOCUMENT { url } else { page_url };
     if off_for(page_url) || !(url.starts_with("http") || url.starts_with("ws")) {
-        return false;
+        return Verdict::Pass;
     }
     let Some(rules) = rules() else {
-        return false;
+        return Verdict::Pass;
     };
-    let source = if kind == "sub_frame" || !frame_url.starts_with("http") { page_url } else { frame_url };
+    let source = if matches!(kind, DOCUMENT | "sub_frame") || !frame_url.starts_with("http") { page_url } else { frame_url };
     let method = if method.is_empty() { "get" } else { method };
     let Ok(request) = adblock::request::Request::new(url, source, kind, method) else {
-        return false;
+        return Verdict::Pass;
     };
-    let block = rules.check_network_request(&request).should_block();
-    if block && (!request.is_third_party || matches!(kind, "xmlhttprequest" | "media" | "websocket" | "other")) {
-        crate::log!("adblock: blocked {method} {kind} {}", url.chars().take(160).collect::<String>());
+    let result = rules.check_network_request(&request);
+    if kind != DOCUMENT && result.should_block() {
+        if !request.is_third_party || matches!(kind, "xmlhttprequest" | "media" | "websocket" | "other") {
+            crate::log!("adblock: blocked {method} {kind} {}", url.chars().take(160).collect::<String>());
+        }
+        return Verdict::Block;
     }
-    block
+    result.rewritten_url.map_or(Verdict::Pass, Verdict::Clean)
 }
 
 pub fn note_blocked(tab: TabId) {
@@ -907,7 +939,7 @@ mod tests {
             "RT_SUB_FRAME" => RT_SUB_FRAME, _ => RT_STYLESHEET,
         });
         let requests: Vec<(&str, ResourceType)> = urls.iter().map(|(url, kind)| (*url, kind_of(kind))).collect();
-        let blocked = requests.iter().filter(|(url, kind)| check(url, page, page, *kind, "GET")).count();
+        let blocked = requests.iter().filter(|(url, kind)| check(url, page, page, *kind, "GET") == Verdict::Block).count();
         let mut samples = Vec::new();
         for _ in 0..15 {
             let started = Instant::now();
@@ -980,21 +1012,39 @@ mod tests {
     #[test]
     fn rules_block_and_hide() {
         let mut set = FilterSet::new(false);
-        set.add_filter_list("||ads.example^\n@@||ads.example/ok.js\nnews.io##.promo\n##.ad-banner\n".to_owned(), ParseOptions::default());
+        // Как в списках uBlock Origin: метка щелчка — в любом запросе, у одного сайта — своя.
+        let lists = "||ads.example^\n@@||ads.example/ok.js\nnews.io##.promo\n##.ad-banner\n$removeparam=fbclid\n||shop.io^$doc,removeparam=ref\n";
+        set.add_filter_list(lists.to_owned(), ParseOptions::default());
+        set.add_filter_list(OWN_RULES.to_owned(), ParseOptions::default());
         install(Rules::new_with_filter_set(set));
         configure(true, &[]);
         let script = ResourceType::from(sys::cef_resource_type_t::RT_SCRIPT);
-        assert!(check("https://ads.example/x.js", "https://news.io/", "https://news.io/", script, "GET"));
-        assert!(!check("https://ads.example/ok.js", "https://news.io/", "https://news.io/", script, "GET"));
-        assert!(!check("https://cdn.io/x.js", "https://news.io/", "https://news.io/", script, "GET"));
+        let news = "https://news.io/";
+        assert_eq!(check("https://ads.example/x.js", news, news, script, "GET"), Verdict::Block);
+        assert_eq!(check("https://ads.example/ok.js", news, news, script, "GET"), Verdict::Pass);
+        assert_eq!(check("https://cdn.io/x.js", news, news, script, "GET"), Verdict::Pass);
         let main = ResourceType::from(sys::cef_resource_type_t::RT_MAIN_FRAME);
-        assert!(!check("https://ads.example/", "https://ads.example/", "", main, "GET"), "pages the person opens");
+        assert_eq!(check("https://ads.example/", "https://ads.example/", "", main, "GET"), Verdict::Pass, "pages the person opens");
+        // Метки отслеживания: из адреса страницы уходят, остальное на месте и в том же порядке.
+        let clean = |url: &str| check(url, news, "", main, "GET");
+        assert_eq!(clean("https://shop.io/item?id=7&utm_source=mail&fbclid=abc&utm_medium=x&color=red#top"), Verdict::Clean("https://shop.io/item?id=7&color=red#top".into()));
+        assert_eq!(clean("https://shop.io/?utm_campaign=sale"), Verdict::Clean("https://shop.io/".into()));
+        assert_eq!(clean("https://shop.io/?ref=friend&id=1"), Verdict::Clean("https://shop.io/?id=1".into()));
+        assert_eq!(clean("https://other.io/?ref=friend&id=1"), Verdict::Pass, "a rule of another site");
+        assert_eq!(clean("https://shop.io/item?id=7&source=utm_source"), Verdict::Pass, "names, not values");
+        // Метки кампаний — только у самой страницы; метка щелчка — ещё во фреймах и запросах
+        // данных (так правило без вида запроса читает adblock-rust), но не в скриптах и картинках.
+        let data = ResourceType::from(sys::cef_resource_type_t::RT_XHR);
+        assert_eq!(check("https://api.io/x?utm_source=a", news, news, data, "GET"), Verdict::Pass);
+        assert_eq!(check("https://api.io/x?fbclid=a&v=2", news, news, data, "GET"), Verdict::Clean("https://api.io/x?v=2".into()));
+        assert_eq!(check("https://cdn.io/x.js?fbclid=a&v=2", news, news, script, "GET"), Verdict::Pass);
         let page = cosmetic("https://www.news.io/a").unwrap();
         assert_eq!(page.css, ".promo{display:none!important}\n");
         let generic = generic_css(&["ad-banner".to_owned(), "text".to_owned()], &[], &page.generic.unwrap());
         assert_eq!(generic, ".ad-banner{display:none!important}\n");
-        configure(true, &["news.io".to_owned()]);
-        assert!(!check("https://ads.example/x.js", "https://news.io/", "https://news.io/", script, "GET"), "site turned off");
+        configure(true, &["news.io".to_owned(), "shop.io".to_owned()]);
+        assert_eq!(check("https://ads.example/x.js", news, news, script, "GET"), Verdict::Pass, "site turned off");
+        assert_eq!(clean("https://shop.io/?utm_campaign=sale"), Verdict::Pass, "the site the tab goes to is turned off");
         assert!(cosmetic("https://news.io/").is_none());
         configure(true, &[]);
     }

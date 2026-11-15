@@ -10,6 +10,7 @@ use super::gpu::Gpu;
 use super::history::History;
 use super::osr::{self, Keyboard};
 use super::passwords;
+use super::update;
 use super::platform;
 use super::session::Store;
 use super::downloads;
@@ -22,7 +23,7 @@ use super::ui::{self, SIDEBAR_WIDTH, FlipBlock, FlipLayers, PageFit, PageGeometr
 use super::video::{self, Layout, VideoRect};
 use cef::{
     CefString, CompositionUnderline, ImplBrowser as _, ImplBrowserHost as _, ImplCookieManager as _, ImplDictionaryValue as _,
-    ImplPreferenceManager as _, ImplRequestContext as _, ImplValue as _, MouseButtonType, MouseEvent,
+    ImplRequestContext as _, ImplValue as _, MouseButtonType, MouseEvent,
     PaintElementType, Range, do_message_loop_work,
 };
 use std::collections::{HashMap, HashSet};
@@ -1133,7 +1134,9 @@ impl Shell {
         self.apply_browser_settings(None);
         self.archive = self.archive_store.load();
         self.archive.prune(tidy::unix_now());
-        if !self.settings.restore_tabs {
+        // После обновления — вкладки прошлого раза при любой настройке: перезапуск был не ради
+        // чистого листа.
+        if !self.settings.restore_tabs && !update::after_setup() {
             // Чистый лист: остаются закреплённые, остальное не пропадает — оно в архиве.
             let at = tidy::unix_now();
             for tab in session.tabs.iter().filter(|tab| tab.pin.is_none()) {
@@ -1143,6 +1146,9 @@ impl Shell {
             }
             session.tabs.retain(|tab| tab.pin.is_some());
             session.active = None;
+            for space in &mut session.spaces {
+                space.active = None;
+            }
         }
         // Первая проверка вскоре после старта: вкладки могли устареть ещё в прошлый раз.
         self.tidy_at = Instant::now() + tidy::FIRST_TICK;
@@ -1204,6 +1210,9 @@ impl Shell {
     /// `old` — прежние: меняем только изменившееся; `None` — всё.
     fn apply_browser_settings(&mut self, old: Option<&Settings>) {
         settings::set_search(self.settings.search);
+        if old.is_none_or(|old| old.hide_ip != self.settings.hide_ip) {
+            self.engine.set_hide_ip(self.settings.hide_ip);
+        }
         if old.is_some_and(|old| old.site_theme != self.settings.site_theme) {
             for (tab, _) in self.engine.browsers() {
                 self.send_dev_tools_all(tab, [video::color_scheme_message(self.settings.site_theme)]);
@@ -1230,16 +1239,7 @@ impl Shell {
         };
         let changed = |field: fn(&Settings) -> u32| old.is_none_or(|old| field(old) != field(new));
         let pref = |name: &str, set: &dyn Fn(&cef::Value)| {
-            let Some(mut value) = cef::value_create() else {
-                return;
-            };
-            set(&value);
-            // Не пустая: пустую `CefString` cef-rs передаёт нулевым указателем, и CEF сразу
-            // отвечает отказом (`error` — обязательный параметр).
-            let mut error = CefString::from(" ");
-            if context.set_preference(Some(&CefString::from(name)), Some(&mut value), Some(&mut error)) == 0 {
-                crate::log!("settings: {name}: {error}");
-            }
+            engine::set_pref(&context, name, set);
         };
         if changed(|s| u32::from(s.block_third_party_cookies)) {
             // 1 — kBlockThirdParty, 0 — kOff (`content_settings::CookieControlsMode`).
@@ -1839,6 +1839,7 @@ impl Shell {
         self.tidy_at = Instant::now() + tidy::tick();
         if self.context_ready {
             shield::refresh_lists();
+            update::tick(self.settings.auto_update);
         }
         let now = self.touch();
         tidy::prune_sites(&mut self.sites, now);
@@ -1912,6 +1913,53 @@ impl Shell {
                 self.focus_page();
             }
             Command::Close(id) => self.engine.close(id),
+            Command::SelectSpace(id) => {
+                self.engine.select_space(id);
+                self.space_switched();
+            }
+            Command::SelectSpaceIndex(index) => {
+                self.engine.select_space_at(Some(index), 0);
+                self.space_switched();
+            }
+            Command::SelectSpaceOffset(offset) => {
+                self.engine.select_space_at(None, offset);
+                self.space_switched();
+            }
+            Command::NewSpace if !self.engine.is_private() => {
+                // Следующий цвет по кругу, без «без цвета»: новое сразу отличается от остальных.
+                let count = self.engine.space_count();
+                let name = format!("Пространство {}", count + 1);
+                let color = (count % (ui::SPACE_COLORS.len() - 1) + 1) as u8;
+                let id = self.engine.new_space(name.clone(), color);
+                self.space_switched();
+                if self.sidebar.is_collapsed() {
+                    self.command(Command::ToggleSidebar);
+                }
+                self.sidebar.rename_space(id, &name);
+                self.focus_shell();
+            }
+            Command::RenameSpace(id, name) => {
+                self.engine.edit_space(id, |space| space.name = name);
+                self.on_tabs_changed();
+            }
+            Command::SetSpaceColor(id, color) => {
+                self.engine.edit_space(id, |space| space.color = color);
+                self.on_tabs_changed();
+            }
+            Command::DeleteSpace(id) => {
+                // Вкладки удалённого пространства не пропадают: они в архиве.
+                let at = tidy::unix_now();
+                for (url, title) in self.engine.delete_space(id) {
+                    if engine::is_web_url(&url) {
+                        self.archive.add(&url, &title, at);
+                    }
+                }
+                self.space_switched();
+            }
+            Command::MoveToSpace(tab, space) => {
+                self.engine.move_to_space(tab, space);
+                self.on_tabs_changed();
+            }
             Command::Move { id, section, index } => {
                 self.engine.move_tab(id, section, index);
                 self.on_tabs_changed();
@@ -1967,6 +2015,15 @@ impl Shell {
                 if let Some(gfx) = &self.gfx {
                     platform::bring_to_front(gfx.window());
                 }
+            }
+            Command::CheckUpdate => {
+                update::check_now();
+                self.request_redraw();
+            }
+            Command::InstallUpdate => {
+                update::install_on_exit();
+                self.close_requested = true;
+                self.request_redraw();
             }
             Command::MakeDefaultBrowser => {
                 if let Err(code) = default_browser::register() {
@@ -2285,6 +2342,20 @@ impl Shell {
             host.stop_finding(i32::from(clear));
         }
         self.request_redraw();
+    }
+
+    /// Другое пространство: свёрнутый сайдбар его не покажет — имя подсказкой.
+    fn space_switched(&mut self) {
+        self.on_tabs_changed();
+        if self.sidebar.is_collapsed() {
+            let view = self.engine.view();
+            if let Some(space) = view.current_space().filter(|_| view.spaces.len() > 1) {
+                self.sidebar.toast(&space.name);
+            }
+        }
+        if self.engine.active().is_some() {
+            self.focus_page();
+        }
     }
 
     fn on_tabs_changed(&mut self) {

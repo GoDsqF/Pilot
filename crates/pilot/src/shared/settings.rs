@@ -31,6 +31,9 @@ pub struct Settings {
     pub block_third_party_cookies: bool,
     #[serde(default)]
     pub do_not_track: bool,
+    /// Не отдавать сайтам адрес компьютера через WebRTC (`engine::set_hide_ip`).
+    #[serde(default = "yes")]
+    pub hide_ip: bool,
     /// Папка загрузок; пусто — системная «Загрузки».
     #[serde(default)]
     pub download_folder: String,
@@ -40,6 +43,9 @@ pub struct Settings {
     /// Предлагать сохранить пароль после входа (`passwords`).
     #[serde(default = "yes")]
     pub save_passwords: bool,
+    /// Скачивать новые версии Pilot сами (`update`).
+    #[serde(default = "yes")]
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -54,9 +60,11 @@ impl Default for Settings {
             zoom: 100,
             block_third_party_cookies: true,
             do_not_track: false,
+            hide_ip: true,
             download_folder: String::new(),
             site_permissions: Decisions::new(),
             save_passwords: true,
+            auto_update: true,
         }
     }
 }

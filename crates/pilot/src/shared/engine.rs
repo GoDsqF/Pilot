@@ -3,12 +3,14 @@
 
 use super::keys;
 use super::osr::{self, Osr};
-use super::session::{Pin, SavedTab, Session};
+use super::session::{Pin, SavedSpace, SavedTab, Session};
 use super::downloads;
 use super::permissions;
 use super::settings::Settings;
+use super::shield::Verdict;
 use cef::*;
 use std::ffi::c_int;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 use winit::event_loop::EventLoopProxy;
@@ -21,6 +23,19 @@ const EVENTFLAG_CONTROL_DOWN: u32 = 4;
 const EVENTFLAG_ALT_DOWN: u32 = 8;
 
 pub type TabId = u64;
+pub type SpaceId = u32;
+
+/// Пространство (как в Arc): свои закреплённые и обычные вкладки, избранное общее.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Space {
+    pub id: SpaceId,
+    pub name: String,
+    /// Номер цвета (`ui::SPACE_COLORS`), 0 — без цвета.
+    pub color: u8,
+}
+
+/// Имя первого пространства и пространства по умолчанию.
+pub const FIRST_SPACE: &str = "Основное";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
@@ -58,6 +73,10 @@ pub enum Command {
     OpenExternal(String),
     /// Зарегистрировать Pilot в Windows и открыть её выбор браузера по умолчанию.
     MakeDefaultBrowser,
+    /// Проверить, нет ли новой версии Pilot (`update`).
+    CheckUpdate,
+    /// Закрыться и поставить скачанное обновление; установщик запустит Pilot снова.
+    InstallUpdate,
     /// Через сколько часов использования убирать вкладки в архив; 0 — не убирать.
     SetTidyHours(u32),
     /// Блокировщик рекламы везде.
@@ -131,6 +150,17 @@ pub enum Command {
     CloseOthers(TabId),
     /// Закрыть обычные вкладки ниже этой.
     CloseBelow(TabId),
+    /// Пространства: перейти (по номеру — Alt+1…9, `usize::MAX` — последнее; соседнее —
+    /// Ctrl+Alt+←/→), создать, переименовать, сменить цвет, удалить (его вкладки — в архив),
+    /// перенести вкладку в пространство.
+    SelectSpace(SpaceId),
+    SelectSpaceIndex(usize),
+    SelectSpaceOffset(isize),
+    NewSpace,
+    RenameSpace(SpaceId, String),
+    SetSpaceColor(SpaceId, u8),
+    DeleteSpace(SpaceId),
+    MoveToSpace(TabId, SpaceId),
     /// Блокировщик на сайте (`tidy::site`): `false` — сайт в исключениях.
     SetAdblockSite(String, bool),
     ToggleSidebar,
@@ -334,15 +364,29 @@ pub struct TabInfo {
     pub used: u64,
     /// Инкогнито: ни истории, ни сессии, ни значков на диске.
     pub private: bool,
+    pub space: SpaceId,
 }
 
+/// Все вкладки режима окна (обычные или приватные) во всех пространствах; в сайдбаре — только
+/// текущего пространства (`shows`).
 #[derive(Default)]
 pub struct TabsView {
     pub tabs: Vec<TabInfo>,
     pub active: Option<TabId>,
+    pub spaces: Vec<Space>,
+    pub space: SpaceId,
 }
 
 impl TabsView {
+    /// В сайдбаре текущего пространства: его вкладки и общее избранное (инкогнито — все).
+    pub fn shows(&self, tab: &TabInfo) -> bool {
+        tab.favorite || tab.private || tab.space == self.space
+    }
+
+    pub fn current_space(&self) -> Option<&Space> {
+        self.spaces.iter().find(|space| space.id == self.space)
+    }
+
     pub fn active_page(&self) -> Option<&PageState> {
         let active = self.active?;
         self.tabs.iter().find(|tab| tab.id == active).map(|tab| &tab.page)
@@ -369,6 +413,8 @@ struct Tab {
     popup_redo: Option<String>,
     /// Инкогнито: своё хранилище Chromium в памяти (`Engine::private_context`).
     private: bool,
+    /// У избранной не важно: избранное видно во всех пространствах.
+    space: SpaceId,
 }
 
 impl Tab {
@@ -391,6 +437,7 @@ impl Tab {
             fresh_popup: false,
             popup_redo: None,
             private: false,
+            space: 0,
         }
     }
 
@@ -420,7 +467,6 @@ impl Tab {
     }
 }
 
-#[derive(Default)]
 struct Tabs {
     /// По разделам: избранное, закреплённые, обычные.
     list: Vec<Tab>,
@@ -436,6 +482,33 @@ struct Tabs {
     exiting: bool,
     /// Часы использования на последней отметке (`Engine::tick`).
     clock: u64,
+    /// Хотя бы одно; по порядку значков в сайдбаре.
+    spaces: Vec<Space>,
+    /// Текущее; в инкогнито не меняется (там пространств нет).
+    space: SpaceId,
+    /// Активная вкладка остальных пространств: туда и вернёмся.
+    space_active: std::collections::HashMap<SpaceId, TabId>,
+    next_space: SpaceId,
+}
+
+impl Default for Tabs {
+    fn default() -> Self {
+        Self {
+            list: Vec::new(),
+            active: None,
+            next_id: 0,
+            closed: Vec::new(),
+            private: false,
+            other_active: None,
+            closed_private: Vec::new(),
+            exiting: false,
+            clock: 0,
+            spaces: vec![Space { id: 0, name: FIRST_SPACE.to_owned(), color: 0 }],
+            space: 0,
+            space_active: std::collections::HashMap::new(),
+            next_space: 1,
+        }
+    }
 }
 
 impl Tabs {
@@ -446,6 +519,36 @@ impl Tabs {
     /// Вкладки текущего режима окна (обычные или приватные), по порядку.
     fn visible(&self) -> impl Iterator<Item = &Tab> {
         self.list.iter().filter(|tab| tab.private == self.private)
+    }
+
+    /// В сайдбаре сейчас: режим окна и текущее пространство (избранное — во всех).
+    fn shows(&self, tab: &Tab) -> bool {
+        tab.private == self.private && (self.private || tab.space == self.space || tab.section() == Section::Favorite)
+    }
+
+    fn shown(&self) -> impl Iterator<Item = &Tab> {
+        self.list.iter().filter(|tab| self.shows(tab))
+    }
+
+    /// В пространство `id`; активной станет та, что была в нём активной, иначе первая его вкладка.
+    fn select_space(&mut self, id: SpaceId) {
+        if self.private || id == self.space || !self.spaces.iter().any(|space| space.id == id) {
+            return;
+        }
+        if let Some(active) = self.active {
+            let clock = self.clock;
+            if let Some(tab) = self.get_mut(active) {
+                tab.used = clock;
+            }
+            self.space_active.insert(self.space, active);
+        }
+        self.space = id;
+        let remembered = self.space_active.remove(&id).filter(|&tab| self.shown().any(|shown| shown.id == tab));
+        self.active = remembered.or_else(|| self.shown().find(|tab| tab.section() != Section::Favorite).map(|tab| tab.id));
+    }
+
+    fn space_index(&self, id: SpaceId) -> Option<usize> {
+        self.spaces.iter().position(|space| space.id == id)
     }
 
     /// Обычные: их помнит сессия, на них вернёт выход из инкогнито.
@@ -509,7 +612,20 @@ impl Tabs {
 
     /// Вкладки сессии, спящими.
     fn restore(&mut self, session: Session, allowed: impl Fn(&str) -> bool) {
+        if !session.spaces.is_empty() {
+            self.spaces = session
+                .spaces
+                .iter()
+                .enumerate()
+                .map(|(index, saved)| Space { id: index as SpaceId, name: saved.name.clone(), color: saved.color })
+                .collect();
+            self.next_space = self.spaces.len() as SpaceId;
+        }
+        let count = self.spaces.len();
+        let space_of = |index: usize| index.min(count - 1) as SpaceId;
+        self.space = space_of(session.space);
         let mut active = None;
+        let mut space_active = std::collections::HashMap::new();
         for (index, saved) in session.tabs.into_iter().enumerate() {
             // Закреплённая возвращается на свой адрес, а не туда, куда с него ушли.
             let (url, title) = match &saved.pin {
@@ -521,14 +637,24 @@ impl Tabs {
             }
             let id = self.allocate_id();
             // В порядке сессии, а не как новые вкладки (те встают сверху).
-            let tab = Tab::new(id, url, title, saved.pin.clone(), saved.used);
+            let mut tab = Tab::new(id, url, title, saved.pin.clone(), saved.used);
+            tab.space = space_of(saved.space);
             let at = self.section_end(tab.section());
             self.list.insert(at, tab);
             if session.active == Some(index) {
                 active = Some(id);
             }
+            for (space, saved_space) in session.spaces.iter().enumerate() {
+                if saved_space.active == Some(index) {
+                    space_active.insert(space as SpaceId, id);
+                }
+            }
         }
-        self.active = active.or_else(|| self.list.first().map(|tab| tab.id));
+        space_active.remove(&self.space);
+        self.space_active = space_active;
+        self.active = active
+            .filter(|&id| self.shown().any(|tab| tab.id == id))
+            .or_else(|| self.shown().next().map(|tab| tab.id));
     }
 
     fn allocate_id(&mut self) -> TabId {
@@ -539,8 +665,7 @@ impl Tabs {
 
     /// Как в вертикальных списках: активной становится следующая ниже, иначе выше (того же режима).
     fn select_neighbor(&mut self, index: usize) {
-        let private = self.private;
-        let same = |tab: &&Tab| tab.private == private;
+        let same = |tab: &&Tab| self.shows(tab);
         let below = self.list.iter().skip(index + 1).find(same);
         let next = below.or_else(|| self.list[..index.min(self.list.len())].iter().rev().find(same));
         self.active = next.map(|tab| tab.id);
@@ -593,6 +718,10 @@ pub struct Engine {
     private_context: Mutex<Option<RequestContext>>,
     /// Настройки, которые нужны и приватному хранилищу (`PrivatePrefs`).
     private_prefs: Mutex<PrivatePrefs>,
+    /// Адрес компьютера сайтам через WebRTC не отдавать (`set_hide_ip`).
+    hide_ip: AtomicBool,
+    /// Обычный профиль это уже знает: до первой страницы записать некуда.
+    hide_ip_applied: AtomicBool,
     /// Кадры страниц; появляется вместе с окном, до первой вкладки.
     osr: OnceLock<Arc<Osr>>,
 }
@@ -604,6 +733,8 @@ impl Engine {
             tabs: Mutex::default(),
             private_context: Mutex::default(),
             private_prefs: Mutex::default(),
+            hide_ip: AtomicBool::new(true),
+            hide_ip_applied: AtomicBool::new(false),
             osr: OnceLock::new(),
         })
     }
@@ -690,9 +821,12 @@ impl Engine {
                     sleeping: tab.sleeping(),
                     used: tab.used,
                     private: tab.private,
+                    space: tab.space,
                 })
                 .collect(),
             active: tabs.active,
+            spaces: tabs.spaces.clone(),
+            space: tabs.space,
         }
     }
 
@@ -733,16 +867,34 @@ impl Engine {
     pub fn session(&self) -> Session {
         let tabs = self.tabs();
         let normal = || tabs.list.iter().filter(|tab| !tab.private);
+        let space_index = |id: SpaceId| tabs.space_index(id).unwrap_or(0);
         let saved = normal()
             .map(|tab| SavedTab {
                 url: tab.page.url.clone(),
                 title: tab.page.title.clone(),
                 pin: tab.pin_now(),
                 used: tab.used,
+                space: if tab.section() == Section::Favorite { 0 } else { space_index(tab.space) },
             })
             .collect();
-        let active = tabs.normal_active().and_then(|id| normal().position(|tab| tab.id == id));
-        Session::new(saved, active)
+        let position = |id: Option<TabId>| id.and_then(|id| normal().position(|tab| tab.id == id));
+        let active = position(tabs.normal_active());
+        let mut session = Session::new(saved, active);
+        session.space = space_index(tabs.space);
+        // Одно пространство без имени и цвета — как сессия до пространств.
+        let default = tabs.spaces.len() == 1 && tabs.spaces[0].name == FIRST_SPACE && tabs.spaces[0].color == 0;
+        if !default {
+            session.spaces = tabs
+                .spaces
+                .iter()
+                .map(|space| SavedSpace {
+                    name: space.name.clone(),
+                    color: space.color,
+                    active: if space.id == tabs.space { active } else { position(tabs.space_active.get(&space.id).copied()) },
+                })
+                .collect();
+        }
+        session
     }
 
     /// Вкладки сессии восстанавливаются спящими: страницу создаст только выбор вкладки.
@@ -758,11 +910,11 @@ impl Engine {
         let id = tabs.allocate_id();
         let used = tabs.clock;
         let mut tab = Tab::new(id, url, "", None, used);
-        // Из страницы — в её режиме: ссылка из приватной не уйдёт в обычные.
-        tab.private = opener
-            .and_then(|opener| tabs.list.iter().find(|tab| tab.id == opener))
-            .map_or(tabs.private, |opener| opener.private);
-        let shown = tab.private == tabs.private;
+        // Из страницы — в её режиме и пространстве: ссылка из приватной не уйдёт в обычные.
+        let opener_tab = opener.and_then(|opener| tabs.list.iter().find(|tab| tab.id == opener));
+        tab.private = opener_tab.map_or(tabs.private, |opener| opener.private);
+        tab.space = opener_tab.filter(|opener| opener.section() != Section::Favorite).map_or(tabs.space, |opener| opener.space);
+        let shown = tabs.shows(&tab);
         tabs.insert(tab, opener);
         if shown && (!background || tabs.active.is_none()) {
             tabs.active = Some(id);
@@ -822,6 +974,11 @@ impl Engine {
 
     pub fn select(&self, id: TabId) {
         let mut tabs = self.tabs();
+        // Вкладка другого пространства (подсказка, звук, загрузка): идём в её пространство.
+        let space = tabs.list.iter().find(|tab| tab.id == id && tab.private == tabs.private && !tabs.shows(tab)).map(|tab| tab.space);
+        if let Some(space) = space {
+            tabs.select_space(space);
+        }
         if tabs.position(id).is_some() {
             // Уходим с вкладки — она использована до этой минуты.
             let (clock, previous) = (tabs.clock, tabs.active);
@@ -837,8 +994,8 @@ impl Engine {
     pub fn select_index(&self, index: usize) {
         let id = {
             let tabs = self.tabs();
-            let count = tabs.visible().count();
-            tabs.visible().nth(index.min(count.saturating_sub(1))).map(|tab| tab.id)
+            let count = tabs.shown().count();
+            tabs.shown().nth(index.min(count.saturating_sub(1))).map(|tab| tab.id)
         };
         if let Some(id) = id {
             self.select(id);
@@ -848,7 +1005,7 @@ impl Engine {
     pub fn select_offset(&self, offset: isize) {
         let id = {
             let tabs = self.tabs();
-            let ids: Vec<TabId> = tabs.visible().map(|tab| tab.id).collect();
+            let ids: Vec<TabId> = tabs.shown().map(|tab| tab.id).collect();
             let current = tabs.active.and_then(|id| ids.iter().position(|&tab| tab == id));
             current.map(|current| ids[(current as isize + offset).rem_euclid(ids.len() as isize) as usize])
         };
@@ -867,10 +1024,12 @@ impl Engine {
         if tabs.list[from].private && section != Section::Normal {
             return;
         }
-        // Место считаем среди вкладок своего режима, другие (спрятанные) не мешают.
-        let private = tabs.list[from].private;
-        let sections: Vec<Section> = tabs.list.iter().filter(|tab| tab.private == private).map(Tab::section).collect();
-        let from_shown = tabs.list[..from].iter().filter(|tab| tab.private == private).count();
+        // Место считаем среди показанных вкладок, другие (инкогнито, пространства) не мешают.
+        if !tabs.shows(&tabs.list[from]) {
+            return;
+        }
+        let sections: Vec<Section> = tabs.shown().map(Tab::section).collect();
+        let from_shown = tabs.list[..from].iter().filter(|tab| tabs.shows(tab)).count();
         let target = move_target(&sections, from_shown, section, index);
         tabs.freeze_rows();
         // Ушла первая в ряду — ряд остаётся, его начинает следующая.
@@ -881,7 +1040,11 @@ impl Engine {
             }
         }
         let mut tab = tabs.list.remove(from);
-        let shown: Vec<usize> = (0..tabs.list.len()).filter(|&i| tabs.list[i].private == private).collect();
+        // Из избранного (общего) — в текущее пространство.
+        if section != Section::Favorite {
+            tab.space = tabs.space;
+        }
+        let shown: Vec<usize> = (0..tabs.list.len()).filter(|&i| tabs.shows(&tabs.list[i])).collect();
         let target = match shown.get(target) {
             Some(&at) => at,
             None => shown.last().map_or_else(|| tabs.section_end(section), |&last| last + 1),
@@ -1073,7 +1236,7 @@ impl Engine {
             tabs.list
                 .iter()
                 .enumerate()
-                .filter(|(index, tab)| tab.id != keep && tab.pin.is_none() && tab.private == tabs.private && (!below || *index > at))
+                .filter(|(index, tab)| tab.id != keep && tab.pin.is_none() && tabs.shows(tab) && (!below || *index > at))
                 .map(|(_, tab)| tab.id)
                 .collect()
         };
@@ -1125,6 +1288,113 @@ impl Engine {
         self.tabs().private
     }
 
+    pub fn select_space(&self, id: SpaceId) {
+        self.tabs().select_space(id);
+        self.notify(AppEvent::TabsChanged);
+    }
+
+    /// По номеру в списке (`usize::MAX` — последнее) или соседнее, по кругу.
+    pub fn select_space_at(&self, index: Option<usize>, offset: isize) {
+        let mut tabs = self.tabs();
+        let count = tabs.spaces.len();
+        let current = tabs.space_index(tabs.space).unwrap_or(0);
+        let at = match index {
+            Some(index) => index.min(count - 1),
+            None => (current as isize + offset).rem_euclid(count as isize) as usize,
+        };
+        let id = tabs.spaces[at].id;
+        tabs.select_space(id);
+        drop(tabs);
+        self.notify(AppEvent::TabsChanged);
+    }
+
+    /// Новое пространство — следующим цветом, и сразу в него.
+    pub fn new_space(&self, name: String, color: u8) -> SpaceId {
+        let mut tabs = self.tabs();
+        let id = tabs.next_space;
+        tabs.next_space += 1;
+        tabs.spaces.push(Space { id, name, color });
+        tabs.select_space(id);
+        drop(tabs);
+        self.notify(AppEvent::TabsChanged);
+        id
+    }
+
+    pub fn space_count(&self) -> usize {
+        self.tabs().spaces.len()
+    }
+
+    pub fn edit_space(&self, id: SpaceId, change: impl FnOnce(&mut Space)) {
+        if let Some(space) = self.tabs().spaces.iter_mut().find(|space| space.id == id) {
+            change(space);
+        }
+        self.notify(AppEvent::TabsChanged);
+    }
+
+    /// Удалить пространство (последнее не удаляется): его закреплённые и обычные вкладки
+    /// закрываются без вопросов страниц, как при уборке в архив. Возвращает их адреса и названия.
+    pub fn delete_space(&self, id: SpaceId) -> Vec<(String, String)> {
+        let mut tabs = self.tabs();
+        let Some(index) = tabs.space_index(id).filter(|_| tabs.spaces.len() > 1) else {
+            return Vec::new();
+        };
+        if tabs.space == id {
+            let next = tabs.spaces[if index + 1 < tabs.spaces.len() { index + 1 } else { index - 1 }].id;
+            if tabs.private {
+                tabs.space = next;
+            } else {
+                tabs.select_space(next);
+            }
+        }
+        tabs.spaces.remove(index);
+        tabs.space_active.remove(&id);
+        let mut gone = Vec::new();
+        let ids: Vec<TabId> = tabs
+            .list
+            .iter_mut()
+            .filter(|tab| !tab.private && tab.space == id && tab.section() != Section::Favorite)
+            .map(|tab| {
+                let (url, title) = match &tab.pin {
+                    Some(pin) if tab.sleeping() => (pin.url.clone(), pin.title.clone()),
+                    _ => (tab.page.url.clone(), tab.page.title.clone()),
+                };
+                gone.push((url, title));
+                // Без закрепления — закроется совсем, а не уснёт.
+                tab.pin = None;
+                tab.id
+            })
+            .collect();
+        drop(tabs);
+        for id in ids {
+            self.discard(id);
+        }
+        self.notify(AppEvent::TabsChanged);
+        gone
+    }
+
+    /// Вкладку — в другое пространство, наверх своего раздела; избранное общее, его не переносим.
+    pub fn move_to_space(&self, id: TabId, space: SpaceId) {
+        let mut tabs = self.tabs();
+        let Some(from) = tabs.position(id) else {
+            return;
+        };
+        let tab = &tabs.list[from];
+        if tab.private || tab.space == space || tab.section() == Section::Favorite || tabs.space_index(space).is_none() {
+            return;
+        }
+        if tabs.active == Some(id) {
+            tabs.list[from].space = space;
+            tabs.select_neighbor(from);
+        }
+        let mut tab = tabs.list.remove(from);
+        tab.space = space;
+        // Закреплённая — в конец закреплённых, обычная — первой среди обычных: это одно место.
+        let at = tabs.section_end(Section::Pinned);
+        tabs.list.insert(at, tab);
+        drop(tabs);
+        self.notify(AppEvent::TabsChanged);
+    }
+
     /// Первый переход попапа: да — один раз. Окно, открытое сразу с адресом, до него без документа,
     /// и скрипт нового документа (скриптлеты) Chromium применяет только со следующего.
     fn take_fresh_popup(&self, id: TabId) -> bool {
@@ -1143,6 +1413,18 @@ impl Engine {
 
     pub fn is_private_tab(&self, id: TabId) -> bool {
         self.tabs().list.iter().any(|tab| tab.id == id && tab.private)
+    }
+
+    /// Настройка «скрывать IP-адрес»: обоим хранилищам сразу; обычного ещё нет — получит с первой
+    /// страницей (`on_after_created`), приватное — при создании.
+    pub fn set_hide_ip(&self, hide: bool) {
+        self.hide_ip.store(hide, Ordering::Relaxed);
+        let normal = self.browsers().into_iter().filter(|(id, _)| !self.is_private_tab(*id)).find_map(|(_, browser)| browser.host()?.request_context());
+        let applied = normal.is_some_and(|context| set_ip_policy(&context, hide));
+        self.hide_ip_applied.store(applied, Ordering::Relaxed);
+        if let Some(context) = self.private_context.lock().unwrap().as_ref() {
+            set_ip_policy(context, hide);
+        }
     }
 
     /// Окно — в инкогнито. Первую приватную вкладку откроет человек (панель новой вкладки).
@@ -1172,7 +1454,7 @@ impl Engine {
         let mut slot = self.private_context.lock().unwrap();
         if slot.is_none() {
             let settings = RequestContextSettings::default();
-            let mut handler = PrivateContextHandler::new(*self.private_prefs.lock().unwrap());
+            let mut handler = PrivateContextHandler::new(*self.private_prefs.lock().unwrap(), self.hide_ip.load(Ordering::Relaxed));
             *slot = request_context_create_context(Some(&settings), Some(&mut handler));
             crate::log!("private storage: {}", if slot.is_some() { "created" } else { "failed" });
         }
@@ -1272,6 +1554,15 @@ impl Engine {
     }
 
     fn on_after_created(&self, id: TabId, browser: &Browser) {
+        // Здесь, а не событием: первый переход страницы начнётся только после этого вызова, и
+        // ни один скрипт не застанет профиль без политики WebRTC.
+        if !self.hide_ip_applied.load(Ordering::Relaxed) && !self.is_private_tab(id) {
+            if let Some(context) = browser.host().and_then(|host| host.request_context()) {
+                let applied = set_ip_policy(&context, self.hide_ip.load(Ordering::Relaxed));
+                self.hide_ip_applied.store(applied, Ordering::Relaxed);
+                set_safe_browsing_off(&context);
+            }
+        }
         let (close, active) = {
             let mut tabs = self.tabs();
             let active = tabs.active == Some(id);
@@ -1318,8 +1609,10 @@ impl Engine {
         tab.opener = Some(opener);
         tab.fresh_popup = true;
         // Хранилище попапу Chromium даёт от открывшей страницы: и режим — её.
-        tab.private = tabs.list.iter().any(|tab| tab.id == opener && tab.private);
-        let shown = tab.private == tabs.private;
+        let opener_tab = tabs.list.iter().find(|tab| tab.id == opener);
+        tab.private = opener_tab.is_some_and(|opener| opener.private);
+        tab.space = opener_tab.filter(|opener| opener.section() != Section::Favorite).map_or(tabs.space, |opener| opener.space);
+        let shown = tabs.shows(&tab);
         tabs.insert(tab, Some(opener));
         if shown && (!background || tabs.active.is_none()) {
             tabs.active = Some(id);
@@ -1464,6 +1757,27 @@ pub fn decode_favicon(png: &[u8]) -> Option<egui::ColorImage> {
     favicon_pixels(&image)
 }
 
+/// Возможности Chromium, выключенные в Pilot: каждая найдена замером, см. docs/SECURITY.md
+/// «Фоновые обращения и слежка».
+pub const OFF_FEATURES: &[&str] = &[
+    // «Режим ИИ» поиска Google: при запуске спрашивает www.google.com, положен ли он (страна, язык).
+    "AimEnabled",
+    // Сверка часов с clients2.google.com.
+    "NetworkTimeServiceQuerying",
+    // Подсказки «оптимизации страниц» с серверов Google.
+    "OptimizationHints",
+    // Рекламные интерфейсы Privacy Sandbox: браузер сам считает интересы человека по истории,
+    // хранит рекламные группы, проводит аукционы и шлёт рекламным сетям отчёты о покупках.
+    "BrowsingTopics",
+    "Fledge",
+    "AdInterestGroupAPI",
+    "ConversionMeasurement",
+    "FencedFrames",
+];
+
+/// Их же части, которые выключаются только со стороны страницы (имена Blink).
+pub const OFF_PAGE_FEATURES: &[&str] = &["TopicsAPI", "AttributionReporting", "PrivateStateTokens", "FencedFrames"];
+
 wrap_app! {
     pub struct PilotApp {
         engine: Arc<Engine>,
@@ -1482,9 +1796,16 @@ wrap_app! {
                 return;
             };
             for (name, value) in &self.switches {
+                let list = name.ends_with("-features");
                 let name = CefString::from(name.as_str());
                 match value {
-                    Some(value) => command_line.append_switch_with_value(Some(&name), Some(&CefString::from(value.as_str()))),
+                    Some(value) => {
+                        // Списки возможностей дополняем: у CEF и в командной строке могут быть свои,
+                        // а повторный ключ заменил бы их.
+                        let old = CefString::from(&command_line.switch_value(Some(&name))).to_string();
+                        let value = if list && !old.is_empty() { format!("{old},{value}") } else { value.clone() };
+                        command_line.append_switch_with_value(Some(&name), Some(&CefString::from(value.as_str())));
+                    }
                     None => command_line.append_switch(Some(&name)),
                 }
             }
@@ -1585,10 +1906,46 @@ pub struct PrivatePrefs {
     pub do_not_track: bool,
 }
 
+/// Настройка профиля Chromium. `false` — не принята (причина в журнале).
+pub fn set_pref(context: &RequestContext, name: &str, fill: &dyn Fn(&Value)) -> bool {
+    let Some(mut value) = value_create() else {
+        return false;
+    };
+    fill(&value);
+    // Не пустая: пустую `CefString` cef-rs передаёт нулевым указателем, и CEF сразу отвечает
+    // отказом (`error` — обязательный параметр).
+    let mut error = CefString::from(" ");
+    let set = context.set_preference(Some(&CefString::from(name)), Some(&mut value), Some(&mut error)) != 0;
+    if !set {
+        crate::log!("settings: {name}: {error}");
+    }
+    set
+}
+
+/// WebRTC (звонки, видеосвязь) умеет слать пакеты мимо прокси, и сайт видит настоящий адрес
+/// компьютера. `disable_non_proxied_udp`: только через прокси, без прокси — только TCP; адресов
+/// компьютера страница не получает вовсе. Ключ `--force-webrtc-ip-handling-policy` не годится:
+/// его читает один content_shell.
+fn set_ip_policy(context: &RequestContext, hide: bool) -> bool {
+    let policy = if hide { "disable_non_proxied_udp" } else { "default" };
+    set_pref(context, "webrtc.ip_handling_policy", &|value| {
+        value.set_string(Some(&CefString::from(policy)));
+    })
+}
+
+/// Safe Browsing без ключа Google не работает (на запрос списков сервер отвечает 400), но раз в
+/// полчаса стучится к safebrowsing.googleapis.com. Выключаем, пока защиты за ним нет.
+fn set_safe_browsing_off(context: &RequestContext) {
+    set_pref(context, "safebrowsing.enabled", &|value| {
+        value.set_bool(0);
+    });
+}
+
 // Приватное хранилище готово: его настройки. Сторонние cookies в нём закрыты всегда, как в Chrome.
 wrap_request_context_handler! {
     struct PrivateContextHandler {
         prefs: PrivatePrefs,
+        hide_ip: bool,
     }
 
     impl RequestContextHandler {
@@ -1596,23 +1953,14 @@ wrap_request_context_handler! {
             let Some(context) = context else {
                 return;
             };
-            let set = |name: &str, value: &dyn Fn(&Value)| {
-                let Some(mut boxed) = value_create() else {
-                    return;
-                };
-                value(&boxed);
-                // Не пустая: пустую строку cef-rs передаёт нулём, и CEF сразу отказывает.
-                let mut error = CefString::from(" ");
-                if context.set_preference(Some(&CefString::from(name)), Some(&mut boxed), Some(&mut error)) == 0 {
-                    crate::log!("private storage: {name}: {error}");
-                }
-            };
-            set("profile.cookie_controls_mode", &|value| {
+            set_pref(context, "profile.cookie_controls_mode", &|value| {
                 value.set_int(1);
             });
-            set("enable_do_not_track", &|value| {
+            set_pref(context, "enable_do_not_track", &|value| {
                 value.set_bool(i32::from(self.prefs.do_not_track));
             });
+            set_ip_policy(context, self.hide_ip);
+            set_safe_browsing_off(context);
         }
     }
 }
@@ -2242,9 +2590,9 @@ wrap_resource_request_handler! {
                 return ReturnValue::CONTINUE;
             };
             let resource = request.resource_type();
-            if sys::cef_resource_type_t::from(resource) == sys::cef_resource_type_t::RT_MAIN_FRAME {
+            let main = sys::cef_resource_type_t::from(resource) == sys::cef_resource_type_t::RT_MAIN_FRAME;
+            if main {
                 super::shield::reset(self.tab);
-                return ReturnValue::CONTINUE;
             }
             let url = CefString::from(&request.url()).to_string();
             let page = browser
@@ -2253,20 +2601,116 @@ wrap_resource_request_handler! {
                 .unwrap_or_default();
             let document = frame.map(|frame| CefString::from(&frame.url()).to_string()).unwrap_or_default();
             let method = CefString::from(&request.method()).to_string();
-            if super::shield::check(&url, &page, &document, resource, &method) {
-                super::shield::note_blocked(self.tab);
-                self.engine.notify(AppEvent::Blocked(self.tab));
-                return ReturnValue::CANCEL;
+            match super::shield::check(&url, &page, &document, resource, &method) {
+                Verdict::Block => {
+                    super::shield::note_blocked(self.tab);
+                    self.engine.notify(AppEvent::Blocked(self.tab));
+                    return ReturnValue::CANCEL;
+                }
+                // Новый адрес запроса Chromium принимает как перенаправление.
+                Verdict::Clean(clean) => {
+                    request.set_url(Some(&CefString::from(clean.as_str())));
+                    if main {
+                        log_cleaned(&self.engine, self.tab, &url, &clean);
+                    }
+                }
+                Verdict::Pass => {}
             }
             ReturnValue::CONTINUE
         }
+
+        // Метки отслеживания часто дописывает сервер, перенаправляя (щелчок по рекламе, рассылка).
+        fn on_resource_redirect(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _response: Option<&mut Response>,
+            new_url: Option<&mut CefString>,
+        ) {
+            let (Some(request), Some(new_url)) = (request, new_url) else {
+                return;
+            };
+            let resource = request.resource_type();
+            let url = new_url.to_string();
+            let page = browser
+                .and_then(|browser| browser.main_frame())
+                .map(|frame| CefString::from(&frame.url()).to_string())
+                .unwrap_or_default();
+            let document = frame.map(|frame| CefString::from(&frame.url()).to_string()).unwrap_or_default();
+            let method = CefString::from(&request.method()).to_string();
+            if let Verdict::Clean(clean) = super::shield::check(&url, &page, &document, resource, &method) {
+                if new_url.try_set(&clean) && sys::cef_resource_type_t::from(resource) == sys::cef_resource_type_t::RT_MAIN_FRAME {
+                    log_cleaned(&self.engine, self.tab, &url, &clean);
+                }
+            }
+        }
+    }
+}
+
+/// В журнал — сайт и сколько меток убрано; адреса приватных вкладок в журнал не идут.
+fn log_cleaned(engine: &Engine, tab: TabId, url: &str, clean: &str) {
+    if !engine.is_private_tab(tab) {
+        let count = |url: &str| url.split_once('?').map_or(0, |(_, query)| query.split('#').next().unwrap_or("").split('&').count());
+        crate::log!("adblock: tab {tab}: {} tracking parameters removed, {}", count(url).saturating_sub(count(clean)), super::tidy::hostname(clean));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Tab, Tabs, favorite_rows, is_web_url, move_target, site};
-    use crate::shared::session::{Pin, SavedTab, Session};
+    use super::{Section, Space, Tab, Tabs, favorite_rows, is_web_url, move_target, site};
+    use crate::shared::session::{Pin, SavedSpace, SavedTab, Session};
+
+    #[test]
+    fn spaces_keep_their_tabs_and_share_favorites() {
+        let mut tabs = Tabs::default();
+        tabs.spaces.push(Space { id: 1, name: "Дом".into(), color: 2 });
+        let favorite = Pin { url: "https://mail.test/".into(), title: "Mail".into(), favorite: true, row: false };
+        tabs.list.push(Tab::new(0, "https://mail.test/", "", Some(favorite), 0));
+        for (id, space) in [(1, 0), (2, 1), (3, 0), (4, 1)] {
+            let mut tab = Tab::new(id, "https://a.test/", "", None, 0);
+            tab.space = space;
+            tabs.list.push(tab);
+        }
+        let shown = |tabs: &Tabs| tabs.shown().map(|tab| tab.id).collect::<Vec<_>>();
+        tabs.active = Some(3);
+        assert_eq!(shown(&tabs), [0, 1, 3]);
+        tabs.select_space(1);
+        assert_eq!(shown(&tabs), [0, 2, 4], "favorites in every space");
+        assert_eq!(tabs.active, Some(2), "first tab of a space seen for the first time, not a favorite");
+        tabs.active = Some(4);
+        tabs.select_space(0);
+        assert_eq!(tabs.active, Some(3), "each space remembers its tab");
+        tabs.remove(3);
+        assert_eq!(tabs.active, Some(1), "neighbour in the same space");
+
+        // Сессия: пространства, их активные вкладки, вкладки по пространствам.
+        let session = Session {
+            spaces: vec![
+                SavedSpace { name: "Работа".into(), color: 0, active: Some(1) },
+                SavedSpace { name: "Дом".into(), color: 2, active: Some(2) },
+            ],
+            space: 1,
+            ..Session::new(
+                vec![
+                    SavedTab { url: "https://w.test/".into(), title: String::new(), pin: None, used: 0, space: 0 },
+                    SavedTab { url: "https://x.test/".into(), title: String::new(), pin: None, used: 0, space: 0 },
+                    SavedTab { url: "https://h.test/".into(), title: String::new(), pin: None, used: 0, space: 1 },
+                    SavedTab { url: "https://lost.test/".into(), title: String::new(), pin: None, used: 0, space: 7 },
+                ],
+                Some(2),
+            )
+        };
+        let mut tabs = Tabs::default();
+        tabs.restore(session, |_| true);
+        assert_eq!(tabs.spaces.iter().map(|space| space.name.as_str()).collect::<Vec<_>>(), ["Работа", "Дом"]);
+        assert_eq!(tabs.space, 1);
+        assert_eq!(tabs.list[tabs.position(tabs.active.unwrap()).unwrap()].page.url, "https://h.test/");
+        assert_eq!(tabs.list.iter().find(|tab| tab.page.url == "https://lost.test/").unwrap().space, 1, "unknown space: the last one");
+        tabs.select_space(0);
+        assert_eq!(tabs.list[tabs.position(tabs.active.unwrap()).unwrap()].page.url, "https://x.test/");
+        assert!(tabs.list.iter().all(|tab| tab.section() == Section::Normal));
+    }
 
     #[test]
     fn pinned_tab_keeps_its_address() {
@@ -2280,7 +2724,7 @@ mod tests {
         assert_eq!(tab.pin_now(), Some(pin.clone()), "navigation does not move the pin");
 
         // Перезапуск: закреплённая — на своём адресе, обычная — где была.
-        let saved = |url: &str, pin| SavedTab { url: url.into(), title: "Other".into(), pin, used: 0 };
+        let saved = |url: &str, pin| SavedTab { url: url.into(), title: "Other".into(), pin, used: 0, space: 0 };
         let session = Session::new(vec![saved("https://other.test/", Some(pin)), saved("https://b.test/", None)], Some(0));
         let mut tabs = Tabs::default();
         tabs.restore(session, |_| true);
