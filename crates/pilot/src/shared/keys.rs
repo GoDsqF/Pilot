@@ -19,6 +19,9 @@ pub fn shortcut(ctrl: bool, shift: bool, alt: bool, key: Key) -> Option<Command>
         (true, true, false, Key::M) => SelectSounding,
         (true, true, false, Key::N) => TogglePrivate,
         (true, false, false, Key::S) => ToggleSidebar,
+        // Разделение: рядом новая вкладка; вынуть активную (Shift+\ — это «|»).
+        (true, false, false, Key::Backslash) => NewTabBeside,
+        (true, true, false, Key::Backslash | Key::Pipe) => Unsplit(None),
         (true, false, false, Key::Comma) => OpenSettings,
         (true, false, false, Key::F) => Find,
         (false, shift, false, Key::F3) | (true, shift, false, Key::G) => FindAgain(!shift),
@@ -56,6 +59,7 @@ pub fn from_virtual_key(code: i32) -> Option<Key> {
         0x6B | 0xBB => Key::Plus,
         0x6D | 0xBD => Key::Minus,
         0xBC => Key::Comma,
+        0xDC => Key::Backslash,
         0x43 => Key::C,
         0x44 => Key::D,
         0x46 => Key::F,
@@ -94,6 +98,10 @@ mod tests {
         assert_eq!(shortcut(true, true, false, Key::M), Some(Command::SelectSounding));
         assert_eq!(ctrl(Key::M), None);
         assert_eq!(ctrl(Key::S), Some(Command::ToggleSidebar));
+        assert_eq!(ctrl(Key::Backslash), Some(Command::NewTabBeside));
+        assert_eq!(shortcut(true, true, false, Key::Backslash), Some(Command::Unsplit(None)));
+        assert_eq!(shortcut(true, true, false, Key::Pipe), Some(Command::Unsplit(None)), "Shift+\\ types |");
+        assert_eq!(shortcut(false, false, false, Key::Backslash), None);
         assert_eq!(ctrl(Key::Tab), Some(Command::SelectOffset(1)));
         assert_eq!(shortcut(true, true, false, Key::Tab), Some(Command::SelectOffset(-1)));
         assert_eq!(ctrl(Key::Num1), Some(Command::SelectIndex(0)));
@@ -140,6 +148,7 @@ mod tests {
         assert_eq!(from_virtual_key(0x54), Some(Key::T));
         assert_eq!(from_virtual_key(0x46), Some(Key::F));
         assert_eq!(from_virtual_key(0x72), Some(Key::F3));
+        assert_eq!(from_virtual_key(0xDC), Some(Key::Backslash));
         assert_eq!(from_virtual_key(0x41), None);
     }
 }

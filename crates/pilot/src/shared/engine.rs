@@ -161,6 +161,16 @@ pub enum Command {
     SetSpaceColor(SpaceId, u8),
     DeleteSpace(SpaceId),
     MoveToSpace(TabId, SpaceId),
+    /// Разделение (вкладки рядом в окне): вкладку — рядом с активной; адрес — новой вкладкой рядом;
+    /// панель новой вкладки, чей выбор откроется рядом (Ctrl+\); вынуть вкладку из разделения
+    /// (`None` — активную, Ctrl+Shift+\); разъединить всё разделение вкладки; доли ширины панелей
+    /// текущего разделения (тянут зазор).
+    SplitWith(TabId),
+    OpenBeside(String),
+    NewTabBeside,
+    Unsplit(Option<TabId>),
+    UnsplitAll(TabId),
+    ResizeSplit(Vec<f32>),
     /// Блокировщик на сайте (`tidy::site`): `false` — сайт в исключениях.
     SetAdblockSite(String, bool),
     ToggleSidebar,
@@ -320,6 +330,11 @@ pub struct PageState {
     pub loaded: bool,
 }
 
+/// Сколько вкладок рядом в одном разделении, не больше.
+pub const MAX_PANES: usize = 4;
+/// Доля ширины панели, не меньше.
+const MIN_PANE_SHARE: f32 = 0.05;
+
 /// Сколько плиток избранного в ряду, не больше.
 pub const FAVORITE_ROW: usize = 3;
 
@@ -375,9 +390,25 @@ pub struct TabsView {
     pub active: Option<TabId>,
     pub spaces: Vec<Space>,
     pub space: SpaceId,
+    /// Разделения: вкладки каждого, слева направо (в `tabs` они стоят подряд).
+    pub splits: Vec<Vec<TabId>>,
+    /// Что в окне сейчас: разделение активной вкладки с долями ширины, иначе она одна.
+    pub panes: Vec<(TabId, f32)>,
 }
 
 impl TabsView {
+    /// Разделение, в котором вкладка.
+    pub fn split_of(&self, id: TabId) -> Option<&[TabId]> {
+        self.splits.iter().find(|split| split.contains(&id)).map(Vec::as_slice)
+    }
+
+    /// Активную можно разделить ещё: она есть, не избранная (избранное общее для пространств),
+    /// панелей меньше `MAX_PANES`.
+    pub fn can_split(&self) -> bool {
+        let active = self.active.and_then(|active| self.tabs.iter().find(|tab| tab.id == active));
+        active.is_some_and(|tab| !tab.favorite) && self.panes.len() < MAX_PANES
+    }
+
     /// В сайдбаре текущего пространства: его вкладки и общее избранное (инкогнито — все).
     pub fn shows(&self, tab: &TabInfo) -> bool {
         tab.favorite || tab.private || tab.space == self.space
@@ -467,9 +498,29 @@ impl Tab {
     }
 }
 
+/// Разделение: вкладки рядом в окне, столбцами. В списке стоят подряд, в одном разделе и
+/// пространстве; избранного в нём нет.
+struct Split {
+    /// Слева направо.
+    tabs: Vec<TabId>,
+    /// Доли ширины, в сумме 1.
+    sizes: Vec<f32>,
+}
+
+/// Доли в сумме 1; негодные (ноль, не число) — поровну.
+fn normalize(sizes: &mut [f32]) {
+    let total: f32 = sizes.iter().sum();
+    let valid = total.is_finite() && sizes.iter().all(|size| size.is_finite() && *size > 0.0);
+    let equal = 1.0 / sizes.len().max(1) as f32;
+    for size in sizes {
+        *size = if valid { *size / total } else { equal };
+    }
+}
+
 struct Tabs {
     /// По разделам: избранное, закреплённые, обычные.
     list: Vec<Tab>,
+    splits: Vec<Split>,
     active: Option<TabId>,
     next_id: TabId,
     closed: Vec<String>,
@@ -495,6 +546,7 @@ impl Default for Tabs {
     fn default() -> Self {
         Self {
             list: Vec::new(),
+            splits: Vec::new(),
             active: None,
             next_id: 0,
             closed: Vec::new(),
@@ -576,6 +628,218 @@ impl Tabs {
         self.list.iter().position(|tab| tab.id == id)
     }
 
+    fn split_index(&self, id: TabId) -> Option<usize> {
+        self.splits.iter().position(|split| split.tabs.contains(&id))
+    }
+
+    /// Строка сайдбара: всё разделение вкладки или она одна, по порядку списка.
+    fn group(&self, id: TabId) -> Vec<TabId> {
+        self.split_index(id).map_or_else(|| vec![id], |at| self.splits[at].tabs.clone())
+    }
+
+    /// Что в окне: разделение активной вкладки с долями ширины, иначе она одна.
+    fn panes(&self) -> Vec<(TabId, f32)> {
+        let Some(active) = self.active else {
+            return Vec::new();
+        };
+        match self.split_index(active) {
+            Some(at) => {
+                let split = &self.splits[at];
+                split.tabs.iter().copied().zip(split.sizes.iter().copied()).collect()
+            }
+            None => vec![(active, 1.0)],
+        }
+    }
+
+    /// Соседняя панель разделения: справа, иначе слева.
+    fn beside(&self, id: TabId) -> Option<TabId> {
+        let split = &self.splits[self.split_index(id)?];
+        let pane = split.tabs.iter().position(|&tab| tab == id)?;
+        let left = pane.checked_sub(1).and_then(|left| split.tabs.get(left));
+        split.tabs.get(pane + 1).or(left).copied()
+    }
+
+    /// Вынуть из разделения: остальные делят ширину в прежних долях, осталась одна — разделения
+    /// нет. В списке вынутая встаёт под разделением: его вкладки стоят подряд.
+    fn unsplit(&mut self, id: TabId) {
+        let Some(at) = self.split_index(id) else {
+            return;
+        };
+        let split = &mut self.splits[at];
+        split.sizes.remove(split.tabs.iter().position(|&tab| tab == id).unwrap_or(0));
+        split.tabs.retain(|&tab| tab != id);
+        if split.tabs.len() < 2 {
+            self.splits.remove(at);
+            return;
+        }
+        normalize(&mut split.sizes);
+        let last = split.tabs.last().copied();
+        let last = last.and_then(|last| self.position(last));
+        if let Some((from, last)) = self.position(id).zip(last).filter(|(from, last)| from < last) {
+            let tab = self.list.remove(from);
+            self.list.insert(last, tab);
+        }
+    }
+
+    /// Вкладку — рядом с активной, справа от неё, и активной становится она. Встаёт в раздел и
+    /// пространство активной (рядом с закреплённой — закреплена, рядом с обычной — обычная), из
+    /// прежнего разделения уходит. `false` — нельзя: активной нет, одна из двух избранная (избранное
+    /// общее для пространств), разный режим окна, панелей уже `MAX_PANES`.
+    fn split_with(&mut self, id: TabId) -> bool {
+        let Some(anchor) = self.active.filter(|&anchor| anchor != id) else {
+            return false;
+        };
+        let (Some(anchor_tab), Some(tab)) = (self.list.iter().find(|tab| tab.id == anchor), self.list.iter().find(|tab| tab.id == id)) else {
+            return false;
+        };
+        if anchor_tab.section() == Section::Favorite || tab.section() == Section::Favorite || tab.private != anchor_tab.private {
+            return false;
+        }
+        let (space, pinned) = (anchor_tab.space, anchor_tab.pin.is_some());
+        let own = self.split_index(anchor);
+        if own.is_some_and(|at| self.splits[at].tabs.contains(&id)) {
+            self.active = Some(id);
+            return true;
+        }
+        if own.is_some_and(|at| self.splits[at].tabs.len() >= MAX_PANES) {
+            return false;
+        }
+        self.unsplit(id);
+        let Some(from) = self.position(id) else {
+            return false;
+        };
+        let mut tab = self.list.remove(from);
+        tab.space = space;
+        tab.pin = match (pinned, tab.pin.take()) {
+            (false, _) => None,
+            (true, Some(pin)) => Some(pin),
+            (true, None) => Some(Pin { url: tab.page.url.clone(), title: tab.page.title.clone(), favorite: false, row: false }),
+        };
+        let at = self.position(anchor).map_or(self.list.len(), |at| at + 1);
+        self.list.insert(at, tab);
+        match self.split_index(anchor) {
+            Some(at) => {
+                let split = &mut self.splits[at];
+                let pane = split.tabs.iter().position(|&tab| tab == anchor).unwrap_or(0) + 1;
+                // Новая панель — равная доля, остальные сжимаются в прежних пропорциях.
+                let share = 1.0 / (split.tabs.len() + 1) as f32;
+                for size in &mut split.sizes {
+                    *size *= 1.0 - share;
+                }
+                split.tabs.insert(pane, id);
+                split.sizes.insert(pane, share);
+            }
+            None => self.splits.push(Split { tabs: vec![anchor, id], sizes: vec![0.5, 0.5] }),
+        }
+        self.active = Some(id);
+        true
+    }
+
+    /// Доли ширины панелей текущего разделения.
+    fn resize_split(&mut self, sizes: &[f32]) {
+        let Some(at) = self.active.and_then(|active| self.split_index(active)) else {
+            return;
+        };
+        let split = &mut self.splits[at];
+        if sizes.len() == split.sizes.len() && sizes.iter().all(|size| size.is_finite() && *size >= MIN_PANE_SHARE) {
+            split.sizes = sizes.to_vec();
+            normalize(&mut split.sizes);
+        }
+    }
+
+    /// Строку сайдбара (вкладку или всё её разделение) — в раздел `section`, на место `index` среди
+    /// его строк, как они показаны до перемещения (вместе с ней самой). Разделы не перемешиваются.
+    fn move_group(&mut self, id: TabId, section: Section, index: usize) {
+        let Some(from) = self.position(id) else {
+            return;
+        };
+        // Приватную не закрепить: закреплённые живут в сессии. Место считаем среди показанных
+        // вкладок, другие (инкогнито, пространства) не мешают.
+        if (self.list[from].private && section != Section::Normal) || !self.shows(&self.list[from]) {
+            return;
+        }
+        // В избранное (оно общее для пространств) — одна вкладка, без разделения.
+        if section == Section::Favorite {
+            self.unsplit(id);
+        }
+        let group = self.group(id);
+        let Some(from) = self.position(group[0]) else {
+            return;
+        };
+        self.freeze_rows();
+        // Ушла первая в ряду — ряд остаётся, его начинает следующая.
+        if section != Section::Favorite && self.list[from].section() == Section::Favorite {
+            let start = self.list[from].pin.as_ref().is_some_and(|pin| pin.row);
+            if let Some(next) = self.list.get_mut(from + 1).and_then(|tab| tab.pin.as_mut()).filter(|pin| pin.favorite) {
+                next.row |= start;
+            }
+        }
+        // Строки раздела: первая вкладка каждой.
+        let mut rows: Vec<TabId> = self
+            .shown()
+            .filter(|tab| tab.section() == section && self.group(tab.id)[0] == tab.id)
+            .map(|tab| tab.id)
+            .collect();
+        let own = rows.iter().position(|&row| row == group[0]);
+        let index = if own.is_some_and(|own| own < index) { index - 1 } else { index };
+        rows.retain(|&row| row != group[0]);
+        let moved: Vec<Tab> = group.iter().filter_map(|&tab| self.position(tab)).collect::<Vec<_>>().into_iter().rev().map(|at| self.list.remove(at)).collect();
+        let at = match (rows.get(index), rows.last()) {
+            (Some(&row), _) => self.position(row),
+            (None, Some(&last)) => self.group(last).last().and_then(|&tab| self.position(tab)).map(|at| at + 1),
+            (None, None) => None,
+        };
+        // Показанных строк в разделе нет: закреплённая — в его конец, обычная — в его начало.
+        let at = at.unwrap_or_else(|| self.section_end(section.min(Section::Pinned)));
+        // `moved` — с конца: каждая встаёт на одно и то же место, перед вставленной до неё.
+        for mut tab in moved {
+            // Из избранного (общего) — в текущее пространство.
+            if section != Section::Favorite {
+                tab.space = self.space;
+            }
+            // Адрес, на который вернётся выгруженная, сохраняем и при переходе избранное ↔ закреплённые.
+            let pin = tab.pin.take().unwrap_or_else(|| Pin {
+                url: tab.page.url.clone(),
+                title: tab.page.title.clone(),
+                favorite: false,
+                row: false,
+            });
+            // Пришедшая в избранное встаёт в последний ряд, если там есть место (`favorite_rows`).
+            let row = pin.favorite && section == Section::Favorite && pin.row;
+            tab.pin = match section {
+                Section::Favorite => Some(Pin { favorite: true, row, ..pin }),
+                Section::Pinned => Some(Pin { favorite: false, row: false, ..pin }),
+                Section::Normal => None,
+            };
+            self.list.insert(at, tab);
+        }
+    }
+
+    /// Строку сайдбара — в другое пространство, наверх своего раздела; избранное общее, его не
+    /// переносим.
+    fn move_to_space(&mut self, id: TabId, space: SpaceId) {
+        let Some(from) = self.position(id) else {
+            return;
+        };
+        let tab = &self.list[from];
+        if tab.private || tab.space == space || tab.section() == Section::Favorite || self.space_index(space).is_none() {
+            return;
+        }
+        let group = self.group(id);
+        for tab in self.list.iter_mut().filter(|tab| group.contains(&tab.id)) {
+            tab.space = space;
+        }
+        if self.active.is_some_and(|active| group.contains(&active)) {
+            self.select_neighbor(from);
+        }
+        // Закреплённая — в конец закреплённых, обычная — первой среди обычных: это одно место.
+        let moved: Vec<Tab> = group.iter().filter_map(|&tab| self.position(tab)).collect::<Vec<_>>().into_iter().rev().map(|at| self.list.remove(at)).collect();
+        let at = self.section_end(Section::Pinned);
+        for tab in moved {
+            self.list.insert(at, tab);
+        }
+    }
+
     /// Ряды избранного — явно, чтобы перемещения не переставляли остальные плитки.
     fn freeze_rows(&mut self) {
         let favorites = || self.list.iter().filter_map(|tab| tab.pin.as_ref().filter(|pin| pin.favorite));
@@ -602,8 +866,9 @@ impl Tabs {
         let index = if tab.pin.is_some() {
             self.section_end(tab.section())
         } else {
+            // Под открывшей; она в разделении — под ним: его вкладки стоят подряд.
             opener
-                .and_then(|opener| self.position(opener))
+                .and_then(|opener| self.group(opener).last().and_then(|&last| self.position(last)))
                 .map_or(pinned, |index| (index + 1).max(pinned))
         };
         self.list.insert(index, tab);
@@ -626,6 +891,7 @@ impl Tabs {
         self.space = space_of(session.space);
         let mut active = None;
         let mut space_active = std::collections::HashMap::new();
+        let mut groups: Vec<(u32, Vec<(TabId, f32)>)> = Vec::new();
         for (index, saved) in session.tabs.into_iter().enumerate() {
             // Закреплённая возвращается на свой адрес, а не туда, куда с него ушли.
             let (url, title) = match &saved.pin {
@@ -641,6 +907,12 @@ impl Tabs {
             tab.space = space_of(saved.space);
             let at = self.section_end(tab.section());
             self.list.insert(at, tab);
+            if let Some(number) = saved.split {
+                match groups.iter_mut().find(|(group, _)| *group == number) {
+                    Some((_, members)) => members.push((id, saved.split_size)),
+                    None => groups.push((number, vec![(id, saved.split_size)])),
+                }
+            }
             if session.active == Some(index) {
                 active = Some(id);
             }
@@ -648,6 +920,23 @@ impl Tabs {
                 if saved_space.active == Some(index) {
                     space_active.insert(space as SpaceId, id);
                 }
+            }
+        }
+        for (_, mut members) in groups {
+            members.truncate(MAX_PANES);
+            // Файл могли править: разделение — только вкладки подряд, одного раздела и пространства.
+            let at = |index: usize| self.position(members[index].0).map(|at| &self.list[at]);
+            let together = (1..members.len()).all(|index| {
+                let (Some(first), Some(tab)) = (at(0), at(index)) else {
+                    return false;
+                };
+                self.position(tab.id) == self.position(first.id).map(|at| at + index) && tab.section() == first.section() && tab.space == first.space
+            });
+            let favorite = at(0).is_none_or(|tab| tab.section() == Section::Favorite);
+            if members.len() >= 2 && together && !favorite {
+                let (tabs, mut sizes): (Vec<TabId>, Vec<f32>) = members.into_iter().unzip();
+                normalize(&mut sizes);
+                self.splits.push(Split { tabs, sizes });
             }
         }
         space_active.remove(&self.space);
@@ -676,11 +965,17 @@ impl Tabs {
             return;
         };
         if self.active == Some(id) {
-            match self.list[index].opener.filter(|&opener| self.position(opener).is_some()) {
-                Some(opener) => self.active = Some(opener),
+            // Закрыта панель разделения — активной становится соседняя панель, а не соседняя строка.
+            let opener = self.list[index].opener.filter(|&opener| self.position(opener).is_some());
+            match self.beside(id).or(opener) {
+                Some(next) => self.active = Some(next),
                 None => self.select_neighbor(index),
             }
         }
+        self.unsplit(id);
+        let Some(index) = self.position(id) else {
+            return;
+        };
         let tab = self.list.remove(index);
         if !self.exiting && tab.pin.is_none() && !tab.page.url.is_empty() && tab.private == self.private {
             let closed = if tab.private { &mut self.closed_private } else { &mut self.closed };
@@ -694,20 +989,6 @@ impl Tabs {
             self.leave_private();
         }
     }
-}
-
-/// Куда встанет вкладка из `from`, если положить её в раздел `section` на место `index`
-/// (индекс в разделе до перемещения, вместе с ней самой). Разделы не перемешиваются.
-fn move_target(sections: &[Section], from: usize, section: Section, index: usize) -> usize {
-    let mut index = index;
-    let own = sections[..from].iter().filter(|&&s| s == section).count();
-    if sections[from] == section && own < index {
-        index -= 1;
-    }
-    let rest = sections.iter().enumerate().filter(|&(i, _)| i != from).map(|(_, &s)| s);
-    let start = rest.clone().filter(|&s| s < section).count();
-    let len = rest.filter(|&s| s == section).count();
-    start + index.min(len)
 }
 
 pub struct Engine {
@@ -827,6 +1108,13 @@ impl Engine {
             active: tabs.active,
             spaces: tabs.spaces.clone(),
             space: tabs.space,
+            splits: tabs
+                .splits
+                .iter()
+                .filter(|split| tabs.visible().any(|tab| split.tabs.contains(&tab.id)))
+                .map(|split| split.tabs.clone())
+                .collect(),
+            panes: tabs.panes(),
         }
     }
 
@@ -869,12 +1157,21 @@ impl Engine {
         let normal = || tabs.list.iter().filter(|tab| !tab.private);
         let space_index = |id: SpaceId| tabs.space_index(id).unwrap_or(0);
         let saved = normal()
-            .map(|tab| SavedTab {
-                url: tab.page.url.clone(),
-                title: tab.page.title.clone(),
-                pin: tab.pin_now(),
-                used: tab.used,
-                space: if tab.section() == Section::Favorite { 0 } else { space_index(tab.space) },
+            .map(|tab| {
+                let split = tabs.split_index(tab.id);
+                let share = split.and_then(|at| {
+                    let split = &tabs.splits[at];
+                    split.tabs.iter().position(|&member| member == tab.id).map(|pane| split.sizes[pane])
+                });
+                SavedTab {
+                    url: tab.page.url.clone(),
+                    title: tab.page.title.clone(),
+                    pin: tab.pin_now(),
+                    used: tab.used,
+                    space: if tab.section() == Section::Favorite { 0 } else { space_index(tab.space) },
+                    split: split.map(|at| at as u32),
+                    split_size: share.unwrap_or(0.0),
+                }
             })
             .collect();
         let position = |id: Option<TabId>| id.and_then(|id| normal().position(|tab| tab.id == id));
@@ -922,13 +1219,15 @@ impl Engine {
         id
     }
 
-    pub fn sleeping_active(&self) -> Option<TabId> {
+    /// Спящие вкладки, которым пора в окно: активная и её соседи по разделению.
+    pub fn sleeping_panes(&self) -> Vec<TabId> {
         let tabs = self.tabs();
-        let active = tabs.active?;
+        let panes = tabs.panes();
         tabs.list
             .iter()
-            .find(|tab| tab.id == active && tab.sleeping())
+            .filter(|tab| tab.sleeping() && panes.iter().any(|(pane, _)| *pane == tab.id))
             .map(|tab| tab.id)
+            .collect()
     }
 
     /// Создаёт страницу спящей вкладки.
@@ -1014,57 +1313,9 @@ impl Engine {
         }
     }
 
-    /// Перемещение в секцию закреплённых или обычных; `index` — место в секции.
+    /// Строку сайдбара (вкладку или её разделение) — в раздел, на место `index` среди его строк.
     pub fn move_tab(&self, id: TabId, section: Section, index: usize) {
-        let mut tabs = self.tabs();
-        let Some(from) = tabs.position(id) else {
-            return;
-        };
-        // Приватную не закрепить: закреплённые живут в сессии.
-        if tabs.list[from].private && section != Section::Normal {
-            return;
-        }
-        // Место считаем среди показанных вкладок, другие (инкогнито, пространства) не мешают.
-        if !tabs.shows(&tabs.list[from]) {
-            return;
-        }
-        let sections: Vec<Section> = tabs.shown().map(Tab::section).collect();
-        let from_shown = tabs.list[..from].iter().filter(|tab| tabs.shows(tab)).count();
-        let target = move_target(&sections, from_shown, section, index);
-        tabs.freeze_rows();
-        // Ушла первая в ряду — ряд остаётся, его начинает следующая.
-        if section != Section::Favorite && tabs.list[from].section() == Section::Favorite {
-            let start = tabs.list[from].pin.as_ref().is_some_and(|pin| pin.row);
-            if let Some(next) = tabs.list.get_mut(from + 1).and_then(|tab| tab.pin.as_mut()).filter(|pin| pin.favorite) {
-                next.row |= start;
-            }
-        }
-        let mut tab = tabs.list.remove(from);
-        // Из избранного (общего) — в текущее пространство.
-        if section != Section::Favorite {
-            tab.space = tabs.space;
-        }
-        let shown: Vec<usize> = (0..tabs.list.len()).filter(|&i| tabs.shows(&tabs.list[i])).collect();
-        let target = match shown.get(target) {
-            Some(&at) => at,
-            None => shown.last().map_or_else(|| tabs.section_end(section), |&last| last + 1),
-        };
-        // Адрес, на который вернётся выгруженная, сохраняем и при переходе избранное ↔ закреплённые.
-        let pin = tab.pin.take().unwrap_or_else(|| Pin {
-            url: tab.page.url.clone(),
-            title: tab.page.title.clone(),
-            favorite: false,
-            row: false,
-        });
-        // Пришедшая в избранное встаёт в последний ряд, если там есть место (`favorite_rows`).
-        let row = pin.favorite && section == Section::Favorite && pin.row;
-        tab.pin = match section {
-            Section::Favorite => Some(Pin { favorite: true, row, ..pin }),
-            Section::Pinned => Some(Pin { favorite: false, row: false, ..pin }),
-            Section::Normal => None,
-        };
-        tabs.list.insert(target, tab);
-        drop(tabs);
+        self.tabs().move_group(id, section, index);
         self.notify(AppEvent::TabsChanged);
     }
 
@@ -1167,11 +1418,11 @@ impl Engine {
         }
     }
 
-    /// Отметка часов использования: активная вкладка используется сейчас.
+    /// Отметка часов использования: вкладки в окне (активная и её разделение) используются сейчас.
     pub fn tick(&self, now: u64) {
         let mut tabs = self.tabs();
         tabs.clock = now;
-        if let Some(id) = tabs.active {
+        for (id, _) in tabs.panes() {
             if let Some(tab) = tabs.get_mut(id) {
                 tab.used = now;
             }
@@ -1226,17 +1477,18 @@ impl Engine {
         host.download_image(Some(&CefString::from(url)), 0, 0, 0, Some(&mut callback));
     }
 
-    /// Обычные вкладки, кроме `keep`; `below` — только ниже неё.
+    /// Обычные вкладки, кроме `keep` и её соседей по разделению; `below` — только ниже них.
     pub fn close_others(&self, keep: TabId, below: bool) {
         let ids: Vec<TabId> = {
             let tabs = self.tabs();
-            let Some(at) = tabs.position(keep) else {
+            let keep = tabs.group(keep);
+            let Some(at) = keep.iter().filter_map(|&tab| tabs.position(tab)).max() else {
                 return;
             };
             tabs.list
                 .iter()
                 .enumerate()
-                .filter(|(index, tab)| tab.id != keep && tab.pin.is_none() && tabs.shows(tab) && (!below || *index > at))
+                .filter(|(index, tab)| !keep.contains(&tab.id) && tab.pin.is_none() && tabs.shows(tab) && (!below || *index > at))
                 .map(|(_, tab)| tab.id)
                 .collect()
         };
@@ -1372,27 +1624,73 @@ impl Engine {
         gone
     }
 
-    /// Вкладку — в другое пространство, наверх своего раздела; избранное общее, его не переносим.
+    /// Вкладку (с её разделением) — в другое пространство.
     pub fn move_to_space(&self, id: TabId, space: SpaceId) {
+        self.tabs().move_to_space(id, space);
+        self.notify(AppEvent::TabsChanged);
+    }
+
+    /// Вкладку — рядом с активной (`Tabs::split_with`); `false` — нельзя.
+    pub fn split_with(&self, id: TabId) -> bool {
+        let done = self.tabs().split_with(id);
+        self.notify(AppEvent::TabsChanged);
+        done
+    }
+
+    /// Вынуть вкладку из разделения (`None` — активную): она остаётся открытой, сама по себе.
+    pub fn unsplit(&self, id: Option<TabId>) {
         let mut tabs = self.tabs();
-        let Some(from) = tabs.position(id) else {
-            return;
-        };
-        let tab = &tabs.list[from];
-        if tab.private || tab.space == space || tab.section() == Section::Favorite || tabs.space_index(space).is_none() {
-            return;
+        if let Some(id) = id.or(tabs.active) {
+            tabs.unsplit(id);
         }
-        if tabs.active == Some(id) {
-            tabs.list[from].space = space;
-            tabs.select_neighbor(from);
-        }
-        let mut tab = tabs.list.remove(from);
-        tab.space = space;
-        // Закреплённая — в конец закреплённых, обычная — первой среди обычных: это одно место.
-        let at = tabs.section_end(Section::Pinned);
-        tabs.list.insert(at, tab);
         drop(tabs);
         self.notify(AppEvent::TabsChanged);
+    }
+
+    /// Разъединить разделение вкладки: все его вкладки — сами по себе.
+    pub fn unsplit_all(&self, id: TabId) {
+        let mut tabs = self.tabs();
+        if let Some(at) = tabs.split_index(id) {
+            tabs.splits.remove(at);
+        }
+        drop(tabs);
+        self.notify(AppEvent::TabsChanged);
+    }
+
+    pub fn resize_split(&self, sizes: &[f32]) {
+        self.tabs().resize_split(sizes);
+        self.notify(AppEvent::TabsChanged);
+    }
+
+    /// Что в окне: разделение активной вкладки с долями ширины, иначе она одна.
+    pub fn panes(&self) -> Vec<(TabId, f32)> {
+        self.tabs().panes()
+    }
+
+    pub fn browser(&self, id: TabId) -> Option<Browser> {
+        self.tabs().list.iter().find(|tab| tab.id == id)?.browser.clone()
+    }
+
+    /// Клавиатура — странице активной панели; у остальных панелей её забираем: иначе в каждой
+    /// мигал бы курсор и выделение было бы «активным».
+    pub fn focus_pane(&self) {
+        let (active, browsers) = {
+            let tabs = self.tabs();
+            let browsers: Vec<(TabId, Browser)> = tabs
+                .panes()
+                .iter()
+                .filter_map(|(id, _)| tabs.list.iter().find(|tab| tab.id == *id))
+                .filter_map(|tab| Some((tab.id, tab.browser.clone()?)))
+                .collect();
+            (tabs.active, browsers)
+        };
+        for focus in [false, true] {
+            for (_, browser) in browsers.iter().filter(|(id, _)| (Some(*id) == active) == focus) {
+                if let Some(host) = browser.host() {
+                    host.set_focus(i32::from(focus));
+                }
+            }
+        }
     }
 
     /// Первый переход попапа: да — один раз. Окно, открытое сразу с адресом, до него без документа,
@@ -1499,9 +1797,14 @@ impl Engine {
                     title: pin.title,
                     ..Default::default()
                 };
+                // Выгруженная в окне не остаётся: из разделения уходит, активной — соседняя панель.
                 if tabs.active == Some(id) {
-                    tabs.select_neighbor(index);
+                    match tabs.beside(id) {
+                        Some(next) => tabs.active = Some(next),
+                        None => tabs.select_neighbor(index),
+                    }
                 }
+                tabs.unsplit(id);
             }
             _ => tabs.remove(id),
         }
@@ -2403,11 +2706,19 @@ wrap_load_handler! {
 
         fn on_load_start(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             _transition_type: TransitionType,
         ) {
             if let Some(frame) = frame.filter(|frame| frame.is_main() != 0) {
+                // Новая страница считает, что клавиатура у неё (до первого документа `set_focus`
+                // не действует). В окне она может стоять рядом с активной (разделение): курсор
+                // мигал бы в обеих.
+                if self.engine.active() != Some(self.tab) {
+                    if let Some(host) = browser.and_then(|browser| browser.host()) {
+                        host.set_focus(0);
+                    }
+                }
                 if CefString::from(&frame.url()).to_string() == "about:blank" {
                     if let Some(url) = self.engine.take_popup_redo(self.tab) {
                         self.engine.notify(AppEvent::Renavigate(self.tab, url));
@@ -2658,7 +2969,7 @@ fn log_cleaned(engine: &Engine, tab: TabId, url: &str, clean: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Section, Space, Tab, Tabs, favorite_rows, is_web_url, move_target, site};
+    use super::{MAX_PANES, Section, Space, Tab, TabId, Tabs, favorite_rows, is_web_url, site};
     use crate::shared::session::{Pin, SavedSpace, SavedTab, Session};
 
     #[test]
@@ -2693,10 +3004,10 @@ mod tests {
             space: 1,
             ..Session::new(
                 vec![
-                    SavedTab { url: "https://w.test/".into(), title: String::new(), pin: None, used: 0, space: 0 },
-                    SavedTab { url: "https://x.test/".into(), title: String::new(), pin: None, used: 0, space: 0 },
-                    SavedTab { url: "https://h.test/".into(), title: String::new(), pin: None, used: 0, space: 1 },
-                    SavedTab { url: "https://lost.test/".into(), title: String::new(), pin: None, used: 0, space: 7 },
+                    SavedTab { url: "https://w.test/".into(), ..Default::default() },
+                    SavedTab { url: "https://x.test/".into(), ..Default::default() },
+                    SavedTab { url: "https://h.test/".into(), space: 1, ..Default::default() },
+                    SavedTab { url: "https://lost.test/".into(), space: 7, ..Default::default() },
                 ],
                 Some(2),
             )
@@ -2724,7 +3035,7 @@ mod tests {
         assert_eq!(tab.pin_now(), Some(pin.clone()), "navigation does not move the pin");
 
         // Перезапуск: закреплённая — на своём адресе, обычная — где была.
-        let saved = |url: &str, pin| SavedTab { url: url.into(), title: "Other".into(), pin, used: 0, space: 0 };
+        let saved = |url: &str, pin| SavedTab { url: url.into(), title: "Other".into(), pin, ..Default::default() };
         let session = Session::new(vec![saved("https://other.test/", Some(pin)), saved("https://b.test/", None)], Some(0));
         let mut tabs = Tabs::default();
         tabs.restore(session, |_| true);
@@ -2788,26 +3099,200 @@ mod tests {
         assert!(favorite_rows([]).is_empty());
     }
 
+    /// Вкладки с номерами по порядку, в разделах `sections`.
+    fn tabs_of(sections: &[Section]) -> Tabs {
+        let mut tabs = Tabs::default();
+        for (id, section) in sections.iter().enumerate() {
+            let pin = (*section != Section::Normal).then(|| Pin {
+                url: "https://a.test/".into(),
+                title: String::new(),
+                favorite: *section == Section::Favorite,
+                row: false,
+            });
+            tabs.list.push(Tab::new(id as TabId, "https://a.test/", "", pin, 0));
+        }
+        tabs
+    }
+
+    fn order(tabs: &Tabs) -> Vec<TabId> {
+        tabs.list.iter().map(|tab| tab.id).collect()
+    }
+
     #[test]
     fn moves_keep_sections_in_order() {
         use super::Section::{Favorite as F, Normal as N, Pinned as P};
+        let moved = |sections: &[Section], id: TabId, section: Section, index: usize| {
+            let mut tabs = tabs_of(sections);
+            tabs.move_group(id, section, index);
+            assert_eq!(tabs.list.iter().find(|tab| tab.id == id).unwrap().section(), section);
+            assert!(tabs.list.windows(2).all(|pair| pair[0].section() <= pair[1].section()), "sections stay in order");
+            order(&tabs)
+        };
         // [P0, P1, U2, U3, U4]
         let list = [P, P, N, N, N];
-        assert_eq!(move_target(&list, 3, N, 0), 2, "U3 to top of unpinned");
-        assert_eq!(move_target(&list, 2, N, 3), 4, "U2 to the end");
-        assert_eq!(move_target(&list, 4, P, 0), 0, "pin U4 first");
-        assert_eq!(move_target(&list, 4, P, 2), 2, "pin U4 last");
-        assert_eq!(move_target(&list, 0, N, 0), 1, "unpin P0 to top of unpinned");
-        assert_eq!(move_target(&list, 0, N, 9), 4, "clamped to the end");
-        assert_eq!(move_target(&list, 1, P, 9), 1, "clamped inside pinned");
-        assert_eq!(move_target(&[N], 0, P, 0), 0, "first pin");
+        assert_eq!(moved(&list, 3, N, 0), [0, 1, 3, 2, 4], "U3 to top of unpinned");
+        assert_eq!(moved(&list, 2, N, 3), [0, 1, 3, 4, 2], "U2 to the end");
+        assert_eq!(moved(&list, 4, P, 0), [4, 0, 1, 2, 3], "pin U4 first");
+        assert_eq!(moved(&list, 4, P, 2), [0, 1, 4, 2, 3], "pin U4 last");
+        assert_eq!(moved(&list, 0, N, 0), [1, 0, 2, 3, 4], "unpin P0 to top of unpinned");
+        assert_eq!(moved(&list, 0, N, 9), [1, 2, 3, 4, 0], "clamped to the end");
+        assert_eq!(moved(&list, 1, P, 9), [0, 1, 2, 3, 4], "clamped inside pinned");
+        assert_eq!(moved(&[N], 0, P, 0), [0], "first pin");
         // [F0, F1, P2, U3]
         let list = [F, F, P, N];
-        assert_eq!(move_target(&list, 3, F, 1), 1, "U3 between the favorites");
-        assert_eq!(move_target(&list, 0, F, 2), 1, "F0 to the end of favorites");
-        assert_eq!(move_target(&list, 0, P, 0), 1, "F0 to top of pinned");
-        assert_eq!(move_target(&list, 2, F, 0), 0, "P2 first favorite");
-        assert_eq!(move_target(&list, 3, P, 9), 3, "U3 last pinned");
+        assert_eq!(moved(&list, 3, F, 1), [0, 3, 1, 2], "U3 between the favorites");
+        assert_eq!(moved(&list, 0, F, 2), [1, 0, 2, 3], "F0 to the end of favorites");
+        assert_eq!(moved(&list, 0, P, 0), [1, 0, 2, 3], "F0 to top of pinned");
+        assert_eq!(moved(&list, 2, F, 0), [2, 0, 1, 3], "P2 first favorite");
+        assert_eq!(moved(&list, 3, P, 9), [0, 1, 2, 3], "U3 last pinned");
+
+        // Вкладки другого пространства порядку разделов не мешают: [P0, P1 (другое), P2].
+        let mut tabs = tabs_of(&[P, P, P]);
+        tabs.spaces.push(Space { id: 1, name: "Дом".into(), color: 0 });
+        tabs.list[1].space = 1;
+        tabs.move_group(0, N, 0);
+        tabs.move_group(2, N, 0);
+        assert_eq!(order(&tabs), [1, 2, 0], "unpinned after every pinned tab, also a hidden one");
+    }
+
+    #[test]
+    fn split_keeps_tabs_side_by_side() {
+        use super::Section::{Favorite as F, Normal as N, Pinned as P};
+        let panes = |tabs: &Tabs| tabs.panes().iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let shares = |tabs: &Tabs| tabs.panes().iter().map(|(_, share)| (share * 100.0).round() as u32).collect::<Vec<_>>();
+        // [F0, P1, U2, U3, U4, U5, U6, U7]
+        let mut tabs = tabs_of(&[F, P, N, N, N, N, N, N]);
+        tabs.active = Some(2);
+        assert_eq!(panes(&tabs), [2], "no split: the active tab alone");
+        assert!(tabs.split_with(5));
+        assert_eq!(order(&tabs), [0, 1, 2, 5, 3, 4, 6, 7], "the added tab stands right after the active one");
+        assert_eq!((panes(&tabs), shares(&tabs), tabs.active), (vec![2, 5], vec![50, 50], Some(5)));
+        tabs.active = Some(2);
+        assert!(tabs.split_with(7));
+        assert_eq!(panes(&tabs), [2, 7, 5], "to the right of the active pane");
+        assert_eq!(shares(&tabs), [33, 33, 33]);
+        assert!(!tabs.split_with(0), "favorites are shared between spaces: never in a split");
+        assert!(tabs.split_with(3));
+        assert_eq!(panes(&tabs).len(), MAX_PANES);
+        assert!(!tabs.split_with(4), "four panes at most");
+        assert_eq!(order(&tabs), [0, 1, 2, 7, 3, 5, 4, 6], "members stay together");
+        tabs.active = Some(4);
+        assert_eq!(panes(&tabs), [4], "another tab: alone in the window");
+        assert!(tabs.split_with(3), "a member of another split moves over");
+        assert_eq!(panes(&tabs), [4, 3]);
+        tabs.active = Some(2);
+        assert_eq!((panes(&tabs), shares(&tabs)), (vec![2, 7, 5], vec![33, 33, 33]), "the rest share the width");
+
+        // Доли ширины.
+        tabs.resize_split(&[0.5, 0.25, 0.25]);
+        assert_eq!(shares(&tabs), [50, 25, 25]);
+        tabs.resize_split(&[0.5, 0.5]);
+        tabs.resize_split(&[0.99, 0.005, 0.005]);
+        tabs.resize_split(&[f32::NAN, 0.5, 0.5]);
+        assert_eq!(shares(&tabs), [50, 25, 25], "wrong count, a sliver, not a number: ignored");
+
+        // Закрыта активная панель — активной становится соседняя панель, не соседняя строка.
+        tabs.active = Some(7);
+        tabs.remove(7);
+        assert_eq!((tabs.active, panes(&tabs), shares(&tabs)), (Some(5), vec![2, 5], vec![67, 33]));
+        tabs.remove(5);
+        assert_eq!((tabs.active, panes(&tabs)), (Some(2), vec![2]), "one left: a plain tab");
+        assert_eq!(tabs.splits.len(), 1, "the other split is untouched");
+
+        // Вынутая из середины встаёт под разделением.
+        let mut tabs = tabs_of(&[N, N, N, N]);
+        tabs.active = Some(0);
+        tabs.split_with(1);
+        tabs.split_with(2);
+        assert_eq!(panes(&tabs), [0, 1, 2]);
+        tabs.active = Some(1);
+        tabs.unsplit(1);
+        assert_eq!((order(&tabs), panes(&tabs)), (vec![0, 2, 1, 3], vec![1]), "active stays the one it was, now alone");
+        tabs.active = Some(0);
+        assert_eq!(panes(&tabs), [0, 2]);
+
+        // Рядом с закреплённой — закреплена, рядом с обычной — обычная.
+        let mut tabs = tabs_of(&[P, N, N]);
+        tabs.active = Some(0);
+        assert!(tabs.split_with(2));
+        assert_eq!(order(&tabs), [0, 2, 1]);
+        assert_eq!(tabs.list[1].section(), P);
+        tabs.active = Some(1);
+        assert!(tabs.split_with(2));
+        assert_eq!((order(&tabs), tabs.list[2].section()), (vec![0, 1, 2], N));
+        assert_eq!(tabs.splits.len(), 1, "the pinned tab is alone again");
+    }
+
+    #[test]
+    fn split_moves_as_one_row() {
+        use super::Section::{Favorite as F, Normal as N, Pinned as P};
+        // [P0, U1, U2, U3, U4], разделение 2+3.
+        let split = || {
+            let mut tabs = tabs_of(&[P, N, N, N, N]);
+            tabs.active = Some(2);
+            tabs.split_with(3);
+            tabs
+        };
+        let mut tabs = split();
+        tabs.move_group(3, N, 0);
+        assert_eq!(order(&tabs), [0, 2, 3, 1, 4], "the whole split to the top");
+        tabs.move_group(1, N, 3);
+        assert_eq!(order(&tabs), [0, 2, 3, 4, 1], "rows are counted, not tabs: [2+3, 1, 4] -> the end");
+        tabs.move_group(2, P, 0);
+        assert_eq!(order(&tabs), [2, 3, 0, 4, 1]);
+        assert!(tabs.list[..3].iter().all(|tab| tab.section() == P), "pinned together");
+        tabs.move_group(3, F, 0);
+        assert_eq!(order(&tabs), [3, 2, 0, 4, 1], "to favorites: alone");
+        assert!(tabs.splits.is_empty());
+
+        // Новая вкладка от панели — под разделением, а не внутри него.
+        let mut tabs = split();
+        tabs.insert(Tab::new(9, "https://a.test/", "", None, 0), Some(2));
+        assert_eq!(order(&tabs), [0, 1, 2, 3, 9, 4]);
+
+        // В другое пространство — вместе.
+        tabs.spaces.push(Space { id: 1, name: "Дом".into(), color: 0 });
+        tabs.move_to_space(3, 1);
+        assert_eq!(tabs.active, Some(9), "the next row of this space");
+        assert!(tabs.list.iter().filter(|tab| tab.space == 1).map(|tab| tab.id).eq([2, 3]));
+        tabs.select_space(1);
+        assert_eq!(tabs.panes().len(), 2);
+    }
+
+    #[test]
+    fn split_survives_restart() {
+        use super::Section::Normal as N;
+        let mut tabs = tabs_of(&[N, N, N, N]);
+        for (id, url) in ["https://a.test/", "https://b.test/", "https://c.test/", "https://d.test/"].into_iter().enumerate() {
+            tabs.list[id].page.url = url.into();
+        }
+        tabs.active = Some(1);
+        tabs.split_with(3);
+        tabs.resize_split(&[0.7, 0.3]);
+        let saved: Vec<SavedTab> = tabs
+            .list
+            .iter()
+            .map(|tab| {
+                let pane = tabs.panes().into_iter().find(|(id, _)| *id == tab.id);
+                SavedTab { url: tab.page.url.clone(), split: pane.map(|_| 0), split_size: pane.map_or(0.0, |(_, share)| share), ..Default::default() }
+            })
+            .collect();
+        let urls = |tabs: &Tabs| tabs.panes().iter().map(|(id, share)| (tabs.list[tabs.position(*id).unwrap()].page.url.clone(), (share * 100.0).round() as u32)).collect::<Vec<_>>();
+        let mut restored = Tabs::default();
+        restored.restore(Session::new(saved.clone(), Some(1)), |_| true);
+        assert_eq!(urls(&restored), [("https://b.test/".to_owned(), 70), ("https://d.test/".to_owned(), 30)]);
+
+        // Сессия без разделений и правленая руками (вкладки группы не рядом) — обычные вкладки.
+        let mut apart = saved.clone();
+        apart.swap(2, 3);
+        let mut restored = Tabs::default();
+        restored.restore(Session::new(apart, Some(1)), |_| true);
+        assert!(restored.splits.is_empty());
+        // Одна из вкладок не восстановилась: вторая — сама по себе.
+        let mut restored = Tabs::default();
+        restored.restore(Session::new(saved, Some(1)), |url| !url.contains("d.test"));
+        assert!(restored.splits.is_empty());
+        assert_eq!(restored.list.len(), 3);
     }
 
     #[test]

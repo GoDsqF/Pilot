@@ -127,6 +127,28 @@ function Post-Click([int]$x, [int]$y) {
     [W]::PostMessage($script:hwnd, 0x0202, [IntPtr]::Zero, $l) | Out-Null
 }
 
+function Post-RightClick([int]$x, [int]$y) {
+    $l = [IntPtr](($y -shl 16) -bor ($x -band 0xFFFF))
+    [W]::PostMessage($script:hwnd, 0x0200, [IntPtr]::Zero, $l) | Out-Null
+    [W]::PostMessage($script:hwnd, 0x0204, [IntPtr]2, $l) | Out-Null
+    [W]::PostMessage($script:hwnd, 0x0205, [IntPtr]::Zero, $l) | Out-Null
+}
+
+# A drag with the left button, in steps (egui starts a drag only after the pointer has moved).
+function Post-Drag([int]$x, [int]$y, [int]$toX, [int]$toY, [int]$steps = 8) {
+    $at = { param($px, $py) [IntPtr](($py -shl 16) -bor ($px -band 0xFFFF)) }
+    [W]::PostMessage($script:hwnd, 0x0200, [IntPtr]::Zero, (& $at $x $y)) | Out-Null
+    Start-Sleep -Milliseconds 60
+    [W]::PostMessage($script:hwnd, 0x0201, [IntPtr]1, (& $at $x $y)) | Out-Null
+    foreach ($step in 1..$steps) {
+        Start-Sleep -Milliseconds 40
+        $px = [int]($x + ($toX - $x) * $step / $steps); $py = [int]($y + ($toY - $y) * $step / $steps)
+        [W]::PostMessage($script:hwnd, 0x0200, [IntPtr]1, (& $at $px $py)) | Out-Null
+    }
+    Start-Sleep -Milliseconds 60
+    [W]::PostMessage($script:hwnd, 0x0202, [IntPtr]::Zero, (& $at $toX $toY)) | Out-Null
+}
+
 function Post-Key([int]$vk) {
     [W]::PostMessage($script:hwnd, 0x0100, [IntPtr]$vk, [IntPtr]1) | Out-Null
     [W]::PostMessage($script:hwnd, 0x0101, [IntPtr]$vk, [IntPtr]0xC0000001) | Out-Null

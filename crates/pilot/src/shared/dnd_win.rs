@@ -2,7 +2,7 @@
 //! ссылки на сайдбар — новой вкладкой; со страницы — в любое место, в т.ч. на неё же.
 //! Как `DropTargetWin` в cefclient, но объект данных — готовый из оболочки (`SHCreateDataObject`).
 
-use super::engine::{Command, Engine, is_web_url};
+use super::engine::{Command, Engine, MAX_PANES, TabId, is_web_url};
 use super::osr::{self, Osr};
 use cef::*;
 use std::cell::{Cell, RefCell};
@@ -31,10 +31,10 @@ const DRAG_OPERATION_MOVE: i32 = 16;
 /// Шаг насоса CEF и перерисовки, пока идёт своё перетаскивание (модальный цикл OLE).
 const DRAG_TICK_MS: u32 = 8;
 
-/// Где страница и сайдбар на последнем кадре: точки egui.
+/// Где страницы (активная или панели разделения) и сайдбар на последнем кадре: точки egui.
 #[derive(Clone, Copy)]
 pub struct Zone {
-    pub page: egui::Rect,
+    pub panes: [Option<(TabId, egui::Rect)>; MAX_PANES],
     pub sidebar: Option<egui::Rect>,
     pub scale: f32,
 }
@@ -42,7 +42,8 @@ pub struct Zone {
 #[derive(Clone, Copy, PartialEq)]
 enum Over {
     Nothing,
-    Page,
+    /// Страница этой вкладки.
+    Page(TabId),
     Sidebar,
 }
 
@@ -59,8 +60,8 @@ impl Shared {
         self.engine.osr()
     }
 
-    fn host(&self) -> Option<BrowserHost> {
-        self.engine.active_browser()?.host()
+    fn host(&self, tab: TabId) -> Option<BrowserHost> {
+        self.engine.browser(tab)?.host()
     }
 
     /// Точка экрана → точка egui в окне.
@@ -75,19 +76,25 @@ impl Shared {
         let Some((pos, zone)) = self.point(pt) else {
             return (Over::Nothing, MouseEvent::default());
         };
-        let event = MouseEvent {
-            x: (pos.x - zone.page.min.x).round() as i32,
-            y: (pos.y - zone.page.min.y).round() as i32,
-            modifiers: 0,
+        if zone.sidebar.is_some_and(|rect| rect.contains(pos)) {
+            return (Over::Sidebar, MouseEvent::default());
+        }
+        match zone.panes.iter().flatten().find(|(_, rect)| rect.contains(pos)) {
+            Some((tab, rect)) => {
+                let event = MouseEvent { x: (pos.x - rect.min.x).round() as i32, y: (pos.y - rect.min.y).round() as i32, modifiers: 0 };
+                (Over::Page(*tab), event)
+            }
+            None => (Over::Nothing, MouseEvent::default()),
+        }
+    }
+
+    /// Точка экрана в координатах страницы вкладки (может быть и вне её).
+    fn point_in(&self, tab: TabId, pt: POINTL) -> (i32, i32) {
+        let Some((pos, zone)) = self.point(pt) else {
+            return (0, 0);
         };
-        let over = if zone.sidebar.is_some_and(|rect| rect.contains(pos)) {
-            Over::Sidebar
-        } else if zone.page.contains(pos) {
-            Over::Page
-        } else {
-            Over::Nothing
-        };
-        (over, event)
+        let origin = zone.panes.iter().flatten().find(|(pane, _)| *pane == tab).map_or(egui::Pos2::ZERO, |(_, rect)| rect.min);
+        ((pos.x - origin.x).round() as i32, (pos.y - origin.y).round() as i32)
     }
 }
 
@@ -127,8 +134,9 @@ impl Dnd {
 
     /// Перетаскивание со страницы: системный модальный цикл, пока кнопка мыши не отпущена.
     /// `tick` — насос CEF и перерисовка окна: цикл winit всё это время стоит.
-    /// Возвращает операцию, которую выбрала цель, и точку отпускания на странице.
-    pub fn run(&self, data: &DragData, allowed: DragOperationsMask, tick: &mut dyn FnMut()) -> (DragOperationsMask, (i32, i32)) {
+    /// Возвращает операцию, которую выбрала цель, и точку отпускания на странице вкладки `tab`,
+    /// откуда тащили.
+    pub fn run(&self, tab: TabId, data: &DragData, allowed: DragOperationsMask, tick: &mut dyn FnMut()) -> (DragOperationsMask, (i32, i32)) {
         let shared = &self.shared;
         let none = (mask(0), (0, 0));
         let Ok(object) = data_object(data) else {
@@ -146,9 +154,9 @@ impl Dnd {
         *shared.own.borrow_mut() = None;
         let mut cursor = POINT::default();
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cursor) };
-        let (_, event) = shared.over(POINTL { x: cursor.x, y: cursor.y });
+        let point = shared.point_in(tab, POINTL { x: cursor.x, y: cursor.y });
         let operation = if result == DRAGDROP_S_DROP { drag_operation(effect) } else { 0 };
-        (mask(operation), (event.x, event.y))
+        (mask(operation), point)
     }
 }
 
@@ -361,23 +369,32 @@ impl DropTarget {
         event.modifiers = modifiers(keys);
         let allowed = if effect.is_null() { DROPEFFECT_NONE } else { unsafe { *effect } };
         let allowed = mask(drag_operation(allowed));
-        let host = shared.host();
+        let host = |over: Over| match over {
+            Over::Page(tab) => shared.host(tab),
+            _ => None,
+        };
         let was = self.over.replace(over);
-        if let Some(host) = &host {
-            match (was == Over::Page, over == Over::Page) {
-                (false, true) => {
-                    if let Some(data) = self.data.borrow_mut().as_mut() {
-                        host.drag_target_drag_enter(Some(data), Some(&event), allowed);
-                    }
+        if was == over {
+            if let Some(host) = host(over) {
+                host.drag_target_drag_over(Some(&event), allowed);
+            }
+        } else {
+            // С одной страницы на другую (панели разделения): прежней — «ушло», новой — те же данные.
+            if let Some(host) = host(was) {
+                host.drag_target_drag_leave();
+            }
+            if let Some(host) = host(over) {
+                if let Some(osr) = shared.osr() {
+                    osr.set_drag_operation(0);
                 }
-                (true, true) => host.drag_target_drag_over(Some(&event), allowed),
-                (true, false) => host.drag_target_drag_leave(),
-                (false, false) => {}
+                if let Some(data) = self.data.borrow_mut().as_mut() {
+                    host.drag_target_drag_enter(Some(data), Some(&event), allowed);
+                }
             }
         }
         let result = match over {
             // Страница отвечает с задержкой (`update_drag_cursor`): показываем её прошлый ответ.
-            Over::Page if host.is_some() => drop_effect(shared.osr().map_or(0, |osr| osr.drag_operation())),
+            Over::Page(_) if host(over).is_some() => drop_effect(shared.osr().map_or(0, |osr| osr.drag_operation())),
             Over::Sidebar if self.data.borrow().as_ref().and_then(link).is_some() => DROPEFFECT_LINK | DROPEFFECT_COPY,
             _ => DROPEFFECT_NONE,
         };
@@ -413,8 +430,8 @@ impl IDropTarget_Impl for DropTarget_Impl {
     }
 
     fn DragLeave(&self) -> Result<()> {
-        if self.over.replace(Over::Nothing) == Over::Page {
-            if let Some(host) = self.shared.host() {
+        if let Over::Page(tab) = self.over.replace(Over::Nothing) {
+            if let Some(host) = self.shared.host(tab) {
                 host.drag_target_drag_leave();
             }
         }
@@ -427,8 +444,8 @@ impl IDropTarget_Impl for DropTarget_Impl {
         let data = self.data.borrow_mut().take();
         let shared = &self.shared;
         match over {
-            Over::Page => {
-                if let Some(host) = shared.host() {
+            Over::Page(tab) => {
+                if let Some(host) = shared.host(tab) {
                     let (_, mut event) = shared.over(*pt);
                     event.modifiers = modifiers(keys);
                     host.drag_target_drop(Some(&event));

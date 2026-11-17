@@ -21,7 +21,7 @@ pub struct Pin {
     pub row: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedTab {
     pub url: String,
     #[serde(default)]
@@ -34,10 +34,20 @@ pub struct SavedTab {
     /// Номер пространства в `Session::spaces`; у избранного не важен (оно общее).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub space: usize,
+    /// Разделение (split view): номер группы; вкладки одной группы стоят в окне рядом.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<u32>,
+    /// Доля ширины панели в разделении.
+    #[serde(default, skip_serializing_if = "is_zero_share")]
+    pub split_size: f32,
 }
 
 fn is_zero(value: &usize) -> bool {
     *value == 0
+}
+
+fn is_zero_share(value: &f32) -> bool {
+    *value == 0.0
 }
 
 /// Пространство, как в Arc: свои закреплённые и обычные вкладки, избранное — общее.
@@ -165,8 +175,10 @@ mod tests {
                     pin: Some(Pin { url: "https://a.io/".into(), title: "A".into(), favorite: false, row: false }),
                     used: 7,
                     space: 0,
+                    split: Some(0),
+                    split_size: 0.25,
                 },
-                SavedTab { url: "https://b.io/".into(), title: String::new(), pin: None, used: 0, space: 1 },
+                SavedTab { url: "https://b.io/".into(), title: String::new(), pin: None, used: 0, space: 1, split: Some(0), split_size: 0.75 },
             ],
             Some(1),
         );
@@ -200,6 +212,10 @@ mod tests {
     fn missing_fields_default() {
         let session: Session = serde_json::from_str(r#"{"tabs":[{"url":"https://a.io/"}]}"#).unwrap();
         assert_eq!(session.tabs[0].pin, None);
+        assert_eq!(session.tabs[0].split, None);
         assert_eq!(session.active, None);
+        // Без разделений файл сессии прежний.
+        let text = serde_json::to_string(&session.tabs[0]).unwrap();
+        assert!(!text.contains("split"), "{text}");
     }
 }

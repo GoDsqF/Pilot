@@ -1,0 +1,10 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>sw-preload: installing</title>
+<!-- Service worker that answers navigations with the navigation preload response, as YouTube's app
+     shell does (run-sw-preload.ps1). -->
+<script>
+navigator.serviceWorker.register("sw.js").then(() => navigator.serviceWorker.ready).then(() => {
+  document.title = "sw-preload: ready";
+});
+</script>

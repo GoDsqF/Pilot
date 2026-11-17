@@ -29,6 +29,27 @@ pub fn parent_handle(window: &Window) -> sys::cef_window_handle_t {
     sys::HWND(hwnd(window).cast())
 }
 
+/// Значок окна для Alt+Tab и панели задач — из ресурсов pilot.exe (группа 1, её пишет
+/// `stamp-exe.ps1`). winit ищет ресурсы в своём модуле, а это pilot.dll, где значка нет; без
+/// WM_SETICON Windows рисует пустой значок программы. Значки живут, пока живёт процесс.
+pub fn set_app_icon(window: &Window) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    let hwnd = hwnd(window);
+    unsafe {
+        let exe = GetModuleHandleW(std::ptr::null());
+        let dpi = GetDpiForWindow(hwnd);
+        for (kind, metric) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
+            let side = GetSystemMetricsForDpi(metric, dpi);
+            let icon = LoadImageW(exe, 1 as _, IMAGE_ICON, side, side, LR_DEFAULTCOLOR);
+            if icon.is_null() {
+                crate::log!("window icon: not in pilot.exe");
+                return;
+            }
+            SendMessageW(hwnd, WM_SETICON, kind as WPARAM, icon as LPARAM);
+        }
+    }
+}
+
 /// Окно без полосы заголовка, как у Arc и Dia: она отдана интерфейсу. Невидимые рамки
 /// изменения размера, тень, прилипание к краям экрана остаются системными.
 pub fn hide_title_bar(window: &Window) {

@@ -737,7 +737,17 @@ pub fn check(url: &str, page_url: &str, frame_url: &str, resource: ResourceType,
         }
         return Verdict::Block;
     }
+    // Предзагрузку перехода (navigation preload) ждёт service worker сайта, и перенаправление ему —
+    // не ответ: оболочка YouTube (вход выполнен, `pp=` в ссылках на ролики) оставалась пустой.
+    if preload(resource) {
+        return Verdict::Pass;
+    }
     result.rewritten_url.map_or(Verdict::Pass, Verdict::Clean)
+}
+
+fn preload(resource: ResourceType) -> bool {
+    use sys::cef_resource_type_t::*;
+    matches!(sys::cef_resource_type_t::from(resource), RT_NAVIGATION_PRELOAD_MAIN_FRAME | RT_NAVIGATION_PRELOAD_SUB_FRAME)
 }
 
 pub fn note_blocked(tab: TabId) {
@@ -1030,6 +1040,8 @@ mod tests {
         assert_eq!(clean("https://shop.io/item?id=7&utm_source=mail&fbclid=abc&utm_medium=x&color=red#top"), Verdict::Clean("https://shop.io/item?id=7&color=red#top".into()));
         assert_eq!(clean("https://shop.io/?utm_campaign=sale"), Verdict::Clean("https://shop.io/".into()));
         assert_eq!(clean("https://shop.io/?ref=friend&id=1"), Verdict::Clean("https://shop.io/?id=1".into()));
+        let preload = ResourceType::from(sys::cef_resource_type_t::RT_NAVIGATION_PRELOAD_MAIN_FRAME);
+        assert_eq!(check("https://shop.io/?ref=friend&id=1", news, "", preload, "GET"), Verdict::Pass, "a service worker waits for this answer");
         assert_eq!(clean("https://other.io/?ref=friend&id=1"), Verdict::Pass, "a rule of another site");
         assert_eq!(clean("https://shop.io/item?id=7&source=utm_source"), Verdict::Pass, "names, not values");
         // Метки кампаний — только у самой страницы; метка щелчка — ещё во фреймах и запросах
@@ -1049,3 +1061,4 @@ mod tests {
         configure(true, &[]);
     }
 }
+

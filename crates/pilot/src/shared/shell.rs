@@ -3,7 +3,7 @@
 use super::cookies;
 use super::default_browser;
 use super::dnd::{self, Dnd};
-use super::engine::{self, AppEvent, ClearData, Command, Engine, TabId};
+use super::engine::{self, AppEvent, ClearData, Command, Engine, MAX_PANES, TabId};
 use super::favicons::Favicons;
 use super::gfx::{Gfx, PageSlot};
 use super::gpu::Gpu;
@@ -19,10 +19,10 @@ use super::site;
 use super::settings::{self, Settings, Theme};
 use super::shield;
 use super::tidy::{self, Archive, Clock};
-use super::ui::{self, SIDEBAR_WIDTH, FlipBlock, FlipLayers, PageFit, PageGeometry, PageLayers, ShieldView, Sidebar, Tuning, VideoZoom, WindowFrame, ZoomLayers, resolve_input};
+use super::ui::{self, SIDEBAR_WIDTH, FlipBlock, FlipLayers, PageFit, PageGeometry, PageLayers, PaneLayer, ShieldView, Sidebar, Tuning, VideoZoom, WindowFrame, ZoomLayers, resolve_input};
 use super::video::{self, Layout, VideoRect};
 use cef::{
-    CefString, CompositionUnderline, ImplBrowser as _, ImplBrowserHost as _, ImplCookieManager as _, ImplDictionaryValue as _,
+    BrowserHost, CefString, CompositionUnderline, ImplBrowser as _, ImplBrowserHost as _, ImplCookieManager as _, ImplDictionaryValue as _,
     ImplRequestContext as _, ImplValue as _, MouseButtonType, MouseEvent,
     PaintElementType, Range, do_message_loop_work,
 };
@@ -109,7 +109,7 @@ struct Seen {
     sleeping: bool,
 }
 
-/// Видна ли вкладка: размер страницы общий, скрытые Chromium не рисует.
+/// Видна ли вкладка (активная и её соседи по разделению): скрытые Chromium не рисует.
 #[derive(Clone, Copy, PartialEq)]
 enum Placement {
     Hidden,
@@ -538,13 +538,13 @@ fn client_rect(window: &Window) -> egui::Rect {
 struct PagePointer {
     /// Точки egui = DIP страницы.
     pos: Option<egui::Pos2>,
-    inside: bool,
-    /// Кнопка нажата над страницей: до отпускания события идут ей, даже вне её.
-    captured: bool,
+    /// Над страницей какой вкладки курсор (в разделении — над какой панелью).
+    over: Option<TabId>,
+    /// Кнопка нажата над страницей вкладки: до отпускания события идут ей, даже вне её.
+    captured: Option<TabId>,
     buttons: u32,
     keys: u32,
     last_click: Option<(Instant, egui::Pos2, MouseButton, i32)>,
-    cursor: Option<egui::CursorIcon>,
 }
 
 struct Tooltip {
@@ -560,9 +560,16 @@ pub struct Shell {
     gpu_loss_at: Option<Instant>,
     keyboard: Arc<Keyboard>,
     pointer: PagePointer,
-    /// Область страницы в точках egui на последнем кадре.
+    /// Курсор, который просила страница каждой вкладки: показываем тот, что у вкладки под мышью.
+    cursors: HashMap<TabId, egui::CursorIcon>,
+    /// Страница активной вкладки (в разделении — её панель) в точках egui на последнем кадре.
     page_area: egui::Rect,
-    /// Под какой размер Chromium раскладывает страницу (в переходе Ctrl+S — итоговый).
+    /// Страницы в окне на последнем кадре: панели разделения или одна активная вкладка.
+    panes: Vec<(TabId, egui::Rect)>,
+    /// Разделение в окне, о котором уже написано в журнал.
+    split_logged: Vec<TabId>,
+    /// Под какой размер Chromium раскладывает страницы — вся их область (в переходе Ctrl+S —
+    /// итоговая); панели разделения делят её (`layout_panes`).
     layout_area: egui::Rect,
     morph: Option<Morph>,
     /// На прошлом кадре тянули край сайдбара (`ui::PageGeometry::sidebar_drag`).
@@ -686,7 +693,10 @@ impl Shell {
             gpu_loss_at,
             keyboard,
             pointer: PagePointer::default(),
+            cursors: HashMap::new(),
             page_area: egui::Rect::NOTHING,
+            panes: Vec::new(),
+            split_logged: Vec::new(),
             layout_area: egui::Rect::NOTHING,
             morph: None,
             sidebar_drag: false,
@@ -793,9 +803,7 @@ impl Shell {
         self.sidebar.release_focus();
         self.focus_in_shell = false;
         self.keyboard.set_page_focused(true);
-        if let Some(host) = self.engine.active_browser().and_then(|browser| browser.host()) {
-            host.set_focus(1);
-        }
+        self.engine.focus_pane();
         // Включить IME для страницы может только кадр egui.
         self.request_redraw();
     }
@@ -871,7 +879,8 @@ impl Shell {
         } else {
             client_rect(window)
         };
-        if self.morph.is_none() {
+        // В разделении снимков нет: живые кадры панелей растянуты по рамке на ходу.
+        if self.morph.is_none() && !self.split() {
             let frame = self.engine.osr().zip(self.engine.active()).and_then(|(osr, tab)| osr.frame(tab));
             self.morph = frame.map(Morph::new);
         }
@@ -1041,7 +1050,7 @@ impl Shell {
                 let this: *mut Shell = self;
                 // Цикл winit стоит, пока идёт перетаскивание: насос CEF и кадры — по таймеру.
                 // SAFETY: до возврата `run` к `self` обращается только `tick`, по одному вызову.
-                dnd.run(&data, allowed, &mut || unsafe {
+                dnd.run(tab, &data, allowed, &mut || unsafe {
                     (*this).pump();
                     (*this).redraw();
                 })
@@ -1050,7 +1059,7 @@ impl Shell {
         };
         // Кнопку отпустили внутри цикла OLE: winit этого не видел.
         self.pointer.buttons = 0;
-        self.pointer.captured = false;
+        self.pointer.captured = None;
         host.drag_source_ended_at(x, y, operation);
         host.drag_source_system_drag_ended();
     }
@@ -1849,7 +1858,8 @@ impl Shell {
         }
         let view = self.engine.view();
         let after = u64::from(self.settings.tidy_hours) * tidy::hour();
-        let keep = |id: TabId| view.active == Some(id) || self.sounds(id) || self.capturing.contains(&id);
+        // Вкладки в окне (активная и её разделение) не убираем.
+        let keep = |id: TabId| view.panes.iter().any(|(pane, _)| *pane == id) || self.sounds(id) || self.capturing.contains(&id);
         let stale = tidy::stale(&view.tabs, &self.sites, now, after, keep);
         if stale.is_empty() {
             return;
@@ -1865,7 +1875,8 @@ impl Shell {
     }
 
     fn command(&mut self, command: Command) {
-        if matches!(command, Command::FocusAddress | Command::NewTab | Command::ToggleSidebar) && self.fullscreen.is_some()
+        if matches!(command, Command::FocusAddress | Command::NewTab | Command::NewTabBeside | Command::ToggleSidebar)
+            && self.fullscreen.is_some()
         {
             // Адресная строка и сайдбар — в окне, не поверх видео.
             self.exit_fullscreen(true);
@@ -1960,6 +1971,50 @@ impl Shell {
                 self.engine.move_to_space(tab, space);
                 self.on_tabs_changed();
             }
+            Command::SplitWith(id) => {
+                if !self.engine.split_with(id) {
+                    // Рядом нельзя (избранное, уже `MAX_PANES` панелей): просто переходим на неё.
+                    self.sidebar.toast(&format!("Рядом не открыть: избранное или уже {MAX_PANES} вкладки"));
+                    self.engine.select(id);
+                }
+                self.on_tabs_changed();
+                self.focus_page();
+            }
+            Command::OpenBeside(url) => {
+                // Новая вкладка — в фоне под активной, затем рядом с ней; нельзя — обычной вкладкой.
+                let id = self.engine.add(&url, true, self.engine.active());
+                self.wake(id);
+                if !self.engine.split_with(id) {
+                    self.engine.select(id);
+                }
+                self.on_tabs_changed();
+                self.focus_page();
+            }
+            Command::NewTabBeside => {
+                if self.engine.active().is_none() {
+                    self.focus_address(true);
+                } else if self.engine.view().can_split() {
+                    self.focus_shell();
+                    self.sidebar.start_new_tab_beside();
+                    self.request_redraw();
+                } else {
+                    self.sidebar.toast(&format!("Рядом не открыть: избранное или уже {MAX_PANES} вкладки"));
+                }
+            }
+            Command::Unsplit(id) => {
+                self.engine.unsplit(id);
+                self.on_tabs_changed();
+                self.focus_page();
+            }
+            Command::UnsplitAll(id) => {
+                self.engine.unsplit_all(id);
+                self.on_tabs_changed();
+                self.focus_page();
+            }
+            Command::ResizeSplit(sizes) => {
+                self.engine.resize_split(&sizes);
+                self.on_tabs_changed();
+            }
             Command::Move { id, section, index } => {
                 self.engine.move_tab(id, section, index);
                 self.on_tabs_changed();
@@ -1974,8 +2029,11 @@ impl Shell {
             }
             Command::ToggleSidebar => {
                 let tuning = self.sidebar.tuning();
+                let split = self.split();
                 match &mut self.morph {
                     Some(morph) => morph.reverse(&tuning),
+                    // В разделении снимков нет: живые кадры панелей растянуты по ходу.
+                    None if split => {}
                     None => {
                         let frame = self.engine.osr().zip(self.engine.active()).and_then(|(osr, tab)| osr.frame(tab));
                         self.morph = frame.map(Morph::new);
@@ -2229,9 +2287,52 @@ impl Shell {
         }
     }
 
-    /// Размер страницы сообщаем CEF; скрытые вкладки не рисуются и притормаживают.
+    /// В окне не одна вкладка (разделение), и ни одна не развёрнута на весь экран.
+    fn split(&self) -> bool {
+        self.fullscreen.is_none() && self.engine.panes().len() > 1
+    }
+
+    /// Под какие прямоугольники Chromium раскладывает страницы окна: панели разделения делят
+    /// `layout_area`; в полноэкранном режиме — одна его вкладка на всю область.
+    fn layout_panes(&self) -> Vec<(TabId, egui::Rect)> {
+        if let Some(tab) = self.fullscreen {
+            return vec![(tab, self.layout_area)];
+        }
+        let panes = self.engine.panes();
+        let shares: Vec<f32> = panes.iter().map(|(_, share)| *share).collect();
+        panes.iter().map(|(tab, _)| *tab).zip(ui::pane_rects(self.layout_area, &shares)).collect()
+    }
+
+    fn pane_rect(&self, tab: TabId) -> Option<egui::Rect> {
+        self.panes.iter().find(|(pane, _)| *pane == tab).map(|(_, rect)| *rect)
+    }
+
+    /// Страница под точкой окна (точки egui): её вкладка; интерфейс поверх страницы — не она.
+    fn pane_at(&self, pos: egui::Pos2) -> Option<TabId> {
+        let gfx = self.gfx.as_ref()?;
+        if self.sidebar.covers(gfx.ctx(), pos) {
+            return None;
+        }
+        self.panes.iter().find(|(_, rect)| rect.contains(pos)).map(|(tab, _)| *tab)
+    }
+
+    /// Панель разделения становится активной (щелчок в ней, её меню, её видео на весь экран):
+    /// адресная строка и клавиатура — её.
+    fn activate_pane(&mut self, tab: TabId) {
+        if self.engine.active() == Some(tab) {
+            return;
+        }
+        self.engine.select(tab);
+        if let Some(rect) = self.pane_rect(tab) {
+            self.page_area = rect;
+        }
+        self.on_tabs_changed();
+    }
+
+    /// Размеры страниц сообщаем CEF; скрытые вкладки не рисуются и притормаживают.
     fn place_pages(&mut self) {
-        if let Some(id) = self.engine.sleeping_active() {
+        // Спящие панели разделения (после перезапуска) просыпаются вместе с активной.
+        for id in self.engine.sleeping_panes() {
             self.wake(id);
         }
         let (Some(gfx), Some(osr)) = (&self.gfx, self.engine.osr()) else {
@@ -2243,14 +2344,12 @@ impl Shell {
         }
         let scale = gfx.ctx().pixels_per_point();
         let window = gfx.window().inner_position().map(|pos| (pos.x, pos.y)).unwrap_or_default();
-        let origin = (
-            window.0 + (area.min.x * scale).round() as i32,
-            window.1 + (area.min.y * scale).round() as i32,
-        );
-        let size = (area.width().round() as i32, area.height().round() as i32);
-        let change = osr.set_view(size, origin, scale, screen_bounds(gfx.window(), scale));
-        let resized = change.resized;
-        let active = self.engine.active();
+        let view = |rect: egui::Rect| osr::View {
+            size: (rect.width().round() as i32, rect.height().round() as i32),
+            origin: (window.0 + (rect.min.x * scale).round() as i32, window.1 + (rect.min.y * scale).round() as i32),
+        };
+        let panes: Vec<(TabId, osr::View)> = self.layout_panes().into_iter().map(|(tab, rect)| (tab, view(rect))).collect();
+        let change = osr.set_views(view(area), &panes, scale, screen_bounds(gfx.window(), scale));
         let browsers = self.engine.browsers();
         if change.screen {
             // Другой масштаб или монитор: Chromium перечитает `screen_info`.
@@ -2265,10 +2364,11 @@ impl Shell {
             let Some(host) = browser.host() else {
                 continue;
             };
-            let placement = if Some(id) == active { Placement::Shown } else { Placement::Hidden };
+            let shown = panes.iter().any(|(tab, _)| *tab == id);
+            let placement = if shown { Placement::Shown } else { Placement::Hidden };
             let previous = self.placed.insert(id, placement);
             match placement {
-                Placement::Shown if previous != Some(placement) || resized => {
+                Placement::Shown if previous != Some(placement) || change.resized.contains(&id) => {
                     if previous != Some(Placement::Shown) {
                         host.was_hidden(0);
                     }
@@ -2363,6 +2463,16 @@ impl Shell {
             self.exit_fullscreen(false);
         }
         self.sync_private();
+        // Журнал: какие вкладки в окне рядом.
+        let split: Vec<TabId> = self.engine.panes().into_iter().map(|(tab, _)| tab).filter(|_| self.split()).collect();
+        if split != self.split_logged {
+            if split.is_empty() {
+                crate::log!("split: off");
+            } else {
+                crate::log!("split: tabs {split:?} side by side, active {:?}", self.engine.active());
+            }
+            self.split_logged = split;
+        }
         if self.sidebar.is_find_open() {
             let active = self.engine.active();
             let url = self.engine.view().active_page().map(|page| page.url.clone());
@@ -2383,6 +2493,7 @@ impl Shell {
         self.capturing.retain(|id| placed.contains_key(id));
         self.cosmetic.retain(|id, _| placed.contains_key(id));
         self.scriptlets.retain(|id, _| placed.contains_key(id));
+        self.cursors.retain(|id, _| placed.contains_key(id));
         let alive: HashSet<TabId> = self.engine.view().tabs.iter().map(|tab| tab.id).collect();
         self.drop_asks(|ask| alive.contains(&ask.tab));
         self.dev_tools_pending.retain(|id, _| alive.contains(id));
@@ -2444,6 +2555,11 @@ impl Shell {
         let osr = self.engine.osr()?;
         let active = self.engine.active();
         let frame = active.and_then(|tab| osr.frame(tab));
+        // Разделение: живые кадры панелей. На весь экран — одна вкладка, но пока она туда летит,
+        // остальные панели гаснут на своих местах вместе с интерфейсом.
+        let split = self.engine.panes();
+        let split = if split.len() > 1 && (self.fullscreen.is_none() || self.zoom.is_some()) { split } else { Vec::new() };
+        let flying = self.zoom.as_ref().map(|zoom| zoom.tab);
         let mut crisp = None;
         let zoom = self.zoom.as_mut().map(|zoom| {
             let now = Instant::now();
@@ -2515,8 +2631,18 @@ impl Shell {
                 video,
             }
         });
-        let frame = frame.filter(|_| zoom.is_none());
+        let frame = frame.filter(|_| zoom.is_none() && split.is_empty());
         let scale = gfx.ctx().pixels_per_point();
+        let panes: Vec<PaneLayer> = split
+            .iter()
+            .enumerate()
+            .map(|(index, (tab, _))| {
+                let frame = osr.frame(*tab).filter(|_| flying != Some(*tab));
+                let frame = frame.map(|frame| (gfx.page_texture(PageSlot::Pane(index as u8), &frame), frame_points(&frame, scale)));
+                PaneLayer { tab: *tab, frame }
+            })
+            .collect();
+        gfx.keep_panes(panes.len());
         let stack = match (&mut self.morph, frame) {
             (Some(morph), frame) => {
                 let now = Instant::now();
@@ -2572,7 +2698,7 @@ impl Shell {
         let tooltip = self
             .tooltip
             .as_ref()
-            .filter(|tooltip| Some(tooltip.tab) == active && self.pointer.inside && !self.pointer.captured);
+            .filter(|tooltip| self.pointer.over == Some(tooltip.tab) && self.pointer.captured.is_none());
         let shown_at = tooltip.map(|tooltip| tooltip.since + TOOLTIP_DELAY);
         let tooltip = tooltip.filter(|_| shown_at.is_some_and(|at| at <= Instant::now())).map(|tooltip| tooltip.text.clone());
         if let Some(at) = shown_at.filter(|_| tooltip.is_none()) {
@@ -2591,7 +2717,8 @@ impl Shell {
             let corner = egui::emath::lerp(corners.0..=corners.1, progress) * f32::from(WINDOW_CORNER);
             WindowFrame { rect: points(resize.rect_at(progress)), to: points(resize.to), progress, corner: corner.round() as u8 }
         });
-        Some(PageLayers { stack, crisp, popup, cursor: self.pointer.cursor, tooltip, zoom, window, flip })
+        let cursor = self.pointer.over.or(active).and_then(|tab| self.cursors.get(&tab).copied());
+        Some(PageLayers { stack, crisp, popup, cursor, tooltip, zoom, window, flip, panes })
     }
 
     fn note(&mut self, text: &str) {
@@ -2605,6 +2732,11 @@ impl Shell {
     fn redraw(&mut self) {
         let frame_start = Instant::now();
         self.last_redraw = frame_start;
+        let split = self.split();
+        if split {
+            // Снимки «до/после» и перетекание блоков — только у одиночной вкладки.
+            self.morph = None;
+        }
         let Some(layers) = self.page_layers() else {
             return;
         };
@@ -2658,14 +2790,24 @@ impl Shell {
         let px = |rect: &egui::Rect| egui::Rect::from_min_max((rect.min.to_vec2() * scale).to_pos2(), (rect.max.to_vec2() * scale).to_pos2());
         platform::set_caption(self.sidebar.caption().map(|(bar, holes)| (px(bar), holes.iter().map(px).collect())));
         let area = geometry.visible;
-        self.page_area = area;
+        self.page_area = geometry.pane(view.active);
+        self.panes.clone_from(&geometry.panes);
         if let Some(dnd) = &self.dnd {
-            dnd.set_zone(dnd::Zone { page: area, sidebar: self.sidebar.visible_rect(), scale });
+            let mut panes = [None; MAX_PANES];
+            for (slot, pane) in panes.iter_mut().zip(&self.panes) {
+                *slot = Some(*pane);
+            }
+            dnd.set_zone(dnd::Zone { panes, sidebar: self.sidebar.visible_rect(), scale });
         }
         let animating = self.sidebar.is_animating(gfx.ctx()) || self.zoom.is_some() || self.resize.is_some();
         self.track_sidebar_drag(&geometry);
         let geometry = self.hold_while_moving(geometry);
-        self.layout_area = self.morph_layout(&geometry, scale);
+        self.layout_area = if split {
+            // Разделение: Chromium раскладывает панели один раз, сразу под итоговую область.
+            if geometry.progress.is_some() { geometry.to } else { geometry.visible }
+        } else {
+            self.morph_layout(&geometry, scale)
+        };
         let slow_motion = self.sidebar.tuning().slow_motion;
         if let Some(resize) = &self.resize {
             if resize.progress(Instant::now(), slow_motion) >= 1.0 {
@@ -2678,8 +2820,11 @@ impl Shell {
             }
             self.request_redraw();
         }
+        // Летящая страница (полноэкранный режим) раскладывается под свою панель.
+        let flying = self.zoom.as_ref().map(|zoom| zoom.tab);
+        let landing = self.layout_panes().into_iter().find(|(pane, _)| Some(*pane) == flying).map_or(self.layout_area, |(_, rect)| rect);
         if let Some(zoom) = &mut self.zoom {
-            zoom.target = (self.layout_area.width() * scale).round() as u32;
+            zoom.target = (landing.width() * scale).round() as u32;
             if zoom.finished(Instant::now(), slow_motion) {
                 self.zoom = None;
                 if self.fullscreen.is_none() {
@@ -2751,7 +2896,7 @@ impl Shell {
     /// Край сайдбара тянут: на ходу живой кадр прежней раскладки растянут по странице
     /// (`Morph` с пройденным путём), отпустили — он же снимок «до», новая раскладка проявляется.
     fn track_sidebar_drag(&mut self, geometry: &PageGeometry) {
-        if geometry.sidebar_drag && self.morph.is_none() {
+        if geometry.sidebar_drag && self.morph.is_none() && !self.split() {
             let frame = self.engine.osr().zip(self.engine.active()).and_then(|(osr, tab)| osr.frame(tab));
             self.morph = frame.map(Morph::new);
         }
@@ -2772,7 +2917,8 @@ impl Shell {
     /// держит прежнюю раскладку, живой кадр масштабирован по ширине страницы (`Morph`, как у
     /// развернуть/восстановить); отпустили — перестройка одна, и только если размер другой.
     fn hold_while_moving(&mut self, mut geometry: PageGeometry) -> PageGeometry {
-        let moving = platform::is_moving() && self.fullscreen.is_none() && self.zoom.is_none() && self.resize.is_none();
+        // В разделении раскладку не держим: панели перестраиваются как при обычной смене размера.
+        let moving = platform::is_moving() && self.fullscreen.is_none() && self.zoom.is_none() && self.resize.is_none() && !self.split();
         if !moving {
             if self.move_hold.take().is_some() {
                 if let Some(morph) = &mut self.morph {
@@ -2842,62 +2988,78 @@ impl Shell {
         geometry.visible
     }
 
+    /// Событие мыши странице вкладки: точка — от угла её панели.
+    fn pane_event(&self, tab: TabId, pos: egui::Pos2, flags: u32) -> Option<(BrowserHost, MouseEvent)> {
+        let rect = self.pane_rect(tab)?;
+        let host = self.engine.browser(tab)?.host()?;
+        let event = MouseEvent { x: (pos.x - rect.min.x).round() as i32, y: (pos.y - rect.min.y).round() as i32, modifiers: flags };
+        Some((host, event))
+    }
+
+    /// Курсор над страницей вкладки; `leave` — ушёл с неё.
+    fn send_move(&self, tab: TabId, pos: egui::Pos2, flags: u32, leave: bool) {
+        if let Some((host, event)) = self.pane_event(tab, pos, flags) {
+            host.send_mouse_move_event(Some(&event), i32::from(leave));
+        }
+    }
+
     /// OSR: мышь над страницей — в CEF. egui события получает тоже: ему нужно положение курсора.
+    /// В разделении наведение и прокрутка идут панели под курсором, нажатие делает её активной.
     fn page_mouse(&mut self, event: &WindowEvent) {
-        let (Some(gfx), Some(host)) = (&self.gfx, self.engine.active_browser().and_then(|browser| browser.host()))
-        else {
+        let Some(scale) = self.gfx.as_ref().map(|gfx| gfx.ctx().pixels_per_point()) else {
             return;
-        };
-        let scale = gfx.ctx().pixels_per_point();
-        let over_page = |pos: egui::Pos2| self.page_area.contains(pos) && !self.sidebar.covers(gfx.ctx(), pos);
-        let pointer = &mut self.pointer;
-        let cef_event = |pos: egui::Pos2, flags: u32| MouseEvent {
-            x: (pos.x - self.page_area.min.x).round() as i32,
-            y: (pos.y - self.page_area.min.y).round() as i32,
-            modifiers: flags,
         };
         match event {
             WindowEvent::CursorMoved { position, .. } => {
                 let pos = egui::pos2(position.x as f32 / scale, position.y as f32 / scale);
-                pointer.pos = Some(pos);
-                let inside = over_page(pos);
-                if inside || pointer.captured {
-                    host.send_mouse_move_event(Some(&cef_event(pos, pointer.keys | pointer.buttons)), 0);
-                } else if pointer.inside {
-                    host.send_mouse_move_event(Some(&cef_event(pos, pointer.keys)), 1);
+                self.pointer.pos = Some(pos);
+                let over = self.pane_at(pos);
+                let (keys, buttons) = (self.pointer.keys, self.pointer.buttons);
+                match self.pointer.captured {
+                    Some(tab) => self.send_move(tab, pos, keys | buttons, false),
+                    None => {
+                        // Курсор перешёл в другую панель или ушёл со страниц: прежней — «ушёл».
+                        if let Some(left) = self.pointer.over.filter(|left| Some(*left) != over) {
+                            self.send_move(left, pos, keys, true);
+                        }
+                        if let Some(tab) = over {
+                            self.send_move(tab, pos, keys | buttons, false);
+                        }
+                    }
                 }
-                pointer.inside = inside;
+                self.pointer.over = over;
             }
             WindowEvent::CursorLeft { .. } => {
-                if let Some(pos) = pointer.pos.filter(|_| pointer.inside && !pointer.captured) {
-                    host.send_mouse_move_event(Some(&cef_event(pos, pointer.keys)), 1);
+                if let Some((tab, pos)) = self.pointer.over.zip(self.pointer.pos).filter(|_| self.pointer.captured.is_none()) {
+                    self.send_move(tab, pos, self.pointer.keys, true);
                 }
-                pointer.inside = false;
+                self.pointer.over = None;
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                let Some(pos) = pointer.pos else {
+                let Some(pos) = self.pointer.pos else {
                     return;
                 };
+                let pressed = *state == ElementState::Pressed;
+                let over = self.pane_at(pos);
                 let (kind, flag) = match button {
                     MouseButton::Left => (MouseButtonType::LEFT, osr::EVENTFLAG_LEFT_MOUSE_BUTTON),
                     MouseButton::Middle => (MouseButtonType::MIDDLE, osr::EVENTFLAG_MIDDLE_MOUSE_BUTTON),
                     MouseButton::Right => (MouseButtonType::RIGHT, osr::EVENTFLAG_RIGHT_MOUSE_BUTTON),
-                    MouseButton::Back if *state == ElementState::Pressed && over_page(pos) => {
-                        return self.engine.send(Command::Back);
-                    }
-                    MouseButton::Forward if *state == ElementState::Pressed && over_page(pos) => {
-                        return self.engine.send(Command::Forward);
+                    MouseButton::Back | MouseButton::Forward if pressed => {
+                        let Some(tab) = over else {
+                            return;
+                        };
+                        self.activate_pane(tab);
+                        return self.engine.send(if *button == MouseButton::Back { Command::Back } else { Command::Forward });
                     }
                     _ => return,
                 };
-                let pressed = *state == ElementState::Pressed;
-                if pressed && !over_page(pos) {
+                // Нажатие — странице под курсором (или той, что уже держит мышь); отпускание — ей же.
+                let Some(tab) = self.pointer.captured.or(over.filter(|_| pressed)) else {
                     return;
-                }
+                };
                 self.tooltip = None;
-                if !pressed && !pointer.captured {
-                    return;
-                }
+                let pointer = &mut self.pointer;
                 let count = if pressed {
                     let now = Instant::now();
                     let count = match pointer.last_click {
@@ -2910,33 +3072,46 @@ impl Shell {
                     };
                     pointer.last_click = Some((now, pos, *button, count));
                     pointer.buttons |= flag;
-                    pointer.captured = true;
+                    pointer.captured = Some(tab);
                     count
                 } else {
                     pointer.buttons &= !flag;
-                    pointer.captured = pointer.buttons != 0;
+                    if pointer.buttons == 0 {
+                        pointer.captured = None;
+                    }
                     pointer.last_click.map_or(1, |click| click.3)
                 };
                 let flags = pointer.keys | pointer.buttons | if pressed { 0 } else { flag };
-                host.send_mouse_click_event(Some(&cef_event(pos, flags)), kind, i32::from(!pressed), count);
+                if pressed {
+                    // Нажатие в другой панели разделения делает её активной.
+                    self.activate_pane(tab);
+                }
+                if let Some((host, event)) = self.pane_event(tab, pos, flags) {
+                    host.send_mouse_click_event(Some(&event), kind, i32::from(!pressed), count);
+                }
                 if pressed {
                     self.focus_page();
+                } else if self.pointer.captured.is_none() && over != Some(tab) {
+                    // Отпустили вне своей страницы: курсор с неё ушёл.
+                    self.send_move(tab, pos, self.pointer.keys, true);
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let Some(pos) = pointer.pos.filter(|&pos| over_page(pos)) else {
+                let Some((pos, tab)) = self.pointer.pos.and_then(|pos| Some((pos, self.pane_at(pos)?))) else {
                     return;
                 };
                 let (x, y) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => (x * WHEEL_NOTCH, y * WHEEL_NOTCH),
                     MouseScrollDelta::PixelDelta(delta) => (delta.x as f32 / scale, delta.y as f32 / scale),
                 };
-                host.send_mouse_wheel_event(Some(&cef_event(pos, pointer.keys)), x.round() as i32, y.round() as i32);
+                if let Some((host, event)) = self.pane_event(tab, pos, self.pointer.keys) {
+                    host.send_mouse_wheel_event(Some(&event), x.round() as i32, y.round() as i32);
+                }
                 self.tooltip = None;
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 let state = modifiers.state();
-                pointer.keys = [
+                self.pointer.keys = [
                     (state.shift_key(), osr::EVENTFLAG_SHIFT_DOWN),
                     (state.control_key(), osr::EVENTFLAG_CONTROL_DOWN),
                     (state.alt_key(), osr::EVENTFLAG_ALT_DOWN),
@@ -3057,9 +3232,7 @@ impl ApplicationHandler<AppEvent> for Shell {
                 state: ElementState::Pressed,
                 ..
             } => {
-                let on_page = self.pointer.pos.zip(self.gfx.as_ref()).is_some_and(|(pos, gfx)| {
-                    self.page_area.contains(pos) && !self.sidebar.covers(gfx.ctx(), pos)
-                });
+                let on_page = self.pointer.pos.is_some_and(|pos| self.pane_at(pos).is_some());
                 if !on_page {
                     self.focus_shell();
                 }
@@ -3156,7 +3329,11 @@ impl ApplicationHandler<AppEvent> for Shell {
             }
             AppEvent::PageFrame | AppEvent::MoveEnded => self.request_redraw(),
             AppEvent::Tooltip(tab, text) => self.set_tooltip(tab, text),
-            AppEvent::Fullscreen(tab, true) if self.engine.active() == Some(tab) => self.enter_fullscreen(tab),
+            AppEvent::Fullscreen(tab, true) if self.engine.panes().iter().any(|(pane, _)| *pane == tab) => {
+                // Видео из панели разделения: на весь экран — одна она, выход — обратно в панель.
+                self.activate_pane(tab);
+                self.enter_fullscreen(tab);
+            }
             AppEvent::Fullscreen(tab, true) => {
                 // Фоновая вкладка не разворачивается поверх активной.
                 let browser = self.engine.browsers().into_iter().find(|(id, _)| *id == tab);
@@ -3260,7 +3437,8 @@ impl ApplicationHandler<AppEvent> for Shell {
                 }
             }
             AppEvent::PageMenu(menu) => {
-                if self.engine.active() == Some(menu.tab) && self.fullscreen.is_none() {
+                if self.engine.panes().iter().any(|(pane, _)| *pane == menu.tab) && self.fullscreen.is_none() {
+                    self.activate_pane(menu.tab);
                     // Клавиатура — меню (Esc), после выбора вернётся странице.
                     self.focus_shell();
                     let at = self.page_area.min + egui::vec2(menu.x, menu.y);
@@ -3329,8 +3507,8 @@ impl ApplicationHandler<AppEvent> for Shell {
             }
             AppEvent::StartDrag => self.drag_from_page(),
             AppEvent::Cursor(tab, icon) => {
-                if self.engine.active() == Some(tab) {
-                    self.pointer.cursor = Some(icon);
+                if self.placed.contains_key(&tab) {
+                    self.cursors.insert(tab, icon);
                     self.request_redraw();
                 }
             }

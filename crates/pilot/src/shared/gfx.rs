@@ -79,6 +79,8 @@ pub enum PageSlot {
     Popup,
     /// Снимок «до» перехода Ctrl+S.
     Before,
+    /// Панель разделения, по номеру слева направо.
+    Pane(u8),
 }
 
 pub struct Gfx {
@@ -201,6 +203,7 @@ impl Gfx {
     pub fn new(event_loop: &ActiveEventLoop, gpu: Gpu) -> Self {
         let window = Arc::new(event_loop.create_window(window_attributes()).expect("failed to create window"));
         super::platform::hide_title_bar(&window);
+        super::platform::set_app_icon(&window);
         let surface = gpu.instance.create_surface(window.clone()).expect("failed to create surface");
         let (config, renderer) = configure(&gpu, &surface, &window);
         let ctx = egui::Context::default();
@@ -315,6 +318,16 @@ impl Gfx {
                 id
             }
         }
+    }
+
+    /// Панелей разделения сейчас `count`: кадры остальных слотов панелей отпускаем.
+    pub fn keep_panes(&mut self, count: usize) {
+        let extra = |slot: &PageSlot| matches!(slot, PageSlot::Pane(index) if usize::from(*index) >= count);
+        let ids: Vec<TextureId> = self.pages.iter().filter(|(slot, _)| extra(slot)).map(|(_, (id, _))| *id).collect();
+        for id in &ids {
+            self.renderer.free_texture(id);
+        }
+        self.pages.retain(|slot, _| !extra(slot));
     }
 
     pub fn window(&self) -> &Window {

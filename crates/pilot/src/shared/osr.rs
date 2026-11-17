@@ -38,12 +38,20 @@ pub struct Popup {
     pub frame: Option<Frame>,
 }
 
+/// Где страница вкладки: размер в DIP и левый верхний угол на экране, физические пиксели (для
+/// контекстного меню, `<select>`, IME).
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct View {
+    pub size: (i32, i32),
+    pub origin: (i32, i32),
+}
+
 #[derive(Default)]
 struct State {
-    /// Размер области страницы в DIP: один на все вкладки, видна только активная.
-    view: (i32, i32),
-    /// Левый верхний угол страницы на экране, физические пиксели (для контекстного меню).
-    origin: (i32, i32),
+    /// Вкладки в окне: активная или панели её разделения, у каждой своё место.
+    views: HashMap<TabId, View>,
+    /// Вся область страниц: под неё раскладывается страница, которой в окне нет (создана в фоне).
+    area: View,
     scale: f32,
     /// Монитор окна и его рабочая область (без панели задач), DIP.
     screen: Option<(Bounds, Bounds)>,
@@ -67,10 +75,10 @@ fn rect(bounds: Bounds) -> Rect {
     Rect { x, y, width, height }
 }
 
-/// Что изменилось в `Osr::set_view`.
+/// Что изменилось в `Osr::set_views`.
 pub struct ViewChange {
-    /// Размер страницы: `was_resized`.
-    pub resized: bool,
+    /// У этих вкладок другой размер страницы: `was_resized`.
+    pub resized: Vec<TabId>,
     /// Масштаб или монитор: `notify_screen_info_changed`.
     pub screen: bool,
 }
@@ -190,21 +198,19 @@ impl Osr {
         self.shared_textures.swap(shared_textures, Ordering::Relaxed) && !shared_textures
     }
 
-    pub fn set_view(
-        &self,
-        size: (i32, i32),
-        origin: (i32, i32),
-        scale: f32,
-        screen: Option<(Bounds, Bounds)>,
-    ) -> ViewChange {
+    /// Место каждой вкладки в окне (`panes`) и вся область страниц (`area`).
+    pub fn set_views(&self, area: View, panes: &[(TabId, View)], scale: f32, screen: Option<(Bounds, Bounds)>) -> ViewChange {
         let mut state = self.state.lock().unwrap();
-        let size = (size.0.max(1), size.1.max(1));
-        let change = ViewChange {
-            resized: state.view != size || state.scale != scale,
-            screen: state.scale != scale || state.screen != screen,
-        };
-        state.view = size;
-        state.origin = origin;
+        let sized = |view: View| View { size: (view.size.0.max(1), view.size.1.max(1)), ..view };
+        let rescaled = state.scale != scale;
+        let resized = panes
+            .iter()
+            .filter(|(tab, view)| rescaled || state.views.get(tab).is_none_or(|old| old.size != sized(*view).size))
+            .map(|(tab, _)| *tab)
+            .collect();
+        let change = ViewChange { resized, screen: rescaled || state.screen != screen };
+        state.views = panes.iter().map(|(tab, view)| (*tab, sized(*view))).collect();
+        state.area = sized(area);
         state.scale = scale;
         state.screen = screen;
         change
@@ -355,7 +361,8 @@ wrap_render_handler! {
     impl RenderHandler {
         fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
             if let Some(rect) = rect {
-                let (width, height) = self.osr.state.lock().unwrap().view;
+                let state = self.osr.state.lock().unwrap();
+                let (width, height) = state.views.get(&self.tab).unwrap_or(&state.area).size;
                 *rect = Rect { x: 0, y: 0, width: width.max(1), height: height.max(1) };
             }
         }
@@ -387,8 +394,9 @@ wrap_render_handler! {
             let (Some(screen_x), Some(screen_y)) = (screen_x, screen_y) else {
                 return 0;
             };
-            *screen_x = state.origin.0 + (view_x as f32 * state.scale).round() as c_int;
-            *screen_y = state.origin.1 + (view_y as f32 * state.scale).round() as c_int;
+            let origin = state.views.get(&self.tab).unwrap_or(&state.area).origin;
+            *screen_x = origin.0 + (view_x as f32 * state.scale).round() as c_int;
+            *screen_y = origin.1 + (view_y as f32 * state.scale).round() as c_int;
             1
         }
 

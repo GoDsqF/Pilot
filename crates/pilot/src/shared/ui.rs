@@ -125,6 +125,10 @@ const DEV_PANEL_HEIGHT: f32 = 150.0;
 const HOVER_HIDE_DELAY: f64 = 0.3;
 const PAGE_MARGIN: f32 = 8.0;
 const PAGE_CORNER: u8 = 8;
+/// Зазор между панелями разделения: за него тянут их ширину.
+pub const SPLIT_GAP: f32 = 8.0;
+/// Панель разделения не уже, пока в окне есть место.
+const PANE_MIN_WIDTH: f32 = 160.0;
 const TOOLTIP_WIDTH: f32 = 400.0;
 /// Подсказка под курсором, как у системных: ниже и правее острия.
 const TOOLTIP_OFFSET: Vec2 = vec2(12.0, 20.0);
@@ -204,6 +208,8 @@ pub struct Sidebar {
     /// Тянут за край: ширина до начала, страница пока разложена под неё.
     width_drag: Option<f32>,
     width_changed: bool,
+    /// Тянут зазор между панелями разделения: мышь страницам не идёт.
+    split_drag: bool,
     /// Пространства из последнего `TabsView` и текущее.
     spaces: Vec<Space>,
     space: SpaceId,
@@ -274,6 +280,47 @@ pub struct PageGeometry {
     pub progress: Option<f32>,
     /// Сайдбар тянут за край: страница едет за ним, а раскладывается один раз — когда отпустят.
     pub sidebar_drag: bool,
+    /// Страницы на этом кадре: панели разделения в `visible` или одна активная вкладка во всю неё.
+    pub panes: Vec<(TabId, Rect)>,
+}
+
+impl PageGeometry {
+    /// Где страница вкладки; её нет в окне — вся область.
+    pub fn pane(&self, tab: Option<TabId>) -> Rect {
+        self.panes.iter().find(|(pane, _)| Some(*pane) == tab).map_or(self.visible, |(_, rect)| *rect)
+    }
+}
+
+/// Панели разделения в области страниц: столбцы с долями ширины `shares`, между ними зазор. Узкая
+/// панель — не уже `PANE_MIN_WIDTH` за счёт остальных, пока место есть. Одна функция и для
+/// раскладки страниц (`Shell`), и для рисования.
+pub fn pane_rects(area: Rect, shares: &[f32]) -> Vec<Rect> {
+    let count = shares.len();
+    if count <= 1 {
+        return vec![area; count];
+    }
+    let free = (area.width() - SPLIT_GAP * (count - 1) as f32).max(count as f32);
+    let total: f32 = shares.iter().sum();
+    let mut widths: Vec<f32> = shares.iter().map(|share| free * share / total.max(f32::EPSILON)).collect();
+    let min = PANE_MIN_WIDTH.min(free / count as f32);
+    let short: f32 = widths.iter().map(|width| (min - width).max(0.0)).sum();
+    let spare: f32 = widths.iter().map(|width| (width - min).max(0.0)).sum();
+    if short > 0.0 && spare > 0.0 {
+        for width in &mut widths {
+            *width = if *width < min { min } else { *width - (*width - min) * short / spare };
+        }
+    }
+    let mut left = area.left();
+    widths
+        .iter()
+        .enumerate()
+        .map(|(index, width)| {
+            let right = if index + 1 == count { area.right() } else { (left + width).round() };
+            let rect = Rect::from_min_max(pos2(left, area.top()), pos2(right, area.bottom()));
+            left = right + SPLIT_GAP;
+            rect
+        })
+        .collect()
 }
 
 /// Как снимок страницы ложится в её область.
@@ -304,6 +351,16 @@ pub struct PageLayers {
     pub window: Option<WindowFrame>,
     /// Раскладка перетекает (смена размера окна): вместо `stack`.
     pub flip: Option<FlipLayers>,
+    /// Разделение: живые кадры панелей — вместо `stack`. Пусто — в окне одна вкладка.
+    pub panes: Vec<PaneLayer>,
+}
+
+/// Панель разделения.
+pub struct PaneLayer {
+    pub tab: TabId,
+    /// Живой кадр и его размер в точках. `None` — кадра ещё нет (страница просыпается) или панель
+    /// летит (полноэкранный режим: её рисует `ZoomLayers`).
+    pub frame: Option<(egui::TextureId, Vec2)>,
 }
 
 /// Перетекание раскладки: блоки страницы едут со старых мест на новые и меняют размер, их
@@ -681,6 +738,33 @@ fn paint_page(ui: &egui::Ui, page: Rect, layers: &PageLayers, corner: u8) {
     }
 }
 
+/// Панели разделения: живой кадр каждой в её прямоугольнике, вокруг активной — рамка. `moving` —
+/// идёт переход (Ctrl+S, окно меняет размер): Chromium уже раскладывает страницы под итоговый
+/// размер, а кадры растянуты по панелям на ходу.
+fn paint_panes(ui: &egui::Ui, panes: &[(TabId, Rect)], layers: &PageLayers, active: Option<TabId>, moving: bool) {
+    let rounded = egui::CornerRadius::same(PAGE_CORNER);
+    for &(tab, rect) in panes {
+        let frame = layers.panes.iter().find(|pane| pane.tab == tab).and_then(|pane| pane.frame);
+        if let Some((texture, size)) = frame {
+            // Кадр не того размера вне перехода (тянут зазор, Chromium ещё не перестроил страницу) — 1:1.
+            if !moving && (size - rect.size()).abs().max_elem() > 0.5 {
+                paint_anchored(ui, rect, texture, size, size * ui.pixels_per_point(), 1.0);
+            } else {
+                egui::Image::from_texture(egui::load::SizedTexture::new(texture, rect.size())).corner_radius(rounded).paint_at(ui, rect);
+            }
+        }
+        if Some(tab) != active {
+            continue;
+        }
+        if let Some((popup, texture)) = layers.popup {
+            let popup = popup.translate(rect.min.to_vec2());
+            egui::Image::from_texture(egui::load::SizedTexture::new(texture, popup.size())).paint_at(ui, popup);
+        }
+        let color = if PRIVATE.load(std::sync::atomic::Ordering::Relaxed) { PRIVATE_ACCENT } else { ui.visuals().selection.stroke.color };
+        ui.painter().rect_stroke(rect, rounded, Stroke::new(1.5, color), egui::StrokeKind::Outside);
+    }
+}
+
 /// Сайдбар поверх страницы: свой фон и тень, иначе он сольётся с ней.
 fn paint_overlay_panel(ui: &egui::Ui, rect: Rect) {
     let corner = egui::CornerRadius { nw: 0, sw: 0, ne: 12, se: 12 };
@@ -777,6 +861,12 @@ impl Sidebar {
     pub fn start_new_tab(&mut self) {
         self.panel = None;
         self.launcher = Some(Launcher::default());
+    }
+
+    /// Панель новой вкладки, чей выбор откроется рядом с активной вкладкой (Ctrl+\).
+    pub fn start_new_tab_beside(&mut self) {
+        self.panel = None;
+        self.launcher = Some(Launcher { beside: true, ..Default::default() });
     }
 
     pub fn set_site(&mut self, site: SiteView) {
@@ -985,10 +1075,12 @@ impl Sidebar {
     ) -> PageGeometry {
         ui.input_mut(|input| {
             input.events.retain(|event| {
-                let Event::Key { key, pressed: true, modifiers, .. } = event else {
+                let Event::Key { key, physical_key, pressed: true, modifiers, .. } = event else {
                     return true;
                 };
-                match keys::shortcut(modifiers.command, modifiers.shift, modifiers.alt, *key) {
+                // Клавиша «\» в другой раскладке — другой символ (в русской с Shift — «/»): её узнаём по месту.
+                let key = if *physical_key == Some(Key::Backslash) { Key::Backslash } else { *key };
+                match keys::shortcut(modifiers.command, modifiers.shift, modifiers.alt, key) {
                     Some(command) => {
                         commands.push(command);
                         false
@@ -1089,10 +1181,11 @@ impl Sidebar {
                 }
                 None => {
                     paint_page(ui, full, page_layers, 0);
-                    self.page_pointer(ui, full, page_layers);
+                    self.page_pointer(ui, &[full], page_layers);
                 }
             }
-            return PageGeometry { visible: full, to: full, progress: None, sidebar_drag: false };
+            let panes = view.active.map(|tab| (tab, full)).into_iter().collect();
+            return PageGeometry { visible: full, to: full, progress: None, sidebar_drag: false, panes };
         }
         let Some(zoom) = &page_layers.zoom else {
             let Some(frame) = &page_layers.window else {
@@ -1111,7 +1204,8 @@ impl Sidebar {
         let geometry = self.windowed(ui, area, None, view, empty_hint, page_layers, commands);
         self.caption = None;
         ui.set_opacity(opacity);
-        paint_zoom(ui, zoom, geometry.visible, (0.0, f32::from(PAGE_CORNER)));
+        // Из полноэкранного режима страница садится в свою панель.
+        paint_zoom(ui, zoom, geometry.pane(view.active), (0.0, f32::from(PAGE_CORNER)));
         geometry
     }
 
@@ -1165,6 +1259,14 @@ impl Sidebar {
         // Пока тянут край закреплённого сайдбара, Chromium держит прежнюю ширину страницы.
         let docked = !self.collapsed && !self.dock.is_moving(now);
         let held = self.width_drag.filter(|_| docked && !resizing);
+        // Разделение: панели столбцами; иначе одна активная вкладка во всю область.
+        let split = view.panes.len() > 1 && !page_layers.panes.is_empty();
+        let panes: Vec<(TabId, Rect)> = if split {
+            let shares: Vec<f32> = view.panes.iter().map(|(_, share)| *share).collect();
+            view.panes.iter().map(|(tab, _)| *tab).zip(pane_rects(page, &shares)).collect()
+        } else {
+            view.active.map(|tab| (tab, page)).into_iter().collect()
+        };
         let geometry = PageGeometry {
             visible: page,
             to: page_in_at(final_full, self.dock.target(), held.unwrap_or(width)),
@@ -1172,9 +1274,22 @@ impl Sidebar {
                 .or_else(|| self.dock.is_moving(now).then(|| self.dock.eased(now)))
                 .or(held.map(|_| 1.0)),
             sidebar_drag: held.is_some(),
+            panes,
         };
-        paint_page(ui, page, page_layers, PAGE_CORNER);
-        self.page = Some(page);
+        // Адресная строка, поиск, подсказки входов — у активной панели.
+        self.page = Some(geometry.pane(view.active));
+        if split {
+            paint_panes(ui, &geometry.panes, page_layers, view.active, geometry.progress.is_some());
+            // Ручки — до сайдбара: выдвинутый поверх страниц, он их закрывает.
+            if chrome.is_some() && geometry.progress.is_none() {
+                self.split_grips(ui, &geometry.panes, commands);
+            } else {
+                self.split_drag = false;
+            }
+        } else {
+            self.split_drag = false;
+            paint_page(ui, page, page_layers, PAGE_CORNER);
+        }
 
         self.visible = None;
         if sidebar_hidden < 1.0 {
@@ -1208,7 +1323,9 @@ impl Sidebar {
             }
         }
 
-        self.page_pointer(ui, page, page_layers);
+        // Без вкладок страницы нет, но курсор над её местом — обычный.
+        let pages: Vec<Rect> = if geometry.panes.is_empty() { vec![page] } else { geometry.panes.iter().map(|(_, rect)| *rect).collect() };
+        self.page_pointer(ui, &pages, page_layers);
         if let Some(rect) = self.visible.filter(|_| !resizing && !self.is_moving(now)) {
             self.width_grip(ui, rect, full);
         }
@@ -1229,11 +1346,11 @@ impl Sidebar {
     }
 
     /// Курсор и подсказка страницы, когда мышь над ней, а не над интерфейсом.
-    fn page_pointer(&self, ui: &egui::Ui, page: Rect, layers: &PageLayers) {
+    fn page_pointer(&self, ui: &egui::Ui, pages: &[Rect], layers: &PageLayers) {
         let Some(pos) = ui.input(|input| input.pointer.hover_pos()) else {
             return;
         };
-        if !page.contains(pos) || self.covers(ui.ctx(), pos) {
+        if !pages.iter().any(|page| page.contains(pos)) || self.covers(ui.ctx(), pos) {
             return;
         }
         if let Some(icon) = layers.cursor {
@@ -1251,6 +1368,42 @@ impl Sidebar {
                     });
                 });
         }
+    }
+
+    /// Зазоры между панелями разделения: тянуть — ширина двух соседних панелей, двойной щелчок —
+    /// все панели поровну.
+    fn split_grips(&mut self, ui: &egui::Ui, panes: &[(TabId, Rect)], commands: &mut Vec<Command>) {
+        let widths: Vec<f32> = panes.iter().map(|(_, rect)| rect.width()).collect();
+        let total: f32 = widths.iter().sum();
+        let mut dragged = false;
+        for index in 0..panes.len().saturating_sub(1) {
+            let (left, right) = (panes[index].1, panes[index + 1].1);
+            let gap = Rect::from_x_y_ranges(left.right()..=right.left(), left.y_range());
+            let response = ui.interact(gap, Id::unique(("split-grip", index)), Sense::click_and_drag());
+            if response.hovered() || response.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                let mark = Rect::from_center_size(gap.center(), vec2(3.0, 44.0f32.min(gap.height())));
+                ui.painter().rect_filled(mark, 1.5, Color32::from_gray(130));
+            }
+            if response.double_clicked() {
+                commands.push(Command::ResizeSplit(vec![1.0 / panes.len() as f32; panes.len()]));
+            } else if response.dragged() {
+                dragged = true;
+                let Some(pos) = response.interact_pointer_pos() else {
+                    continue;
+                };
+                let both = left.width() + right.width();
+                let min = PANE_MIN_WIDTH.min(both / 2.0);
+                let width = (pos.x - gap.width() / 2.0 - left.left()).clamp(min, both - min);
+                if (width - left.width()).abs() >= 0.5 && total > 0.0 {
+                    let mut widths = widths.clone();
+                    widths[index] = width;
+                    widths[index + 1] = both - width;
+                    commands.push(Command::ResizeSplit(widths.iter().map(|width| width / total).collect()));
+                }
+            }
+        }
+        self.split_drag = dragged;
     }
 
     /// Край сайдбара: тянуть — ширина, двойной щелчок — обычная ширина.
@@ -1300,6 +1453,7 @@ impl Sidebar {
             || self.fill_rect.is_some_and(|rect| rect.contains(pos))
             || self.page_menu.is_some()
             || self.width_drag.is_some()
+            || self.split_drag
             || Popup::is_any_open(ctx)
     }
 
@@ -1494,7 +1648,7 @@ impl Sidebar {
                 let mut row = ui.new_child(UiBuilder::new().max_rect(text).layout(egui::Layout::left_to_right(egui::Align::Center)));
                 let response = TextEdit::singleline(&mut launcher.query)
                     .id(Id::unique("launcher-field"))
-                    .hint_text("Поиск или адрес")
+                    .hint_text(if launcher.beside { "Поиск или адрес — откроется рядом" } else { "Поиск или адрес" })
                     .font(FontId::proportional(17.0))
                     .frame(egui::Frame::NONE)
                     // Стрелки и Tab выбирают подсказку, Esc закрывает — фокус они не уводят.
@@ -1585,7 +1739,12 @@ impl Sidebar {
                     close = true;
                 }
                 if let Some(index) = chosen {
-                    commands.push(items[index].command.clone());
+                    // Ctrl+\: выбранное встаёт рядом с активной вкладкой.
+                    commands.push(match items[index].command.clone() {
+                        Command::Open { url, .. } if launcher.beside => Command::OpenBeside(url),
+                        Command::Select(tab) if launcher.beside => Command::SplitWith(tab),
+                        command => command,
+                    });
                 }
             });
 
@@ -1609,7 +1768,7 @@ impl Sidebar {
             return;
         }
         let page = page.unwrap();
-        let items = page_menu_items(&menu, page);
+        let items = page_menu_items(&menu, page, view.can_split());
         let mut chosen = None;
         let area = egui::Area::new(Id::unique("page-menu"))
             .order(egui::Order::Foreground)
@@ -2353,7 +2512,7 @@ impl Sidebar {
                     .tabs
                     .iter()
                     .filter(|tab| tab.pinned && !tab.favorite && view.shows(tab))
-                    .map(|tab| self.tab_row(ui, tab, view.active == Some(tab.id), commands))
+                    .filter_map(|tab| self.list_row(ui, tab, view, commands))
                     .collect();
                 if pinned.is_empty() && dragging {
                     drop_zone(ui, TAB_HEIGHT, "Сюда — закрепить");
@@ -2376,7 +2535,7 @@ impl Sidebar {
                     .tabs
                     .iter()
                     .filter(|tab| !tab.pinned && view.shows(tab))
-                    .map(|tab| self.tab_row(ui, tab, view.active == Some(tab.id), commands))
+                    .filter_map(|tab| self.list_row(ui, tab, view, commands))
                     .collect();
                 (pinned, divider, rows)
             })
@@ -2458,7 +2617,7 @@ impl Sidebar {
         }
 
         let response = if self.drag.is_none() { response.on_hover_text(tab_title(&tab.page)) } else { response };
-        tab_menu(&response, tab, &[], commands);
+        tab_menu(&response, tab, &[], SplitMenu::default(), commands);
         // Колесо по открытой избранной — выгрузить на её адрес, по выгруженной — убрать из избранного.
         if response.middle_clicked() && !tab.sleeping {
             commands.push(Command::Close(Some(tab.id)));
@@ -2507,7 +2666,86 @@ impl Sidebar {
         }
     }
 
-    fn tab_row(&mut self, ui: &mut egui::Ui, tab: &TabInfo, active: bool, commands: &mut Vec<Command>) -> Rect {
+    /// Строка списка: вкладка или всё её разделение одной строкой (у первой его вкладки; у
+    /// остальных — `None`).
+    fn list_row(&mut self, ui: &mut egui::Ui, tab: &TabInfo, view: &TabsView, commands: &mut Vec<Command>) -> Option<Rect> {
+        match view.split_of(tab.id) {
+            Some(split) if split[0] != tab.id => None,
+            Some(split) => {
+                let tabs: Vec<&TabInfo> = split.iter().filter_map(|id| view.tabs.iter().find(|tab| tab.id == *id)).collect();
+                Some(self.split_row(ui, &tabs, view, commands))
+            }
+            None => Some(self.tab_row(ui, tab, view.active == Some(tab.id), SplitMenu::of(view, tab), commands)),
+        }
+    }
+
+    /// Строка разделения: одна на все его вкладки, поделена на части — значок и название каждой.
+    /// Щелчок по части — её панель, колесо или крестик — закрыть её; тянут — всю строку.
+    fn split_row(&mut self, ui: &mut egui::Ui, tabs: &[&TabInfo], view: &TabsView, commands: &mut Vec<Command>) -> Rect {
+        const GAP: f32 = 2.0;
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), TAB_HEIGHT), Sense::hover());
+        ui.painter().rect_filled(rect, 8.0, Color32::from_gray(38));
+        let width = (rect.width() - GAP * (tabs.len() - 1) as f32) / tabs.len() as f32;
+        for (index, tab) in tabs.iter().enumerate() {
+            let part = Rect::from_min_size(pos2(rect.left() + index as f32 * (width + GAP), rect.top()), vec2(width, rect.height()));
+            let response = ui.interact(part, Id::unique(("split-part", tab.id)), Sense::click_and_drag());
+            if response.drag_started() {
+                self.drag = Some(tab.id);
+            }
+            let active = view.active == Some(tab.id);
+            let hovered = ui.rect_contains_pointer(part) || self.drag == Some(tab.id);
+            if active || hovered {
+                ui.painter().rect_filled(part, 8.0, if active { TAB_ACTIVE } else { Color32::from_gray(48) });
+            }
+            let icon_rect = Rect::from_center_size(pos2(part.left() + 8.0 + ICON_SIZE / 2.0, part.center().y), Vec2::splat(ICON_SIZE));
+            if tab.page.loading {
+                loading_mark(ui, icon_rect);
+            } else if let Some(texture) = self.icons.get(&tab.id) {
+                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                ui.painter().image(texture.id(), icon_rect, uv, Color32::WHITE);
+            } else {
+                ui.painter().circle_stroke(icon_rect.center(), ICON_SIZE / 2.0 - 1.5, Stroke::new(1.2, DISABLED));
+            }
+            // Узкой части хватает значка.
+            let show_close = hovered && self.drag.is_none() && width >= 96.0;
+            let close_rect = Rect::from_center_size(pos2(part.right() - 12.0, part.center().y), Vec2::splat(18.0));
+            let text_left = icon_rect.right() + 6.0;
+            let mut text_right = if show_close { close_rect.left() - 2.0 } else { part.right() - 6.0 };
+            let visuals = ui.visuals();
+            let color = if active { visuals.strong_text_color() } else { visuals.text_color() };
+            if tab.sound && text_right - text_left > 20.0 {
+                text_right -= 16.0;
+                paint_speaker(ui, pos2(text_right + 9.0, part.center().y), 1.0, color);
+            }
+            if text_right - text_left > 14.0 {
+                let galley = ui.painter().layout_job(single_line(tab_title(&tab.page), text_right - text_left, color));
+                ui.painter().galley(pos2(text_left, part.center().y - galley.size().y / 2.0), galley, color);
+            }
+            let mut close = response.middle_clicked();
+            if show_close {
+                let button = ui.interact(close_rect, Id::unique(("close-part", tab.id)), Sense::click());
+                if button.hovered() {
+                    ui.painter().rect_filled(close_rect, 5.0, Color32::from_gray(70));
+                }
+                paint_cross(ui, close_rect.center(), 3.5, Stroke::new(1.3, visuals.text_color()));
+                close |= button.clicked();
+            }
+            let response = if self.drag.is_none() { response.on_hover_text(tab_title(&tab.page)) } else { response };
+            let spaces = if tab.private { &[][..] } else { &self.spaces[..] };
+            tab_menu(&response, tab, spaces, SplitMenu::of(view, tab), commands);
+            if close && tab.pinned && tab.sleeping {
+                // Выгруженной закреплённой закрывать нечего: уходит из разделения.
+                commands.push(Command::Unsplit(Some(tab.id)));
+            } else if close {
+                commands.push(Command::Close(Some(tab.id)));
+            } else if response.clicked() {
+                commands.push(Command::Select(tab.id));
+            }
+        }
+        rect
+    }
+
+    fn tab_row(&mut self, ui: &mut egui::Ui, tab: &TabInfo, active: bool, split: SplitMenu, commands: &mut Vec<Command>) -> Rect {
         let (rect, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), TAB_HEIGHT), Sense::click_and_drag());
         if response.drag_started() {
@@ -2572,7 +2810,7 @@ impl Sidebar {
             close |= button.clicked();
         }
         let spaces = if tab.private { &[][..] } else { &self.spaces[..] };
-        tab_menu(&response, tab, spaces, commands);
+        tab_menu(&response, tab, spaces, split, commands);
         if middle && tab.pinned && tab.sleeping {
             commands.push(Command::Place(tab.id, Section::Normal));
         } else if close {
@@ -2728,7 +2966,23 @@ impl Sidebar {
 }
 
 /// `spaces` — куда можно перенести вкладку (пусто — пункта нет: избранное общее, инкогнито без пространств).
-fn tab_menu(response: &egui::Response, tab: &TabInfo, spaces: &[Space], commands: &mut Vec<Command>) {
+/// Что меню вкладки предлагает о разделении.
+#[derive(Clone, Copy, Default)]
+struct SplitMenu {
+    /// «Открыть рядом»: вкладку можно поставить рядом с активной.
+    beside: bool,
+    /// Вкладка в разделении.
+    member: bool,
+}
+
+impl SplitMenu {
+    fn of(view: &TabsView, tab: &TabInfo) -> Self {
+        let shown = view.panes.iter().any(|(pane, _)| *pane == tab.id);
+        Self { beside: view.can_split() && !tab.favorite && !shown, member: view.split_of(tab.id).is_some() }
+    }
+}
+
+fn tab_menu(response: &egui::Response, tab: &TabInfo, spaces: &[Space], split: SplitMenu, commands: &mut Vec<Command>) {
     Popup::context_menu(response).width(MENU_WIDTH).show(|ui| {
         let mut item = |ui: &mut egui::Ui, label: &str, enabled: bool, command: Command| {
             if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
@@ -2743,6 +2997,15 @@ fn tab_menu(response: &egui::Response, tab: &TabInfo, spaces: &[Space], commands
         item(ui, "Дублировать", web, Command::Open { url: url.clone(), background: false, opener: Some(tab.id) });
         item(ui, "Экспорт cookies сайта…", web, Command::ExportCookies(Some(url)));
         ui.separator();
+        // Разделение: избранное в него не входит (оно общее для пространств).
+        if !tab.favorite {
+            item(ui, "Открыть рядом", split.beside, Command::SplitWith(tab.id));
+            if split.member {
+                item(ui, "Убрать из разделения", true, Command::Unsplit(Some(tab.id)));
+                item(ui, "Разъединить все", true, Command::UnsplitAll(tab.id));
+            }
+            ui.separator();
+        }
         let place = |section| Command::Place(tab.id, section);
         if tab.favorite {
             item(ui, "Убрать из избранного", true, place(Section::Normal));
@@ -2905,7 +3168,7 @@ fn action(label: &str, enabled: bool, commands: Vec<Command>) -> MenuItem {
 }
 
 /// Пункты меню страницы, как в обычных браузерах: сначала то, по чему кликнули.
-fn page_menu_items(menu: &PageMenu, page: &PageState) -> Vec<MenuItem> {
+fn page_menu_items(menu: &PageMenu, page: &PageState, beside: bool) -> Vec<MenuItem> {
     const CAN_UNDO: i32 = 1;
     const CAN_REDO: i32 = 2;
     const CAN_CUT: i32 = 4;
@@ -2919,6 +3182,7 @@ fn page_menu_items(menu: &PageMenu, page: &PageState) -> Vec<MenuItem> {
     if web(&menu.link) {
         items.push(action("Открыть ссылку в новой вкладке", true, vec![open(&menu.link, false)]));
         items.push(action("Открыть в фоновой вкладке", true, vec![open(&menu.link, true)]));
+        items.push(action("Открыть ссылку рядом", beside, vec![Command::OpenBeside(menu.link.clone())]));
         if !PRIVATE.load(std::sync::atomic::Ordering::Relaxed) {
             items.push(action("Открыть ссылку в инкогнито", true, vec![Command::OpenPrivate(menu.link.clone())]));
         }
@@ -3590,6 +3854,8 @@ struct FindBar {
 struct Launcher {
     query: String,
     selected: usize,
+    /// Выбранное откроется рядом с активной вкладкой, в разделении (Ctrl+\).
+    beside: bool,
 }
 
 enum Glyph {
@@ -3999,6 +4265,29 @@ mod tests {
         let (rows, line) = favorite_drop(&[], 9, pos2(10.0, 10.0), width, 52.0);
         assert_eq!(rows, [vec![9]]);
         assert!(matches!(line, DropLine::Across(..)));
+    }
+
+    #[test]
+    fn panes_share_the_width() {
+        use super::{PANE_MIN_WIDTH, SPLIT_GAP, pane_rects};
+        use egui::{Rect, pos2, vec2};
+        let area = Rect::from_min_size(pos2(100.0, 40.0), vec2(1000.0 + SPLIT_GAP, 600.0));
+        assert_eq!(pane_rects(area, &[1.0]), [area], "one tab: the whole area");
+        let panes = pane_rects(area, &[0.5, 0.5]);
+        assert_eq!((panes[0].left(), panes[0].width(), panes[1].width(), panes[1].right()), (100.0, 500.0, 500.0, area.right()));
+        assert_eq!(panes[1].left() - panes[0].right(), SPLIT_GAP);
+        assert!(panes.iter().all(|pane| pane.y_range() == area.y_range()));
+        let panes = pane_rects(area, &[0.7, 0.3]);
+        assert_eq!((panes[0].width(), panes[1].width()), (700.0, 300.0));
+        // Узкая панель — не уже минимума, за счёт широкой.
+        let panes = pane_rects(area, &[0.95, 0.05]);
+        assert_eq!((panes[0].width(), panes[1].width()), (1000.0 - PANE_MIN_WIDTH, PANE_MIN_WIDTH));
+        // Места нет и на минимум — поровну; панели не перекрываются и не выходят из области.
+        let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 600.0));
+        let panes = pane_rects(narrow, &[0.8, 0.1, 0.05, 0.05]);
+        assert_eq!(panes.len(), 4);
+        assert!(panes.windows(2).all(|pair| (pair[1].left() - pair[0].right() - SPLIT_GAP).abs() < 0.01));
+        assert!(panes.iter().all(|pane| pane.width() > 60.0 && narrow.contains_rect(*pane)), "{panes:?}");
     }
 
     #[test]
