@@ -5,13 +5,15 @@
 # Careful: cef-dll-sys accepts any archive.json version <= the `cef` crate's, so an older engine
 # in CEF_PATH is silently used with newer bindings — keep CEF_PATH on exactly the crate's version.
 param(
-    # Default: the newest folder in E:\cef\chromium_git\chromium\src\cef\binary_distrib.
+    # Same -Root as build-cef.ps1; the engine is the newest folder in its binary_distrib.
+    [string]$Root    = "C:\cef",
+    # Or an exact distribution folder.
     [string]$Distrib = "",
     [string]$Dest    = "$env:USERPROFILE\.local\share\cef"
 )
 $ErrorActionPreference = "Stop"
 if (-not $Distrib) {
-    $Distrib = Get-ChildItem "E:\cef\chromium_git\chromium\src\cef\binary_distrib" -Directory |
+    $Distrib = Get-ChildItem "$Root\chromium_git\chromium\src\cef\binary_distrib" -Directory |
         Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
 }
 $name = Split-Path $Distrib -Leaf

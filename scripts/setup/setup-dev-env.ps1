@@ -47,4 +47,4 @@ if (Test-Path "$llvmBin\libclang.dll") {
     Log "LIBCLANG_PATH = $llvmBin (saved to user environment)"
 }
 
-Log "Done. Open a NEW terminal (so PATH/env refresh) before building - see docs/BUILD-WINDOWS.md."
+Log "Done. Open a NEW terminal (so PATH/env refresh) before building - see docs/BUILDING.md."

@@ -1,7 +1,7 @@
 # Fresh profile: lists, uBlock Origin scriptlets (hidden page) and both engines. Prints the log.
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-adblock",
-    [string]$Out     = "E:\Projects\browser\target\test-out\adblock-lists"
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-adblock",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\adblock-lists"
 )
 Import-Module "$PSScriptRoot\pilot-test.psm1" -Force -DisableNameChecking
 Remove-Item -Recurse -Force $Profile -ErrorAction SilentlyContinue

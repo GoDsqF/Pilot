@@ -2,12 +2,12 @@
 # screen, release build, a local page (no network), a profile that already exists (the usual case).
 # Then the cost of sitting idle: processes, memory, CPU. Hands-off, off screen. No input is sent.
 param(
-    [string]$Page    = "file:///E:/Projects/browser/scripts/tests/pages/heavy-test.html",
-    [string]$Profile = "E:\Projects\browser\target\test-profile-startup",
-    [string]$Frames  = "E:\Projects\browser\target\test-out\startup-frames.log",
+    [string]$Page    = "$(([uri](Split-Path (Split-Path $PSScriptRoot))).AbsoluteUri)/scripts/tests/pages/heavy-test.html",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-startup",
+    [string]$Frames  = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\startup-frames.log",
     [int]$Runs       = 7,
     [int]$Idle       = 0,
-    [string]$Exe     = "E:\Projects\browser\target\bundle-release\pilot.exe",
+    [string]$Exe     = "$(Split-Path (Split-Path $PSScriptRoot))\target\bundle-release\pilot.exe",
     [string]$Settings = '{ "adblock": true }'
 )
 $env:PILOT_EXE = $Exe
@@ -27,7 +27,7 @@ try {
     for ($run = 0; $run -le $Runs; $run++) {
         '{ "version": 1, "tabs": [] }' | Set-Content -Encoding UTF8 "$Profile\session.json"
         Remove-Item -Force $Frames -ErrorAction SilentlyContinue
-        Start-Pilot @("--pilot-profile=$Profile", "--url=$Page") "E:\Projects\browser\target\test-out\startup" $(if ($run) { 4 } else { 25 })
+        Start-Pilot @("--pilot-profile=$Profile", "--url=$Page") "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\startup" $(if ($run) { 4 } else { 25 })
         $p = Get-PilotProcess
         $start = [int64](($p.StartTime.ToUniversalTime() - [datetime]'1970-01-01').TotalMilliseconds * 1000)
         $spent = Get-PilotCpuMs

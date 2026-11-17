@@ -10,7 +10,7 @@
 # Runs at below-normal priority: the PC stays usable. Result: <Root>\chromium_git\chromium\src\
 # cef\binary_distrib\cef_binary_<version>_windows64_minimal (point CEF_PATH there).
 param(
-    [string]$Root   = "E:\cef",
+    [string]$Root   = "C:\cef",
     [string]$Branch = "8078",
     [string]$Commit = "8ea0c73",
     [switch]$NoBuild,
@@ -29,10 +29,12 @@ if (-not (Test-Path "$dt\gclient.bat")) {
 }
 $env:PATH = "$dt;$env:PATH"
 $env:DEPOT_TOOLS_WIN_TOOLCHAIN = "0"   # local Visual Studio, not Google's internal toolchain
-$env:vs2022_install = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools"
+$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+$env:vs2022_install = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+if (-not $env:vs2022_install) { throw "Visual Studio with C++ build tools not found" }
 $env:PYTHONUNBUFFERED = "1"
-# Direct connection, no proxy: the user's HTTPS_PROXY ("127.0.0.1:12334", no scheme) breaks
-# depot_tools, and Python would otherwise take the Windows system proxy.
+# Direct connection, no proxy: an HTTPS_PROXY without a scheme (host:port) breaks depot_tools,
+# and Python would otherwise take the Windows system proxy.
 foreach ($n in "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy") {
     [Environment]::SetEnvironmentVariable($n, $null, "Process")
 }

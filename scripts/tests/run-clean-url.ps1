@@ -4,8 +4,8 @@
 # Hands-off, off screen, over the DevTools port.
 # Server: WSL `python3 scripts/tests/serve.py` (pages on 127.0.0.1:8765 and /redirect?to=...).
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-adblock",
-    [string]$Out     = "E:\Projects\browser\target\test-out\clean-url",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-adblock",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\clean-url",
     [int]$Port       = 9338
 )
 Import-Module "$PSScriptRoot\pilot-test.psm1" -Force -DisableNameChecking

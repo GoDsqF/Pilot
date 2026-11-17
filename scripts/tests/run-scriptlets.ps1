@@ -4,8 +4,8 @@
 # kept reloading the player at 0:00), an inbound-object rule from the uBO lists edits
 # JSON.stringify on the page, the video plays, and a link opened in a new tab gets scriptlets too.
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-adblock",
-    [string]$Out     = "E:\Projects\browser\target\test-out\scriptlets",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-adblock",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\scriptlets",
     [string]$Url     = "https://www.youtube.com/watch?v=YpmJlZJX-h8",
     [int]$Port       = 9334
 )

@@ -1,9 +1,9 @@
 # GPU safety nets: shared textures on the GPU we picked, CPU frames without a GPU, device loss.
 # No input is sent: it can run while the PC is in use (screenshots are of Pilot's window only).
 param(
-    [string]$Page    = "file:///E:/Projects/browser/scripts/tests/pages/osr-test.html",
-    [string]$Profile = "E:\Projects\browser\target\test-profile",
-    [string]$Out     = "E:\Projects\browser\target\test-out\gpu",
+    [string]$Page    = "$(([uri](Split-Path (Split-Path $PSScriptRoot))).AbsoluteUri)/scripts/tests/pages/osr-test.html",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\gpu",
     # Window beyond the screen edge, no focus taken: the person at the PC sees nothing.
     [switch]$Offscreen
 )

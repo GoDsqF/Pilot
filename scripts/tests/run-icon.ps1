@@ -1,8 +1,8 @@
 # Pilot's window carries its own icon (Alt+Tab, taskbar): WM_GETICON small and big are set.
 # Off-screen, no input: can run while the PC is in use.
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile",
-    [string]$Out     = "E:\Projects\browser\target\test-out\icon"
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\icon"
 )
 Import-Module "$PSScriptRoot\pilot-test.psm1" -Force -DisableNameChecking
 Add-Type @"

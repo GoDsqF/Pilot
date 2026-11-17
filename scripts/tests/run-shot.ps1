@@ -1,8 +1,8 @@
 # Launch the app, screenshot ONLY its window, optionally type into it, close it normally.
 param(
-    [string]$Exe  = "E:\Projects\browser\target\bundle\pilot.exe",
+    [string]$Exe  = "$(Split-Path (Split-Path $PSScriptRoot))\target\bundle\pilot.exe",
     [string]$Name = "pilot",
-    [string]$Shot = "E:\Projects\browser\target\test-out\shot.png",
+    [string]$Shot = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\shot.png",
     [string]$Type = "",
     [int]$Wait = 8
 )

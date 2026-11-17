@@ -4,7 +4,7 @@ rem Needs Inno Setup 6 (winget install -e --id JRSoftware.InnoSetup --scope user
 rem   nobuild — installer from the existing target\bundle-release;
 rem   final   — version exactly as in Cargo.toml (a public release), otherwise <version>-dev.<date>.<time>.
 setlocal
-cd /d E:\Projects\browser || exit /b 1
+cd /d "%~dp0.." || exit /b 1
 
 set "NOBUILD=" & set "FINAL="
 for %%a in (%*) do (

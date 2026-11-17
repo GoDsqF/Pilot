@@ -3,9 +3,9 @@
 # dragged off), then its size comes back and the loop ends (Esc). The frame log's lw (layout width)
 # must not change in the loop. The system may move the cursor; it is put back afterwards.
 param(
-    [string]$Page    = "file:///E:/Projects/browser/scripts/tests/pages/layout-test.html",
-    [string]$Profile = "E:\Projects\browser\target\test-profile",
-    [string]$Out     = "E:\Projects\browser\target\test-out\movehold",
+    [string]$Page    = "$(([uri](Split-Path (Split-Path $PSScriptRoot))).AbsoluteUri)/scripts/tests/pages/layout-test.html",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\movehold",
     [switch]$EndSmall
 )
 Import-Module "$PSScriptRoot\pilot-test.psm1" -Force -DisableNameChecking

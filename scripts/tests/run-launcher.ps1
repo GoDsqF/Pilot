@@ -1,9 +1,9 @@
 # New-tab panel (Ctrl+T / "+ Новая вкладка"): opens in the center, suggestions, arrows, Esc.
 # Input is posted to Pilot's window only (no real cursor/keyboard), so it runs while the PC is in use.
 param(
-    [string]$Page    = "file:///E:/Projects/browser/scripts/tests/pages/step3-test.html",
-    [string]$Profile = "E:\Projects\browser\target\test-profile",
-    [string]$Out     = "E:\Projects\browser\target\test-out\launcher"
+    [string]$Page    = "$(([uri](Split-Path (Split-Path $PSScriptRoot))).AbsoluteUri)/scripts/tests/pages/step3-test.html",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\launcher"
 )
 Import-Module "$PSScriptRoot\pilot-test.psm1" -Force -DisableNameChecking
 Remove-Item -Recurse -Force $Profile -ErrorAction SilentlyContinue

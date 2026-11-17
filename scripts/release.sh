@@ -8,12 +8,12 @@
 # HEAD, он уже должен быть на GitLab. Заметки — «Новое в этой сборке» (markdown), SHA-256
 # допишется сам. Ключ подписи — %USERPROFILE%\.pilot-release\update-signing.key (pilot-sign
 # keygen); без него установленные Pilot обновление не примут. Токен GitLab — файлом
-# ($GITLAB_TOKEN_FILE, по умолчанию ~/.claude/gitlab-token), в выводе не появляется.
+# (путь в $GITLAB_TOKEN_FILE), в выводе не появляется.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 API=https://gitlab.godsq.ru/api/v4/projects/6
-TOKEN_FILE=${GITLAB_TOKEN_FILE:-$HOME/.claude/gitlab-token}
+TOKEN_FILE=${GITLAB_TOKEN_FILE:?set GITLAB_TOKEN_FILE to a file with a GitLab token}
 NOTES=${1:?usage: scripts/release.sh <notes.md> [installer.exe]}
 INSTALLER=${2:-$(ls -t target/installer/Pilot-*-setup.exe | head -1)}
 FILE=$(basename "$INSTALLER")

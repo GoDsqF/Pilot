@@ -5,8 +5,8 @@
 #   run 1 (setting off)  — the check itself works: candidates with addresses do appear;
 #   run 2 (default)      — none of them: no host address, no address seen by the STUN server.
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-webrtc",
-    [string]$Out     = "E:\Projects\browser\target\test-out\webrtc",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-webrtc",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\webrtc",
     [string]$Url     = "https://example.com/",
     [int]$Port       = 9336
 )

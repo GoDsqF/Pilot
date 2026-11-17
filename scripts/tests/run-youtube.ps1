@@ -1,8 +1,8 @@
 # A YouTube video with a pre-roll ad: does it start with the blocker on? Clean profile: "Reject all" in
 # the consent dialog first. -Off: the blocker is off (comparison). Posted input (PILOT_TEST_INPUT).
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-adblock",
-    [string]$Out     = "E:\Projects\browser\target\test-out\youtube",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-adblock",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\youtube",
     [string]$Url     = "https://www.youtube.com/watch?v=YpmJlZJX-h8",
     [switch]$Off
 )

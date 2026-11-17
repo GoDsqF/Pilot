@@ -1,8 +1,8 @@
 # Address bar: click on the address pill at the top opens the full URL for editing (selected).
 # Then Escape, right click on a tab (context menu). Posted input only.
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-address",
-    [string]$Out     = "E:\Projects\browser\target\test-out\address",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-address",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\address",
     [string]$Url     = "https://example.com/some/path?x=1"
 )
 Import-Module "$PSScriptRoot\pilot-test.psm1" -Force -DisableNameChecking

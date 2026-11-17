@@ -4,8 +4,8 @@
 # Run 1 sets dark/DNT/zoom 125 in settings.json; zoom applies from the next start (run 2).
 # Run 3 switches back: light, no DNT, 100%. Then the gear opens the panel (screenshot). Posted input only.
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-settings",
-    [string]$Out     = "E:\Projects\browser\target\test-out\settings",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-settings",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\settings",
     [string]$Page    = "http://127.0.0.1:8765/settings-test.html",
     # "x,y" (DIP) of "Удалить cookies и данные сайтов" after scrolling: clicked twice, page reloaded.
     [string]$ClearAt = ""

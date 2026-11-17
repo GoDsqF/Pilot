@@ -1,8 +1,8 @@
 # Sidebar collapse (Ctrl+S), peek (Ctrl+L), persistence. Fresh throwaway profile.
 param(
     [string]$Page    = "https://example.com/",
-    [string]$Profile = "E:\Projects\browser\target\test-profile",
-    [string]$Out     = "E:\Projects\browser\target\test-out\m4s"
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\m4s"
 )
 Import-Module "$PSScriptRoot\pilot-test.psm1" -Force -DisableNameChecking
 Remove-Item -Recurse -Force $Profile -ErrorAction SilentlyContinue

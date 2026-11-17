@@ -2,9 +2,9 @@
 # REAL mouse (~3 s): posted moves don't work for drags (Windows sends WM_MOUSELEAVE at once,
 # the real cursor is elsewhere). Run when the PC is free; the cursor is put back afterwards.
 param(
-    [string]$Page    = "file:///E:/Projects/browser/scripts/tests/pages/layout-test.html",
-    [string]$Profile = "E:\Projects\browser\target\test-profile",
-    [string]$Out     = "E:\Projects\browser\target\test-out\width"
+    [string]$Page    = "$(([uri](Split-Path (Split-Path $PSScriptRoot))).AbsoluteUri)/scripts/tests/pages/layout-test.html",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\width"
 )
 Import-Module "$PSScriptRoot\pilot-test.psm1" -Force -DisableNameChecking
 Remove-Item -Recurse -Force $Profile -ErrorAction SilentlyContinue

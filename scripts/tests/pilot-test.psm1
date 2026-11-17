@@ -20,9 +20,9 @@ public static class W {
 "@
 
 # Screenshots and logs of test runs go here (ignored by git, like the rest of target).
-New-Item -ItemType Directory -Force "E:\Projects\browser\target\test-out" | Out-Null
+New-Item -ItemType Directory -Force "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out" | Out-Null
 
-$script:Exe = if ($env:PILOT_EXE) { $env:PILOT_EXE } else { "E:\Projects\browser\target\bundle\pilot.exe" }
+$script:Exe = if ($env:PILOT_EXE) { $env:PILOT_EXE } else { "$(Split-Path (Split-Path $PSScriptRoot))\target\bundle\pilot.exe" }
 $script:p = $null
 $script:hwnd = [IntPtr]::Zero
 $script:Out = ""

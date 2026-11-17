@@ -3,8 +3,8 @@
 # Posted input only (hands-off); a very quiet tone plays for a few seconds.
 # Server: WSL python3 -m http.server 8765 --bind 127.0.0.1 in scripts/tests/pages.
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-sound",
-    [string]$Out     = "E:\Projects\browser\target\test-out\sound",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-sound",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\sound",
     [string]$Page    = "http://127.0.0.1:8765/sound-test.html"
 )
 Import-Module "$PSScriptRoot\pilot-test.psm1" -Force -DisableNameChecking

@@ -3,8 +3,8 @@
 # The journal shows "find: tab N active/count in X ms" — when Chromium finished counting.
 # Server: WSL python3 -m http.server 8765 --bind 127.0.0.1 in scripts/tests/pages. Off-screen.
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-find",
-    [string]$Out     = "E:\Projects\browser\target\test-out\find",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-find",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\find",
     [int]$Paragraphs = 20000
 )
 Import-Module "$PSScriptRoot\pilot-test.psm1" -Force -DisableNameChecking

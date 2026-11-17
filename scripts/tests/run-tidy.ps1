@@ -2,8 +2,8 @@
 # Expected in the archive: example.com, rust-lang.org; step 4 brings Rust back as a tab. Kept: active, pinned, both google.com tabs
 # (mail.google.com used recently), wikipedia (site visited recently). Posted input only.
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-tidy",
-    [string]$Out     = "E:\Projects\browser\target\test-out\tidy"
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-tidy",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\tidy"
 )
 Import-Module "$PSScriptRoot\pilot-test.psm1" -Force -DisableNameChecking
 Add-Type 'using System; using System.Runtime.InteropServices; public static class Client { [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; } [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r); }' -ErrorAction SilentlyContinue

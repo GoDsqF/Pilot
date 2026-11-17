@@ -1,9 +1,9 @@
 # Maximize and restore: the frame glides, the page morphs. Input is
 # posted to Pilot's window only (no real cursor/keyboard); the window briefly covers the screen.
 param(
-    [string]$Page    = "file:///E:/Projects/browser/scripts/tests/pages/video-test.html",
-    [string]$Profile = "E:\Projects\browser\target\test-profile",
-    [string]$Out     = "E:\Projects\browser\target\test-out\resize",
+    [string]$Page    = "$(([uri](Split-Path (Split-Path $PSScriptRoot))).AbsoluteUri)/scripts/tests/pages/video-test.html",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\resize",
     # Transitions this many times slower, to catch more frames.
     [double]$Slow    = 1,
     # Seconds to let the page load (a real site needs more than the local test page).

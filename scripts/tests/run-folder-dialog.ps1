@@ -1,8 +1,8 @@
 # Settings → Загрузки → "Изменить…": does Chromium's folder dialog open for windowless pages?
 # Finds a dialog window (#32770) of the Pilot process, then closes it. Posted input only.
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-downloads",
-    [string]$Out     = "E:\Projects\browser\target\test-out\folder",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-downloads",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\folder",
     # "Изменить…" after scrolling (DIP); empty — only a screenshot to find it.
     [string]$Change  = "",
     [int]$Notches    = 3,

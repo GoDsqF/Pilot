@@ -10,8 +10,8 @@
 # Close other heavy programs first: the score follows whatever else loads the processor.
 param(
     [ValidateSet("speedometer", "jetstream", "motionmark", "micro")][string]$Bench = "speedometer",
-    [string]$Exe     = "E:\Projects\browser\target\bundle-release\pilot.exe",
-    [string]$Profile = "E:\Projects\browser\target\test-profile",
+    [string]$Exe     = "$(Split-Path (Split-Path $PSScriptRoot))\target\bundle-release\pilot.exe",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile",
     [string[]]$Extra = @(),
     [string]$ExtraFile = "",
     [int]$Runs       = 1,

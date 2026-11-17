@@ -1,8 +1,8 @@
 # Backlog items 1, 2, 11: middle click unpins a pinned tab, "new tab" row on top and new tabs
 # at the top, site icons survive a restart. Posted input only (works while the PC is in use).
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile",
-    [string]$Out     = "E:\Projects\browser\target\test-out\backlog"
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\backlog"
 )
 Import-Module "$PSScriptRoot\pilot-test.psm1" -Force -DisableNameChecking
 Remove-Item -Recurse -Force $Profile -ErrorAction SilentlyContinue

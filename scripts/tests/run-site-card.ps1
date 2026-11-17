@@ -2,8 +2,8 @@
 # connection, certificate and permissions of the site. Off-screen, posted input only.
 # -Button "x,y": the lock (DIP from the window's top-left); without it — only the first screenshot.
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-site",
-    [string]$Out     = "E:\Projects\browser\target\test-out\site",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-site",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\site",
     [string]$Page    = "https://example.com/",
     [string]$Button  = "",
     # Clicks inside the open card, in order ("x,y;x,y"), a screenshot after each.

@@ -3,8 +3,8 @@
 # Windows "Save as" dialog is skipped off-screen). Local server (WSL: python3 -m http.server 8765 --bind 127.0.0.1 in
 # scripts/tests/pages). Off-screen, posted input only.
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-cookies",
-    [string]$Out     = "E:\Projects\browser\target\test-out\cookies",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-cookies",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\cookies",
     # The tab row and the menu item, DIP; empty — screenshots only, to find them.
     [int]$TabX = 120, [int]$TabY = 80, [int]$ItemY = 158
 )

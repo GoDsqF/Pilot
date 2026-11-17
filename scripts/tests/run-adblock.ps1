@@ -2,8 +2,8 @@
 # a test page on a local server (WSL: python3 -m http.server 8765 in scripts/tests/pages) tries an ad script and
 # shows ad blocks. Expected title: script=blocked generic=true late=true scriptlet=true. Posted input only.
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-adblock",
-    [string]$Out     = "E:\Projects\browser\target\test-out\adblock",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-adblock",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\adblock",
     # Not localhost: EasyList turns generic hiding off there. The name is mapped by Chromium itself.
     [string]$Page    = "http://adtest.example:8765/adblock-test.html",
     [switch]$KeepProfile,

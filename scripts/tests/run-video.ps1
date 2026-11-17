@@ -1,9 +1,9 @@
 # Fullscreen video transition: the video flies from its place to the screen and back. Input is
 # posted to Pilot's window only (no real cursor/keyboard); the window briefly covers the screen.
 param(
-    [string]$Page    = "file:///E:/Projects/browser/scripts/tests/pages/video-test.html",
-    [string]$Profile = "E:\Projects\browser\target\test-profile",
-    [string]$Out     = "E:\Projects\browser\target\test-out\video",
+    [string]$Page    = "$(([uri](Split-Path (Split-Path $PSScriptRoot))).AbsoluteUri)/scripts/tests/pages/video-test.html",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\video",
     # Transitions this many times slower, to catch more frames.
     [double]$Slow    = 1,
     [int]$Load       = 6,

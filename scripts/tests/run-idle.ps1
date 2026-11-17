@@ -1,8 +1,8 @@
 # Idle cost: CPU of all Pilot processes and UI frame count while nobody touches it. No input sent.
 param(
     [string]$Page    = "https://en.wikipedia.org/wiki/Web_browser",
-    [string]$Profile = "E:\Projects\browser\target\test-profile",
-    [string]$Frames  = "E:\Projects\browser\target\test-out\frames.log",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile",
+    [string]$Frames  = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\frames.log",
     [int]$Settle     = 8,
     [int]$Seconds    = 5
 )
@@ -12,7 +12,7 @@ Remove-Item -Force $Frames -ErrorAction SilentlyContinue
 $env:PILOT_FRAME_LOG = $Frames
 function Total-Ms { Get-PilotCpuMs }
 
-Start-Pilot @("--url=$Page", "--pilot-profile=$Profile") "E:\Projects\browser\target\test-out\idle" $Settle
+Start-Pilot @("--url=$Page", "--pilot-profile=$Profile") "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\idle" $Settle
 $frames0 = (Get-Content $Frames).Count
 $per0 = @{}; Get-PilotTree | ForEach-Object { $per0[$_.Id] = $_.TotalProcessorTime.TotalMilliseconds }
 $cpu0 = Total-Ms

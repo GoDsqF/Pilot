@@ -3,13 +3,13 @@
 # second launch into the running one (engine.rs on_already_running_app_relaunch). No input at all.
 # Server: WSL python3 -m http.server 8765 --bind 127.0.0.1 in scripts/tests/pages.
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-default",
-    [string]$Out     = "E:\Projects\browser\target\test-out\default",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-default",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\default",
     [string]$Page    = "http://127.0.0.1:8765/tabs-test.html",
-    [string]$File    = "E:\Projects\browser\scripts\tests\pages\osr-test.html"
+    [string]$File    = "$(Split-Path (Split-Path $PSScriptRoot))\scripts\tests\pages\osr-test.html"
 )
 Import-Module "$PSScriptRoot\pilot-test.psm1" -Force -DisableNameChecking
-$exe = if ($env:PILOT_EXE) { $env:PILOT_EXE } else { "E:\Projects\browser\target\bundle\pilot.exe" }
+$exe = if ($env:PILOT_EXE) { $env:PILOT_EXE } else { "$(Split-Path (Split-Path $PSScriptRoot))\target\bundle\pilot.exe" }
 Remove-Item -Recurse -Force $Profile -ErrorAction SilentlyContinue
 New-Item -ItemType Directory $Profile -ErrorAction SilentlyContinue | Out-Null
 # A favorite and a pinned row that were left on another address, and a normal tab.

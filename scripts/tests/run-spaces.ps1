@@ -1,12 +1,12 @@
 ﻿# Spaces (as in Arc): a session with two spaces, switching by the dots at the bottom of the sidebar,
 # moving a tab, the session written back. Off screen, posted clicks only.
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-spaces",
-    [string]$Out     = "E:\Projects\browser\target\test-out\spaces"
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-spaces",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\spaces"
 )
 Import-Module "$PSScriptRoot\pilot-test.psm1" -Force -DisableNameChecking
 $ErrorActionPreference = "Stop"
-$pages = "file:///E:/Projects/browser/scripts/tests/pages"
+$pages = "$(([uri](Split-Path (Split-Path $PSScriptRoot))).AbsoluteUri)/scripts/tests/pages"
 Remove-Item -Recurse -Force $Profile -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $Profile | Out-Null
 @"

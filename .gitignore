@@ -2,13 +2,10 @@
 /target/
 **/*.rs.bk
 
-# CEF binaries (большие, подтягиваются отдельно через download-cef)
+# Движок CEF ставится отдельно (docs/BUILDING.md)
 /cef/
 /third_party/cef/
 **/cef_binary*/
-
-# Прошлая задача: локальный артефакт, не версионируем
-/original/
 
 # OS/editor
 .DS_Store
@@ -16,13 +13,5 @@ Thumbs.db
 .idea/
 .vscode/
 
-# smoke-test clone of cef-rs (external, throwaway)
-/.smoke/
-
-# Тестовые прогоны пишут скриншоты и журналы в target/test-out; файл для проверки загрузок
+# Файл для проверки загрузок, его создаёт тест
 scripts/tests/pages/dl-test.bin
-
-# Навыки ассистента (Claude Code), ставятся локально
-/.agents/
-/.claude/
-/skills-lock.json

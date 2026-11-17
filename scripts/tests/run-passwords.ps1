@@ -6,8 +6,8 @@
 # PILOT_TEST_SAVE_TO — the "Save as" dialog) and imports a CSV back (PILOT_TEST_OPEN).
 # Server: WSL python3 -m http.server 8765 --bind 127.0.0.1 in scripts/tests/pages. Off-screen.
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-passwords",
-    [string]$Out     = "E:\Projects\browser\target\test-out\passwords",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-passwords",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\passwords",
     # Window DIP: page origin, the Save button of the card, the first suggestion under the field,
     # the settings gear, "Сохранённые пароли" in settings, "Экспорт…" and "Импорт…" in the panel.
     [int]$PageX = 268, [int]$PageY = 28, [int]$SaveX = 766, [int]$SaveY = 127, [int]$SuggestDy = 52,

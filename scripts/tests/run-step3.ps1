@@ -1,9 +1,9 @@
 # M4-OSR step 3: tooltips, screen info, fullscreen video. Input is posted to Pilot's window only
 # (no real cursor/keyboard), so it runs while the PC is in use. -Fullscreen briefly covers the screen.
 param(
-    [string]$Page    = "file:///E:/Projects/browser/scripts/tests/pages/step3-test.html",
-    [string]$Profile = "E:\Projects\browser\target\test-profile",
-    [string]$Out     = "E:\Projects\browser\target\test-out\step3",
+    [string]$Page    = "$(([uri](Split-Path (Split-Path $PSScriptRoot))).AbsoluteUri)/scripts/tests/pages/step3-test.html",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\step3",
     [switch]$Fullscreen
 )
 Import-Module "$PSScriptRoot\pilot-test.psm1" -Force -DisableNameChecking

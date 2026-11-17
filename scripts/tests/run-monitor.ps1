@@ -3,9 +3,9 @@
 # maximized first and moves maximized (as with Win+Shift+arrow). The frame log shows when each new
 # page frame was first drawn. The window briefly shows on both monitors.
 param(
-    [string]$Page    = "file:///E:/Projects/browser/scripts/tests/pages/video-test.html",
-    [string]$Profile = "E:\Projects\browser\target\test-profile",
-    [string]$Out     = "E:\Projects\browser\target\test-out\monitor",
+    [string]$Page    = "$(([uri](Split-Path (Split-Path $PSScriptRoot))).AbsoluteUri)/scripts/tests/pages/video-test.html",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\monitor",
     # Left edge of a point on the other monitor, screen pixels.
     [int]$OtherX     = -2360,
     [int]$Load       = 5,

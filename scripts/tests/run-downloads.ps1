@@ -2,8 +2,8 @@
 # server (WSL: python3 -m http.server 8765 --bind 127.0.0.1 in scripts/tests/pages) goes to the folder from
 # settings.json; the same file again gets "(1)"; the panel opens from the button. Posted input only.
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-downloads",
-    [string]$Out     = "E:\Projects\browser\target\test-out\downloads",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-downloads",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\downloads",
     [int]$SizeMb     = 30
 )
 Import-Module "$PSScriptRoot\pilot-test.psm1" -Force -DisableNameChecking

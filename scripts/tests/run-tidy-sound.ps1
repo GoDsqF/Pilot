@@ -2,8 +2,8 @@
 # (12 h) is 12 s. Tab 1 plays a quiet tone, then tab 3 is selected; tab 2 (silent) must go to the
 # archive, tab 1 must stay. Posted input only.
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-tidy-sound",
-    [string]$Out     = "E:\Projects\browser\target\test-out\tidy-sound",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-tidy-sound",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\tidy-sound",
     # Control run: no click, no sound — tab 1 must go too.
     [switch]$Silent
 )
@@ -12,7 +12,7 @@ Remove-Item -Recurse -Force $Profile -ErrorAction SilentlyContinue
 New-Item -ItemType Directory $Profile | Out-Null
 @'
 { "version": 1, "active": 0, "tabs": [
-  { "url": "file:///E:/Projects/browser/scripts/tests/pages/audio-test.html", "title": "Audio test" },
+  { "url": "$(([uri](Split-Path (Split-Path $PSScriptRoot))).AbsoluteUri)/scripts/tests/pages/audio-test.html", "title": "Audio test" },
   { "url": "https://example.com/", "title": "Example Domain" },
   { "url": "https://www.wikipedia.org/", "title": "Wikipedia" } ] }
 '@ | Set-Content -Encoding UTF8 "$Profile\session.json"

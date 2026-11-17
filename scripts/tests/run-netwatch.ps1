@@ -3,8 +3,8 @@
 # Hands-off, off screen. Fails when a host outside the allowed list shows up (telemetry and other
 # background services of Chromium). Addresses of this PC are never printed: only names of servers.
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-netwatch",
-    [string]$Out     = "E:\Projects\browser\target\test-out\netwatch",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-netwatch",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\netwatch",
     [int]$Seconds    = 200,
     # A NetLog recorded earlier: only list it.
     [string]$NetLog  = "",

@@ -9,8 +9,8 @@
 # Server (WSL, before the run):
 #   python3 -m http.server 8766 --bind 127.0.0.1 --directory target/test-out/update/server
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-update",
-    [string]$Out     = "E:\Projects\browser\target\test-out\update",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-update",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\update",
     [string]$Server  = "http://127.0.0.1:8766"
 )
 Import-Module "$PSScriptRoot\pilot-test.psm1" -Force -DisableNameChecking
@@ -20,7 +20,7 @@ $file = "Pilot-$version-setup.exe"
 $root = "$Out\server"
 $package = "$root\api\packages\generic\pilot-windows\$version"
 $argsFile = "$Out\installer-args.txt"
-$sign = "E:\Projects\browser\target\release\pilot-sign.exe"
+$sign = "$(Split-Path (Split-Path $PSScriptRoot))\target\release\pilot-sign.exe"
 if (-not (Test-Path $sign)) { throw "build pilot-sign first: scripts\cargo.cmd build --release -p pilot-sign" }
 
 Remove-Item -Recurse -Force $Profile, "$Out\keys", $argsFile -ErrorAction SilentlyContinue
@@ -85,7 +85,7 @@ Stop-Pilot
 
 # 3. Update still waiting (the stub installed nothing): the next launch hands over to the installer.
 Remove-Item -Force $argsFile -ErrorAction SilentlyContinue
-$exe = if ($env:PILOT_EXE) { $env:PILOT_EXE } else { "E:\Projects\browser\target\bundle\pilot.exe" }
+$exe = if ($env:PILOT_EXE) { $env:PILOT_EXE } else { "$(Split-Path (Split-Path $PSScriptRoot))\target\bundle\pilot.exe" }
 $p = Start-Process -FilePath $exe -ArgumentList @("--pilot-profile=$Profile", "--mute-audio") -PassThru
 $quick = $p.WaitForExit(15000)
 Start-Sleep -Seconds 2

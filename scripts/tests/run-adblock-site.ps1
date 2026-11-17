@@ -1,7 +1,7 @@
 # Built-in ad blocker on a real site (normal network settings): blocked count in the top bar.
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-adblock",
-    [string]$Out     = "E:\Projects\browser\target\test-out\adblock-site",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-adblock",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\adblock-site",
     [string]$Url     = "https://lenta.ru/",
     [int]$Wait       = 25
 )

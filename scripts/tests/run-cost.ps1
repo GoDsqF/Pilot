@@ -2,11 +2,11 @@
 # Ctrl+S (snapshot morph, one relayout) vs hover reveal (sidebar over the page). Use a static heavy page
 # (pages/heavy-test.html): live sites animate on their own and drown the numbers.
 param(
-    [string]$Page    = "file:///E:/Projects/browser/scripts/tests/pages/heavy-test.html",
-    [string]$Profile = "E:\Projects\browser\target\test-profile",
-    [string]$Frames  = "E:\Projects\browser\target\test-out\frames.log",
+    [string]$Page    = "$(([uri](Split-Path (Split-Path $PSScriptRoot))).AbsoluteUri)/scripts/tests/pages/heavy-test.html",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile",
+    [string]$Frames  = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\frames.log",
     [int]$Count      = 10,
-    [string]$Exe     = "E:\Projects\browser\target\bundle-release\pilot.exe"
+    [string]$Exe     = "$(Split-Path (Split-Path $PSScriptRoot))\target\bundle-release\pilot.exe"
 )
 $env:PILOT_EXE = $Exe
 Import-Module "$PSScriptRoot\pilot-test.psm1" -Force -DisableNameChecking
@@ -42,7 +42,7 @@ $wait = 450
     Remove-Item -Recurse -Force $Profile -ErrorAction SilentlyContinue
     Remove-Item -Force $Frames -ErrorAction SilentlyContinue
     $env:PILOT_FRAME_LOG = $Frames
-    Start-Pilot @("--url=$Page", "--pilot-profile=$Profile") "E:\Projects\browser\target\test-out\cost" 12
+    Start-Pilot @("--url=$Page", "--pilot-profile=$Profile") "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\cost" 12
     try {
         Move-Cursor 700 400
         $idle1 = Measure-Phase { Start-Sleep -Milliseconds 3000 }

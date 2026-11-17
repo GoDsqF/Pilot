@@ -2,8 +2,8 @@
 # that keeps window.opener, posts to it and closes itself. Posted input only (hands-off).
 # Server: WSL python3 -m http.server 8765 --bind 127.0.0.1 in scripts/tests/pages.
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-popup",
-    [string]$Out     = "E:\Projects\browser\target\test-out\popup",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-popup",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\popup",
     [string]$Page    = "http://127.0.0.1:8765/popup-test.html"
 )
 Import-Module "$PSScriptRoot\pilot-test.psm1" -Force -DisableNameChecking

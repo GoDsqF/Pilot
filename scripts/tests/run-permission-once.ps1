@@ -3,8 +3,8 @@
 # nothing was written to settings.json. Off-screen, posted input only.
 # Server: WSL python3 -m http.server 8765 --bind 127.0.0.1 in scripts/tests/pages.
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-once",
-    [string]$Out     = "E:\Projects\browser\target\test-out\once",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-once",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\once",
     [string]$Page    = "http://127.0.0.1:8765/once-test.html",
     # "Только сейчас" in the card (DIP).
     [string]$Once    = "642,109"

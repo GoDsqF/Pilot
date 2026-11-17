@@ -1,10 +1,10 @@
 # Page input check: typing, <select> popup, wheel, Ctrl+S, hover overlay.
 # Moves the real cursor and clicks inside Pilot's page, then puts the cursor back.
 param(
-    [string]$Page    = "file:///E:/Projects/browser/scripts/tests/pages/osr-test.html",
-    [string]$Profile = "E:\Projects\browser\target\test-profile",
-    [string]$Out     = "E:\Projects\browser\target\test-out\osr",
-    [string]$Frames  = "E:\Projects\browser\target\test-out\frames.log"
+    [string]$Page    = "$(([uri](Split-Path (Split-Path $PSScriptRoot))).AbsoluteUri)/scripts/tests/pages/osr-test.html",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\osr",
+    [string]$Frames  = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\frames.log"
 )
 Import-Module "$PSScriptRoot\pilot-test.psm1" -Force -DisableNameChecking
 Remove-Item -Recurse -Force $Profile -ErrorAction SilentlyContinue

@@ -4,8 +4,8 @@
 # address in history.json / session.json. Page titles show what the storage had.
 # Server: WSL python3 -m http.server 8765 --bind 127.0.0.1 in scripts/tests/pages. Off-screen.
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-private",
-    [string]$Out     = "E:\Projects\browser\target\test-out\private",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-private",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\private",
     # Page point on the link, the menu item under it (offset), the badge — DIP.
     [int]$LinkX = 700, [int]$LinkY = 150, [int]$ItemDy = 0, [int]$BadgeX = 150
 )

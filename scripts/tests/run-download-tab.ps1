@@ -5,8 +5,8 @@
 # 2) A new blank tab opened just for a file (second launch with the file address, the session tab
 #    is restored next to it): it closes once the file is done.
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-download-tab",
-    [string]$Out     = "E:\Projects\browser\target\test-out\download-tab"
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-download-tab",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\download-tab"
 )
 Import-Module "$PSScriptRoot\pilot-test.psm1" -Force -DisableNameChecking
 Use-Offscreen

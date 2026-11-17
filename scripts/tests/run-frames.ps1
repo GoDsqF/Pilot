@@ -1,14 +1,14 @@
 # Steady page animation (pages/anim-test.html: a new full page frame every display frame), release build.
 # No input is sent. Reports the cost of receiving and showing page frames and how even the frames are.
 param(
-    [string]$Page    = "file:///E:/Projects/browser/scripts/tests/pages/anim-test.html",
-    [string]$Profile = "E:\Projects\browser\target\test-profile",
-    [string]$Frames  = "E:\Projects\browser\target\test-out\frames.log",
+    [string]$Page    = "$(([uri](Split-Path (Split-Path $PSScriptRoot))).AbsoluteUri)/scripts/tests/pages/anim-test.html",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile",
+    [string]$Frames  = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\frames.log",
     [int]$Settle     = 8,
     [int]$Seconds    = 10,
     [int]$Runs       = 3,
     [switch]$Maximize,
-    [string]$Exe     = "E:\Projects\browser\target\bundle-release\pilot.exe"
+    [string]$Exe     = "$(Split-Path (Split-Path $PSScriptRoot))\target\bundle-release\pilot.exe"
 )
 $env:PILOT_EXE = $Exe
 Import-Module "$PSScriptRoot\pilot-test.psm1" -Force -DisableNameChecking
@@ -23,7 +23,7 @@ for ($run = 1; $run -le $Runs; $run++) {
     Remove-Item -Recurse -Force $Profile -ErrorAction SilentlyContinue
     Remove-Item -Force $Frames -ErrorAction SilentlyContinue
     $env:PILOT_FRAME_LOG = $Frames
-    Start-Pilot @("--url=$Page", "--pilot-profile=$Profile") "E:\Projects\browser\target\test-out\frames" $Settle
+    Start-Pilot @("--url=$Page", "--pilot-profile=$Profile") "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\frames" $Settle
     if ($Maximize) { [Sw]::ShowWindow((Get-PilotProcess).MainWindowHandle, 3) | Out-Null; Start-Sleep -Seconds 2 }
     $kinds = @{}
     Get-CimInstance Win32_Process -Filter "Name='pilot.exe'" | ForEach-Object {

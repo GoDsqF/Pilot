@@ -2,9 +2,9 @@
 # Enters the loop with WM_SYSCOMMAND SC_MOVE (keyboard move, ~2 s, Esc puts the window back);
 # the system may move the cursor there, it is put back afterwards.
 param(
-    [string]$Page    = "file:///E:/Projects/browser/scripts/tests/pages/video-test.html",
-    [string]$Profile = "E:\Projects\browser\target\test-profile",
-    [string]$Out     = "E:\Projects\browser\target\test-out\modal",
+    [string]$Page    = "$(([uri](Split-Path (Split-Path $PSScriptRoot))).AbsoluteUri)/scripts/tests/pages/video-test.html",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\modal",
     [int]$Load       = 5,
     # Arrow presses inside the loop: VK_LEFT moves the window toward the left monitor.
     [int]$Steps      = 0

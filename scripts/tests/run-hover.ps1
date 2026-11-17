@@ -1,9 +1,9 @@
 # Collapsed sidebar reveals on hover at the left edge. Moves the real cursor, then puts it back.
 param(
     [string]$Page    = "https://en.wikipedia.org/wiki/Web_browser",
-    [string]$Profile = "E:\Projects\browser\target\test-profile",
-    [string]$Out     = "E:\Projects\browser\target\test-out\m4h",
-    [string]$Frames  = "E:\Projects\browser\target\test-out\frames.log"
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\m4h",
+    [string]$Frames  = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\frames.log"
 )
 Import-Module "$PSScriptRoot\pilot-test.psm1" -Force -DisableNameChecking
 Remove-Item -Recurse -Force $Profile -ErrorAction SilentlyContinue

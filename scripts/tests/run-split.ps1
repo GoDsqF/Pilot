@@ -2,13 +2,13 @@
 # to its own pane, a click in a pane makes it active, the split survives a restart, "Unsplit all"
 # returns to one tab. Hands-off, off screen: posted clicks, pages asked over the DevTools port.
 param(
-    [string]$Profile = "E:\Projects\browser\target\test-profile-split",
-    [string]$Out     = "E:\Projects\browser\target\test-out\split",
+    [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-split",
+    [string]$Out     = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-out\split",
     [int]$Port       = 9343
 )
 Import-Module "$PSScriptRoot\pilot-test.psm1" -Force -DisableNameChecking
 $ErrorActionPreference = "Stop"
-$pages = "file:///E:/Projects/browser/scripts/tests/pages"
+$pages = "$(([uri](Split-Path (Split-Path $PSScriptRoot))).AbsoluteUri)/scripts/tests/pages"
 Remove-Item -Recurse -Force $Profile -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $Profile | Out-Null
 @"
