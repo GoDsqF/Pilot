@@ -1,127 +1,126 @@
 # Pilot
 
-Быстрый и приватный браузер для Windows. Внутри — настоящий Chromium, поэтому сайты работают
-так же, как в Chrome. Интерфейс свой, на Rust: вкладки в боковой панели, пространства,
-разделение окна, встроенный блокировщик рекламы. Аккаунт не нужен, ИИ не навязывается,
-телеметрии нет.
+A fast, private web browser for Windows. Under the hood it is real Chromium, so websites work
+exactly as they do in Chrome. The interface is Pilot's own, written in Rust: tabs in a sidebar,
+spaces, split view, a built-in ad blocker. No account required, no AI pushed on you, no
+telemetry.
 
-**Скачать:** установщик последней версии лежит на странице
-[Releases](https://gitlab.godsq.ru/oss/pilot/-/releases).
+**Download:** get the latest installer from
+[GitHub Releases](https://github.com/GoDsqF/Pilot/releases) or
+[GitLab Releases](https://gitlab.godsq.ru/oss/pilot/-/releases).
 
-> Основной репозиторий — [gitlab.godsq.ru/oss/pilot](https://gitlab.godsq.ru/oss/pilot).
-> [GitHub](https://github.com/GoDsqF/Pilot) — его зеркало, оно обновляется автоматически.
+> The main repository is [gitlab.godsq.ru/oss/pilot](https://gitlab.godsq.ru/oss/pilot).
+> [GitHub](https://github.com/GoDsqF/Pilot) is an automatically updated mirror; releases are
+> copied there too.
 
-## Установка
+The interface is currently in Russian.
 
-- Windows 10 или 11, 64 бита.
-- Установщик не просит прав администратора: Pilot ставится в папку пользователя.
-- Новая версия ставится поверх старой. Установленный Pilot сам проверяет обновления и
-  предлагает обновиться кнопкой в боковой панели. Каждое обновление подписано, и Pilot
-  проверяет подпись, прежде чем его установить.
-- Ваши данные (вкладки, история, пароли, настройки) хранятся в `%LOCALAPPDATA%\Pilot`.
-  При удалении программы они остаются на месте.
-- Сделать Pilot браузером по умолчанию: «Настройки» → «Браузер по умолчанию».
+## Installing
 
-## Что умеет
+- Windows 10 or 11, 64-bit.
+- The installer needs no administrator rights: Pilot is installed for the current user.
+- A new version installs over the old one. Pilot checks for updates by itself and offers an
+  update button in the sidebar. Every update is signed, and Pilot verifies the signature
+  before installing it.
+- Your data (tabs, history, passwords, settings) lives in `%LOCALAPPDATA%\Pilot` and stays
+  there when the program is uninstalled.
+- To make Pilot your default browser: Settings → Default browser.
 
-**Вкладки и окно**
-- Вертикальные вкладки в боковой панели. Ширину панели можно менять, а саму панель
-  можно спрятать (Ctrl+S): тогда она выезжает, когда мышь подходит к краю окна.
-- Избранное — плитки сверху. Их можно раскладывать рядами в любом сочетании.
-  Закреплённые вкладки помнят свой адрес и после перезапуска.
-- Пространства, как в Arc: у каждого свои вкладки и свой цвет окна, избранное общее.
-- Разделение: до четырёх вкладок рядом в одном окне.
-- Умная очистка: вкладки, которые давно не открывали, уходят в архив. Срок выбирается от
-  12 часов до 7 дней. Время идёт, только пока Pilot открыт.
-- Панель новой вкладки (Ctrl+T) с поиском по истории и открытым вкладкам.
-- Сессия восстанавливается после перезапуска. Спящие вкладки не загружаются, пока их не
-  откроют.
+## Features
 
-**Приватность и безопасность**
-- Встроенный блокировщик рекламы и трекеров на тех же списках, что у uBlock Origin
-  (плюс RU AdList), включая скриптлеты для YouTube. Его можно выключить для отдельного
-  сайта.
-- Без открытых сайтов Pilot не ходит в сеть по своей инициативе. Исключение — его
-  собственные обновления, списки блокировщика и обновления компонентов Chromium
-  (отозванные сертификаты, Widevine). Фоновые запросы Chromium к Google выключены.
-- Рекламные интерфейсы Privacy Sandbox (Topics, Protected Audience, Attribution Reporting)
-  страницам недоступны. WebRTC не выдаёт сайтам адреса компьютера.
-- Режим инкогнито (Ctrl+Shift+N). Его данные живут только в памяти, на диск не пишется
-  ничего.
-- Разрешения сайтов (камера, микрофон, местоположение, уведомления): Pilot спрашивает
-  «Разрешить всегда», «Только сейчас» или «Запретить». Позже это можно поменять в
-  настройках.
-- Карточка сайта: значок слева в адресной строке. Там защищённость подключения,
-  сертификат и разрешения.
-- Менеджер паролей. Пароли зашифрованы средствами Windows. Посмотреть или скопировать
-  пароль можно только после Windows Hello или пароля Windows. Импорт и экспорт идут
-  через CSV.
+**Tabs and windows**
+- Vertical tabs in a sidebar. The sidebar can be resized or hidden (Ctrl+S); a hidden sidebar
+  slides out when the mouse reaches the window edge.
+- Favorites as tiles at the top, arranged in rows any way you like. Pinned tabs remember their
+  address across restarts.
+- Spaces, as in Arc: each has its own tabs and window tint; favorites are shared.
+- Split view: up to four tabs side by side in one window.
+- Smart cleanup: tabs you haven't opened for a while move to an archive. You choose the term,
+  from 12 hours to 7 days. Time only counts while Pilot is open.
+- New tab panel (Ctrl+T) that searches history and open tabs.
+- The session is restored after a restart; sleeping tabs don't load until you open them.
 
-**Остальное**
-- Видео H.264/AAC: YouTube-трансляции, Twitch и другие сайты, которым не хватает кодеков
-  в обычных сборках Chromium.
-- Загрузки, поиск на странице (Ctrl+F), масштаб, инструменты разработчика (F12), экспорт
-  cookies в `cookies.txt` (для yt-dlp и подобных программ).
+**Privacy and security**
+- Built-in ad and tracker blocker using the same lists as uBlock Origin (plus RU AdList),
+  including the scriptlets that YouTube needs. It can be turned off for a single site.
+- With no site open, Pilot doesn't go online on its own, except for its own updates, the
+  blocker's lists, and Chromium component updates (revoked certificates, Widevine). Chromium's
+  background requests to Google are turned off.
+- Privacy Sandbox ad APIs (Topics, Protected Audience, Attribution Reporting) are not available
+  to pages. WebRTC does not reveal the computer's IP addresses to sites.
+- Incognito mode (Ctrl+Shift+N): its data lives only in memory, nothing is written to disk.
+- Site permissions (camera, microphone, location, notifications): Pilot asks "Allow always",
+  "Only this time" or "Block", and you can change the answer later in settings.
+- Site card: the icon at the left of the address bar shows the connection security, the
+  certificate and the site's permissions.
+- Password manager. Passwords are encrypted with Windows' own protection; showing or copying
+  one requires Windows Hello or your Windows password. Import and export via CSV.
 
-Подробно о защите данных — в [docs/SECURITY.md](docs/SECURITY.md).
+**Also**
+- H.264/AAC video: YouTube live streams, Twitch and other sites that need codecs missing from
+  regular Chromium builds.
+- Downloads, find in page (Ctrl+F), zoom, developer tools (F12), cookie export to
+  `cookies.txt` (for yt-dlp and similar tools).
 
-## Горячие клавиши
+Details on how your data is protected: [docs/SECURITY.md](docs/SECURITY.md).
 
-| Клавиши | Действие |
+## Keyboard shortcuts
+
+| Keys | Action |
 |---|---|
-| Ctrl+T | Новая вкладка (поиск по истории и вкладкам) |
-| Ctrl+Shift+T | Вернуть закрытую вкладку |
-| Ctrl+W | Закрыть вкладку |
-| Ctrl+L | Адресная строка |
-| Ctrl+D | Закрепить или открепить вкладку |
-| Ctrl+Tab, Ctrl+Shift+Tab | Следующая или предыдущая вкладка |
-| Ctrl+1…8, Ctrl+9 | Вкладка по номеру, последняя вкладка |
-| Alt+1…9, Ctrl+Alt+←/→ | Пространство по номеру, соседнее пространство |
-| Ctrl+\ | Открыть вкладку рядом (разделение) |
-| Ctrl+Shift+\ | Убрать вкладку из разделения |
-| Ctrl+S | Спрятать или показать боковую панель |
-| Ctrl+Shift+N | Инкогнито |
-| Ctrl+Shift+M | Перейти к вкладке, где играет звук |
-| Ctrl+Shift+C | Скопировать адрес страницы |
-| Ctrl+F, F3 | Поиск на странице, следующее совпадение |
-| Ctrl+ +/−/0 | Масштаб |
-| Ctrl+, | Настройки |
-| F12 | Инструменты разработчика |
+| Ctrl+T | New tab (search history and tabs) |
+| Ctrl+Shift+T | Reopen closed tab |
+| Ctrl+W | Close tab |
+| Ctrl+L | Address bar |
+| Ctrl+D | Pin or unpin tab |
+| Ctrl+Tab, Ctrl+Shift+Tab | Next or previous tab |
+| Ctrl+1…8, Ctrl+9 | Tab by number, last tab |
+| Alt+1…9, Ctrl+Alt+←/→ | Space by number, neighboring space |
+| Ctrl+\ | Open a tab beside the current one (split view) |
+| Ctrl+Shift+\ | Take the tab out of split view |
+| Ctrl+S | Hide or show the sidebar |
+| Ctrl+Shift+N | Incognito |
+| Ctrl+Shift+M | Go to the tab that is playing sound |
+| Ctrl+Shift+C | Copy page address |
+| Ctrl+F, F3 | Find in page, next match |
+| Ctrl+ +/−/0 | Zoom |
+| Ctrl+, | Settings |
+| F12 | Developer tools |
 
-## Состояние проекта
+## Project status
 
-Pilot уже пригоден для ежедневного использования, но он молод: пока есть только версия для
-Windows. В планах:
+Pilot is usable day to day, but it is young and only runs on Windows so far. Planned:
 
-- версии для macOS и Linux (движок кросс-платформенный, код под это готовится);
-- автоматическая пересборка с каждым выпуском Chromium, чтобы исправления безопасности
-  приходили без задержек;
-- командная строка в духе Arc;
-- защита от меток слежки в ссылках и от отпечатка браузера, Global Privacy Control;
-- инструменты разработчика внутри окна, а не отдельным окном.
+- macOS and Linux versions (the engine is cross-platform, the code is being prepared for it);
+- automatic rebuilds for every Chromium release, so security fixes arrive without delay;
+- an Arc-style command bar;
+- protection from tracking parameters in links and from browser fingerprinting, Global
+  Privacy Control;
+- developer tools docked inside the window instead of a separate one.
 
-## Сообщить об ошибке или предложить идею
+## Reporting bugs and ideas
 
-Пишите в Issues на [GitHub](https://github.com/GoDsqF/Pilot/issues) или
-[GitLab](https://gitlab.godsq.ru/oss/pilot/-/issues). К сообщению об ошибке поможет
-приложить журнал `%LOCALAPPDATA%\Pilot\logs\pilot.log`. Сначала просмотрите его: там
-бывают адреса открытых страниц.
+Open an issue on [GitHub](https://github.com/GoDsqF/Pilot/issues) or
+[GitLab](https://gitlab.godsq.ru/oss/pilot/-/issues). For bugs, the log
+`%LOCALAPPDATA%\Pilot\logs\pilot.log` helps a lot. Look through it first: it can contain
+addresses of pages you had open.
 
-Об уязвимостях, пожалуйста, сообщайте не публично, а как описано в
-[docs/SECURITY.md](docs/SECURITY.md#как-сообщить-об-уязвимости).
+Please report vulnerabilities privately, as described in
+[docs/SECURITY.md](docs/SECURITY.md#reporting-a-vulnerability).
 
-## Разработка
+## Development
 
-Pilot написан на Rust. Страницы показывает [CEF](https://github.com/chromiumembedded/cef)
-(Chromium Embedded Framework) через [cef-rs](https://github.com/tauri-apps/cef-rs), интерфейс
-нарисован на [egui](https://github.com/emilk/egui) и [wgpu](https://wgpu.rs).
+Pilot is written in Rust. Pages are shown by [CEF](https://github.com/chromiumembedded/cef)
+(Chromium Embedded Framework) through [cef-rs](https://github.com/tauri-apps/cef-rs); the
+interface is drawn with [egui](https://github.com/emilk/egui) and [wgpu](https://wgpu.rs).
 
-- [CONTRIBUTING.md](CONTRIBUTING.md): устройство кода, правила и проверки;
-- [docs/BUILDING.md](docs/BUILDING.md): как подготовить Windows и собрать Pilot.
+- [CONTRIBUTING.md](CONTRIBUTING.md): how the code is organized, rules and checks;
+- [docs/BUILDING.md](docs/BUILDING.md): setting up Windows and building Pilot.
 
-## Лицензия
+## License
 
-Код Pilot распространяется по лицензии [MIT](LICENSE). Сторонние части идут со своими
-лицензиями: Chromium и CEF (BSD), adblock-rust (MPL-2.0) и другие. Лицензия CEF лежит в
-`installer/licenses`, лицензии Chromium — в `CREDITS.html` рядом с установленной программой. Списки фильтров и скриптлеты uBlock Origin
-не входят в Pilot: он скачивает их сам при работе.
+Pilot's code is licensed under [MIT](LICENSE). Third-party parts come with their own licenses:
+Chromium and CEF (BSD), adblock-rust (MPL-2.0) and others. The CEF license is in
+`installer/licenses`; Chromium's licenses are in `CREDITS.html` next to the installed
+program. uBlock Origin filter lists and scriptlets are not part of Pilot: it downloads them
+at run time.

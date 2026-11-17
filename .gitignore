@@ -2,7 +2,7 @@
 /target/
 **/*.rs.bk
 
-# Движок CEF ставится отдельно (docs/BUILDING.md)
+# The CEF engine is installed separately (docs/BUILDING.md)
 /cef/
 /third_party/cef/
 **/cef_binary*/
@@ -13,5 +13,5 @@ Thumbs.db
 .idea/
 .vscode/
 
-# Файл для проверки загрузок, его создаёт тест
+# Created by the downloads check
 scripts/tests/pages/dl-test.bin

@@ -1,0 +1,57 @@
+# Copies a release from GitLab (the main repository) to this GitHub mirror: title, notes,
+# installer and update.json. The GitLab push mirror brings the tag here, which starts this job;
+# for an older tag run it by hand (Actions → Copy release from GitLab → Run workflow).
+# Installed Pilots keep updating from GitLab; this copy is only for downloads.
+name: Copy release from GitLab
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to copy, e.g. v1.0.1
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  copy:
+    # GitLab only pushes here; on the GitLab side this file does nothing.
+    if: github.repository == 'GoDsqF/Pilot'
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      API: https://gitlab.godsq.ru/api/v4/projects/6
+      WEB: https://gitlab.godsq.ru/oss/pilot
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Copy the release
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$TAG is already here"; exit 0
+          fi
+          # The tag can arrive a moment before the GitLab release is complete.
+          for i in $(seq 30); do
+            curl -sSf "$API/releases/$TAG" -o release.json && break || sleep 20
+          done
+          [ -s release.json ] || { echo "no GitLab release $TAG"; exit 1; }
+
+          name=$(jq -r .name release.json)
+          { jq -r .description release.json; printf '\n\n---\nCopied from GitLab: %s/-/releases/%s\n' "$WEB" "$TAG"; } > notes.md
+
+          # Release files are links into the generic package pilot-windows/<version>,
+          # update.json (the signed manifest) sits next to the installer.
+          mkdir files
+          jq -r '.assets.links[].url | select(contains("/packages/generic/"))' release.json > urls
+          head -n1 urls | sed 's|/[^/]*$|/update.json|' >> urls
+          while read -r url; do
+            curl -sSfL -o "files/$(basename "$url")" "$url" || echo "skipped $url"
+          done < urls
+
+          flags=()
+          case "$TAG" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$name" --notes-file notes.md "${flags[@]}" files/*

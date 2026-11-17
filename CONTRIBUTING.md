@@ -1,157 +1,161 @@
-# Как участвовать в разработке Pilot
+# Contributing to Pilot
 
-Спасибо, что заглянули! Здесь рассказано, как устроен код, как его проверять и как
-прислать изменения. Как подготовить машину и собрать Pilot — в [docs/BUILDING.md](docs/BUILDING.md).
+Thanks for stopping by! This document explains how the code is organized, how to check your
+changes and how to send them. Setting up a machine and building Pilot is covered in
+[docs/BUILDING.md](docs/BUILDING.md).
 
-## Куда писать
+## Where to go
 
-- **Ошибки и идеи** — в Issues на [GitHub](https://github.com/GoDsqF/Pilot/issues) или
-  [GitLab](https://gitlab.godsq.ru/oss/pilot/-/issues). Помогают точные шаги, версия Pilot
-  («Настройки» → «Обновления») и журнал `%LOCALAPPDATA%\Pilot\logs\pilot.log`. Сначала
-  просмотрите журнал: там бывают адреса страниц.
-- **Изменения** — merge request в [GitLab](https://gitlab.godsq.ru/oss/pilot): это основной
-  репозиторий. Регистрация на GitLab открыта, но её подтверждает администратор. Можно
-  прислать и pull request на GitHub. Зеркало обновляется только из GitLab, поэтому такой
-  PR перенесут в GitLab вручную, авторство при этом сохранится.
-- **Уязвимости** — не в открытые Issues, а как описано в
-  [docs/SECURITY.md](docs/SECURITY.md#как-сообщить-об-уязвимости).
+- **Bugs and ideas:** issues on [GitHub](https://github.com/GoDsqF/Pilot/issues) or
+  [GitLab](https://gitlab.godsq.ru/oss/pilot/-/issues). Exact steps, the Pilot version
+  (Settings → Updates) and the log `%LOCALAPPDATA%\Pilot\logs\pilot.log` help. Look through
+  the log first: it can contain page addresses.
+- **Changes:** a merge request on [GitLab](https://gitlab.godsq.ru/oss/pilot), the main
+  repository. Sign-up there is open but approved by an administrator. Pull requests on GitHub
+  are welcome too: the mirror is only updated from GitLab, so a maintainer moves the change
+  over by hand, keeping your authorship.
+- **Vulnerabilities:** not in public issues; see
+  [docs/SECURITY.md](docs/SECURITY.md#reporting-a-vulnerability).
 
-Если задумали большое изменение, сначала откройте Issue и опишите идею. Так проще
-договориться, пока код ещё не написан.
+For anything big, open an issue first and describe the idea. It is easier to agree on the
+approach before the code is written.
 
-## Как устроен Pilot
+## How Pilot works
 
-Pilot — обычное приложение на Rust. Страницы показывает Chromium через
-[CEF](https://github.com/chromiumembedded/cef) и обвязку [cef-rs](https://github.com/tauri-apps/cef-rs).
+Pilot is a regular Rust application. Pages are rendered by Chromium through
+[CEF](https://github.com/chromiumembedded/cef) and the [cef-rs](https://github.com/tauri-apps/cef-rs)
+bindings.
 
-- **Свой интерфейс.** Chromium работает во внеэкранном режиме (OSR): он рисует страницу в
-  текстуру видеокарты, а Pilot сам выводит её в окно вместе с интерфейсом
-  ([egui](https://github.com/emilk/egui) поверх [wgpu](https://wgpu.rs), окно — [winit](https://github.com/rust-windowing/winit)).
-  Ввод (мышь, клавиатура, IME, перетаскивание) Pilot передаёт в Chromium сам.
-- **Один поток интерфейса.** CEF работает в режиме `external_message_pump`: цикл событий
-  winit и цикл CEF крутятся в одном потоке. Обработчики CEF выполняются там же.
-- **Интерфейс отделён от движка.** `ui.rs` ничего не знает о CEF: он рисует состояние и
-  возвращает команды (`engine::Command`), а выполняет их `engine.rs`.
-- **Песочница Chromium включена.** На Windows `pilot.exe` — это `bootstrap.exe` из CEF,
-  переименованный и с данными Pilot (версия, значок). Сам код Pilot лежит в `pilot.dll`
-  (`crate-type = cdylib`), а `pilot_helper` запускает процессы страниц.
+- **Own interface.** Chromium runs in off-screen rendering (OSR) mode: it draws each page into
+  a GPU texture, and Pilot puts it on screen together with its interface
+  ([egui](https://github.com/emilk/egui) on [wgpu](https://wgpu.rs), window by
+  [winit](https://github.com/rust-windowing/winit)). Pilot forwards input (mouse, keyboard, IME,
+  drag and drop) to Chromium itself.
+- **One UI thread.** CEF runs with `external_message_pump`: the winit event loop and CEF's
+  message loop share one thread, and CEF handlers run on it.
+- **UI separate from the engine.** `ui.rs` knows nothing about CEF: it draws state and
+  returns commands (`engine::Command`), which `engine.rs` executes.
+- **Chromium sandbox on.** On Windows `pilot.exe` is CEF's `bootstrap.exe`, renamed and
+  stamped with Pilot's version and icon. Pilot's code lives in `pilot.dll`
+  (`crate-type = cdylib`); `pilot_helper` runs Chromium's child processes.
 
-### Где что лежит
+### Layout
 
 ```
-crates/pilot/            браузер
-  src/shared/            почти весь код (общий для всех ОС, платформенное — в *_win.rs)
-  src/bin/pilot_helper.rs   процесс-помощник Chromium
-  resources/             значок, ресурсы для macOS
-crates/pilot-sign/       ключ выпусков и подпись обновлений
-installer/               установщик (Inno Setup) и лицензии сторонних частей
-scripts/                 сборка: build.cmd, cargo.cmd, build-installer.cmd, release.sh
-scripts/setup/           подготовка Windows и сборка движка CEF
-scripts/tests/           проверки в живом браузере (run-*.ps1) и их страницы (pages/)
-docs/                    сборка и безопасность
+crates/pilot/            the browser
+  src/shared/            almost all code (shared across OSes; Windows-only parts in *_win.rs)
+  src/bin/pilot_helper.rs   Chromium helper process
+  resources/             icon, macOS resources
+crates/pilot-sign/       release key and update signing
+installer/               installer (Inno Setup) and third-party licenses
+scripts/                 build: build.cmd, cargo.cmd, build-installer.cmd, release.sh
+scripts/setup/           Windows setup and building the CEF engine
+scripts/tests/           checks against the running browser (run-*.ps1) and their pages (pages/)
+docs/                    building and security
+.github/workflows/       copies GitLab releases to the GitHub mirror
 ```
 
-Модули `crates/pilot/src/shared`:
+Modules in `crates/pilot/src/shared`:
 
-| Модуль | Что делает |
+| Module | What it does |
 |---|---|
-| `mod.rs` | Запуск: ключи командной строки, настройки CEF, профиль |
-| `shell.rs` | Окно: цикл событий, насос CEF, ввод, переходы (развернуть, на весь экран) |
-| `gfx.rs`, `gpu.rs`, `import_win.rs` | Отрисовка через wgpu, выбор видеокарты, приём кадров Chromium |
-| `osr.rs` | Внеэкранный режим: кадры страниц, ввод в CEF |
-| `engine.rs` | Вкладки, пространства, разделение, все обработчики CEF, `Command` |
-| `ui.rs` | Интерфейс на egui: сайдбар, адресная строка, панели, настройки |
-| `keys.rs` | Горячие клавиши (одна таблица для интерфейса и страниц) |
-| `session.rs`, `settings.rs` | `session.json` и `settings.json` в профиле |
-| `history.rs`, `favicons.rs`, `tidy.rs` | История, значки сайтов, умная очистка вкладок |
-| `shield.rs` | Блокировщик рекламы (adblock-rust, списки uBlock Origin) |
-| `video.rs` | Скрипт замеров в изолированном мире страницы: видео, раскладка, скрытие рекламы |
-| `passwords.rs` | Менеджер паролей |
-| `permissions.rs`, `site.rs` | Разрешения сайтов, карточка сайта |
-| `downloads.rs`, `cookies.rs` | Загрузки, экспорт cookies |
-| `update.rs` | Автообновление и проверка подписи |
-| `log.rs`, `memstat.rs` | Журнал `pilot.log`, замеры памяти |
-| `platform_win.rs`, `dnd_win.rs`, `default_win.rs` | Windows: окно, шрифты, перетаскивание, браузер по умолчанию |
+| `mod.rs` | Startup: command line, CEF settings, profile |
+| `shell.rs` | The window: event loop, CEF pump, input, transitions (maximize, fullscreen) |
+| `gfx.rs`, `gpu.rs`, `import_win.rs` | Rendering with wgpu, GPU selection, receiving Chromium frames |
+| `osr.rs` | Off-screen mode: page frames, input to CEF |
+| `engine.rs` | Tabs, spaces, split view, all CEF handlers, `Command` |
+| `ui.rs` | egui interface: sidebar, address bar, panels, settings |
+| `keys.rs` | Keyboard shortcuts (one table for the UI and pages) |
+| `session.rs`, `settings.rs` | `session.json` and `settings.json` in the profile |
+| `history.rs`, `favicons.rs`, `tidy.rs` | History, site icons, smart tab cleanup |
+| `shield.rs` | Ad blocker (adblock-rust, uBlock Origin lists) |
+| `video.rs` | Measuring script in the page's isolated world: video, layout, ad hiding |
+| `passwords.rs` | Password manager |
+| `permissions.rs`, `site.rs` | Site permissions, site card |
+| `downloads.rs`, `cookies.rs` | Downloads, cookie export |
+| `update.rs` | Auto-update and signature checks |
+| `log.rs`, `memstat.rs` | `pilot.log`, memory measurements |
+| `platform_win.rs`, `dnd_win.rs`, `default_win.rs` | Windows: window, fonts, drag and drop, default browser |
 
-### Данные пользователя
+### User data
 
-Профиль лежит в `%LOCALAPPDATA%\Pilot`: данные Chromium в `cef\`, а рядом файлы Pilot
-(`session.json`, `settings.json`, `history.json`, `archive.json`, `passwords.dat`, журнал
-в `logs\`). Чтобы при разработке не трогать свой профиль, запускайте сборку с отдельным:
+The profile is `%LOCALAPPDATA%\Pilot`: Chromium's data in `cef\`, Pilot's files next to it
+(`session.json`, `settings.json`, `history.json`, `archive.json`, `passwords.dat`, logs in
+`logs\`). To keep your own profile out of development, run builds with a separate one:
 `target\bundle\pilot.exe --pilot-profile=C:\temp\pilot-dev`.
 
-## Правила для кода
+## Code rules
 
-- **Безопасность прежде всего.** Всё, что приходит со страницы, — недоверенный ввод.
-  Адреса от страниц и с диска проходят те же проверки, что и адресная строка. Новые мосты
-  между страницей и Rust — только в изолированном мире и только с проверкой данных.
-  Прежде чем менять такие места, прочитайте [docs/SECURITY.md](docs/SECURITY.md).
-- **Без лишнего.** Новая зависимость или фоновый сетевой запрос должны быть оправданы.
-  Pilot не ходит в сеть, пока человек сам ничего не открыл. Если ваше изменение добавляет
-  такой запрос, напишите об этом в описании.
-- **Быстродействие измеряем.** Если изменение касается отрисовки, ввода или запуска,
-  приложите замер «до и после». Готовые замеры — `run-frames.ps1`, `run-startup.ps1`,
+- **Security first.** Everything that comes from a page is untrusted input. Addresses from
+  pages and from disk go through the same checks as the address bar. New bridges between a
+  page and Rust live only in an isolated world and validate their data. Read
+  [docs/SECURITY.md](docs/SECURITY.md) before touching such code.
+- **Nothing extra.** A new dependency or background network request has to earn its place.
+  Pilot stays offline until the user opens something; if your change adds such a request, say
+  so in the description.
+- **Measure performance.** If a change touches rendering, input or startup, include a
+  before/after measurement. Ready-made ones: `run-frames.ps1`, `run-startup.ps1`,
   `run-idle.ps1`, `run-cost.ps1`.
-- **Стиль.** Пишите как в соседнем коде. Комментарии и сообщения коммитов на русском,
-  комментарии короткие: объясняют «почему», а не пересказывают код. Тексты интерфейса —
-  на русском, простыми словами, без жаргона.
-- **Кросс-платформенность.** Платформенный код живёт в `*_win.rs` и за `cfg(target_os)`.
-  Не завязывайте общий код на Windows без нужды: впереди macOS и Linux.
+- **Style.** Follow the surrounding code. Existing code comments and commit messages are in
+  Russian; English is fine for new ones. Comments are short and explain why, not what.
+- **Cross-platform.** Platform code lives in `*_win.rs` and behind `cfg(target_os)`. Don't tie
+  shared code to Windows without need: macOS and Linux are next.
 
-## Проверки
+## Checks
 
-**Unit-тесты** — обычный `cargo test`, но под Windows с окружением CEF:
+**Unit tests** are plain `cargo test`, run on Windows with the CEF environment:
 
 ```bat
 scripts\cargo.cmd test -p pilot
 ```
 
-**Проверки в живом браузере** — `scripts/tests/run-*.ps1`. Каждая запускает собранный
-`target\bundle\pilot.exe` с отдельным тестовым профилем, что-то делает и пишет `OK` или
-`FAIL`. Скриншоты и журналы попадают в `target\test-out`.
+**Checks against the running browser** are `scripts/tests/run-*.ps1`. Each one starts the built
+`target\bundle\pilot.exe` with its own test profile, does something and prints `OK` or
+`FAIL`. Screenshots and logs go to `target\test-out`.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\tests\run-tabs.ps1
 ```
 
-- Большинство проверок открывают окно за краем экрана и шлют ввод сообщениями Windows.
-  Их можно запускать, пока вы работаете за компьютером. Некоторым (клавиатура, перетаскивание,
-  переходы окна) нужно окно на переднем плане — не трогайте мышь и клавиатуру, пока они идут.
-  Что нужно конкретной проверке, написано в её первых строках.
-- Скриншоты снимают только окно Pilot (`PrintWindow`), а не экран.
-- Звук в проверках выключен (`--mute-audio`). Включить: `PILOT_TEST_SOUND=1`.
-- Части проверок нужны тестовые страницы по http. Их отдаёт `python3 scripts/tests/serve.py`
-  на `127.0.0.1:8765`.
-- Другая сборка: `PILOT_EXE=<путь к pilot.exe>`.
+- Most checks open the window beyond the screen edge and send input as window messages, so
+  they can run while you use the computer. Some (keyboard, drag and drop, window transitions)
+  need the window in front: don't touch the mouse or keyboard while they run. The first lines
+  of each script say what it needs.
+- Screenshots capture only Pilot's window (`PrintWindow`), never the screen.
+- Sound is muted in checks (`--mute-audio`); `PILOT_TEST_SOUND=1` turns it on.
+- Some checks need test pages over http: `python3 scripts/tests/serve.py` serves them on
+  `127.0.0.1:8765`.
+- Another build: `PILOT_EXE=<path to pilot.exe>`.
 
-Если меняете поведение, которое уже покрыто проверкой, прогоните её. Если добавляете новое,
-по возможности добавьте и проверку.
+If you change behavior that a check covers, run it. If you add something new, add a check
+when you can.
 
-## Отладочные переключатели
+## Debug switches
 
-Переменные окружения, которые помогают при разработке (полный список — `git grep PILOT_`):
+Environment variables that help during development (full list: `git grep PILOT_`):
 
-| Переменная | Что делает |
+| Variable | Effect |
 |---|---|
-| `PILOT_CEF_PATH` | Папка движка CEF для сборки (по умолчанию `%USERPROFILE%\.local\share\cef`) |
-| `PILOT_FRAME_LOG=<файл>` | Время каждого кадра (замеры плавности) |
-| `PILOT_MEM_LOG=1` | Память по этапам запуска; куча Rust — со сборкой `--features memstat` |
-| `PILOT_SLOW_MOTION=<N>` | Замедлить анимации интерфейса в N раз |
-| `PILOT_TIDY_HOUR=<секунд>` | Ускорить часы умной очистки |
-| `PILOT_TEST_OFFSCREEN=1` | Окно за краем экрана, без фокуса (проверки) |
+| `PILOT_CEF_PATH` | CEF engine folder for the build (default `%USERPROFILE%\.local\share\cef`) |
+| `PILOT_FRAME_LOG=<file>` | Timing of every frame (smoothness measurements) |
+| `PILOT_MEM_LOG=1` | Memory per startup stage; Rust heap with `--features memstat` |
+| `PILOT_SLOW_MOTION=<N>` | Slow interface transitions down N times |
+| `PILOT_TIDY_HOUR=<seconds>` | Speed up the smart cleanup clock |
+| `PILOT_TEST_OFFSCREEN=1` | Window beyond the screen edge, without focus (checks) |
 
-`PILOT_UPDATE_URL`, `PILOT_UPDATE_KEY` и `PILOT_TEST_VERIFY` работают только в отладочной
-сборке.
+`PILOT_UPDATE_URL`, `PILOT_UPDATE_KEY` and `PILOT_TEST_VERIFY` only work in debug builds.
 
-## Выпуск версии (для сопровождающих)
+## Releasing (maintainers)
 
-1. Поднять `version` в корневом `Cargo.toml`.
-2. `scripts\build-installer.cmd final` — установщик `target\installer\Pilot-<версия>-setup.exe`.
-3. Закоммитить, отправить в GitLab.
-4. `scripts/release.sh <заметки.md>` (из WSL): подписывает выпуск ключом
-   `pilot-sign`, загружает установщик и `update.json` в пакет `pilot-windows/<версия>` и
-   создаёт релиз `v<версия>`. Нужны ключ подписи (`%USERPROFILE%\.pilot-release\update-signing.key`)
-   и токен GitLab в файле (`GITLAB_TOKEN_FILE`). Выпуск без `update.json` установленные Pilot
-   не увидят.
-5. В тесте `published_release_verifies` (`update.rs`) заменить закреплённый манифест на новый
-   и прогнать его: `scripts\cargo.cmd test -p pilot published_release`.
+1. Bump `version` in the root `Cargo.toml`.
+2. `scripts\build-installer.cmd final` builds `target\installer\Pilot-<version>-setup.exe`.
+3. Commit and push to GitLab.
+4. `scripts/release.sh <notes.md>` (from WSL) signs the release with `pilot-sign`, uploads the
+   installer and `update.json` to the package `pilot-windows/<version>` and creates the
+   release `v<version>`. It needs the signing key
+   (`%USERPROFILE%\.pilot-release\update-signing.key`) and a GitLab token in a file
+   (`GITLAB_TOKEN_FILE`). Installed Pilots ignore a release without `update.json`.
+5. The GitLab mirror pushes the tag to GitHub, and the workflow
+   `.github/workflows/gitlab-release.yml` copies the release there.
+6. Replace the pinned manifest in the `published_release_verifies` test (`update.rs`) with the
+   new one and run it: `scripts\cargo.cmd test -p pilot published_release`.
