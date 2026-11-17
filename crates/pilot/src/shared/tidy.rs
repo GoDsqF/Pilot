@@ -3,6 +3,7 @@
 //! вкладки не пропадают разом. Вкладки одного сайта живут вместе — если были на любой из них
 //! или на этом сайте в другой вкладке, не уходит ни одна.
 
+use super::i18n::Text;
 use super::engine::{TabId, TabInfo};
 use super::history;
 use serde::{Deserialize, Serialize};
@@ -24,7 +25,13 @@ pub fn tick() -> Duration {
     if hour() < HOUR { Duration::from_secs(1) } else { TICK }
 }
 /// Варианты срока в часах; 0 — не убирать.
-pub const CHOICES: [(u32, &str); 5] = [(12, "12 часов"), (24, "1 день"), (72, "3 дня"), (168, "7 дней"), (0, "Никогда")];
+pub const CHOICES: [(u32, Text); 5] = [
+    (12, Text::new("12 часов", "12 hours")),
+    (24, Text::new("1 день", "1 day")),
+    (72, Text::new("3 дня", "3 days")),
+    (168, Text::new("7 дней", "7 days")),
+    (0, Text::new("Никогда", "Never")),
+];
 pub const DEFAULT_HOURS: u32 = 12;
 const TICK: Duration = Duration::from_secs(30);
 pub const FIRST_TICK: Duration = Duration::from_secs(3);
@@ -147,11 +154,11 @@ pub fn unix_now() -> u64 {
 pub fn ago(at: u64, now: u64) -> String {
     let seconds = now.saturating_sub(at);
     match seconds {
-        0..60 => "только что".to_owned(),
-        60..3600 => format!("{} мин назад", seconds / 60),
-        3600..86400 => format!("{} ч назад", seconds / 3600),
-        86400..172800 => "вчера".to_owned(),
-        _ => format!("{} дн назад", seconds / 86400),
+        0..60 => tr!("только что", "just now").to_owned(),
+        60..3600 => trf!("{} мин назад", "{} min ago", seconds / 60),
+        3600..86400 => trf!("{} ч назад", "{} h ago", seconds / 3600),
+        86400..172800 => tr!("вчера", "yesterday").to_owned(),
+        _ => trf!("{} дн назад", "{} days ago", seconds / 86400),
     }
 }
 

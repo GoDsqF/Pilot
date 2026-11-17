@@ -166,7 +166,7 @@ pub fn tick(auto: bool) {
     if status.busy() {
         if state.activity.lock().is_ok_and(|at| at.elapsed() > STALL) {
             crate::log!("update: no response, giving up for now");
-            fail("Сервер не отвечает");
+            fail(tr!("Сервер не отвечает", "The server isn't responding"));
         }
         return;
     }
@@ -340,7 +340,7 @@ struct Sink {
 
 fn fetch(url: String, step: Step, file: Option<(PathBuf, fs::File)>) {
     let Some(mut request) = request_create() else {
-        return fail("Не вышло начать загрузку");
+        return fail(tr!("Не вышло начать загрузку", "Couldn't start the download"));
     };
     request.set_url(Some(&CefString::from(url.as_str())));
     request.set_method(Some(&CefString::from("GET")));
@@ -355,7 +355,7 @@ fn fetch(url: String, step: Step, file: Option<(PathBuf, fs::File)>) {
     }
     match urlrequest_create(Some(&mut request), Some(&mut client), None) {
         Some(running) => REQUEST.with(|request| *request.borrow_mut() = Some(running)),
-        None => fail("Не вышло начать загрузку"),
+        None => fail(tr!("Не вышло начать загрузку", "Couldn't start the download")),
     }
 }
 
@@ -411,12 +411,12 @@ wrap_urlrequest_client! {
                 std::mem::replace(&mut *sink, Sink { data: Vec::new(), file: None, hasher: Sha256::new(), size: 0, broken: true })
             });
             let Ok(sink) = sink else {
-                return fail("Ошибка загрузки");
+                return fail(tr!("Ошибка загрузки", "Download error"));
             };
             REQUEST.with(|request| request.borrow_mut().take());
             if !ok {
                 crate::log!("update: request failed");
-                return fail("Нет связи с сервером обновлений");
+                return fail(tr!("Нет связи с сервером обновлений", "No connection to the update server"));
             }
             match &self.step {
                 Step::Release => release_received(code, &sink.data),
@@ -442,7 +442,7 @@ fn release_received(code: i32, data: &[u8]) {
     let release = (code == 200).then(|| serde_json::from_slice::<Release>(data).ok()).flatten();
     let Some(version) = release.map(|release| release.tag_name.trim_start_matches('v').to_owned()).filter(|v| valid_version(v)) else {
         crate::log!("update: unexpected answer about releases ({code})");
-        return fail("Сервер обновлений ответил не так");
+        return fail(tr!("Сервер обновлений ответил не так", "Unexpected answer from the update server"));
     };
     if !newer(&version, &state.current) {
         crate::log!("update: {} is the latest", state.current);
@@ -459,19 +459,19 @@ fn manifest_received(code: i32, data: &[u8], version: &str) {
     let manifest = (code == 200).then(|| serde_json::from_slice::<Manifest>(data).ok()).flatten();
     let Some(manifest) = manifest else {
         crate::log!("update: no update.json for {version} ({code})");
-        return fail("Выпуск без файла обновления");
+        return fail(tr!("Выпуск без файла обновления", "The release has no update file"));
     };
     let fits = manifest.version == version && valid_file_name(&manifest.file) && manifest.size <= MAX_INSTALLER;
     if !fits || !verify(&manifest) {
         crate::log!("update: {version}: signature or manifest does not match, not downloading");
-        return fail("Подпись обновления не сошлась");
+        return fail(tr!("Подпись обновления не сошлась", "The update signature doesn't match"));
     }
     let manifest = Manifest { tries: 0, ..manifest };
     let _ = fs::remove_dir_all(&state.dir);
     let part = state.dir.join(format!("{}.part", manifest.file));
     let file = fs::create_dir_all(&state.dir).and_then(|()| fs::File::create(&part));
     let Ok(file) = file else {
-        return fail("Не вышло записать файл обновления");
+        return fail(tr!("Не вышло записать файл обновления", "Couldn't write the update file"));
     };
     set_status(Status::Downloading(None));
     let url = format!("{}/packages/generic/{PACKAGE}/{version}/{}", api(), manifest.file);
@@ -491,11 +491,11 @@ fn installer_received(code: i32, sink: Sink, manifest: &Manifest) {
     if code != 200 || sink.broken || !flushed || sink.size != manifest.size || sha256 != manifest.sha256 {
         crate::log!("update: installer {} broken ({code}, {} of {} bytes)", manifest.version, sink.size, manifest.size);
         let _ = fs::remove_file(&part);
-        return fail("Файл обновления повреждён");
+        return fail(tr!("Файл обновления повреждён", "The update file is damaged"));
     }
     let saved = fs::rename(&part, state.dir.join(&manifest.file)).and_then(|()| write_ready(&state.dir, manifest));
     if saved.is_err() {
-        return fail("Не вышло записать файл обновления");
+        return fail(tr!("Не вышло записать файл обновления", "Couldn't write the update file"));
     }
     crate::log!("update: {} downloaded and verified", manifest.version);
     set_status(Status::Ready(manifest.version.clone()));

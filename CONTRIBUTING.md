@@ -96,6 +96,10 @@ The profile is `%LOCALAPPDATA%\Pilot`: Chromium's data in `cef\`, Pilot's files 
 - **Measure performance.** If a change touches rendering, input or startup, include a
   before/after measurement. Ready-made ones: `run-frames.ps1`, `run-startup.ps1`,
   `run-idle.ps1`, `run-cost.ps1`.
+- **Interface text in two languages.** Every string shown to the user is written as a pair right
+  where it is used: `tr!("Закрыть", "Close")`, or `trf!("Вкладок: {n}", "Tabs: {n}")` for
+  formatted text (`i18n.rs`). Constant tables use `i18n::Text`. If Russian isn't your language,
+  write the English text and leave a note in the merge request: someone will add the Russian.
 - **Style.** Follow the surrounding code. Existing code comments and commit messages are in
   Russian; English is fine for new ones. Comments are short and explain why, not what.
 - **Cross-platform.** Platform code lives in `*_win.rs` and behind `cfg(target_os)`. Don't tie

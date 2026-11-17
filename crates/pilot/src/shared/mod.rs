@@ -3,6 +3,9 @@
 use cef::*;
 use winit::event_loop::EventLoop;
 
+// Первым: макросы `tr!`/`trf!` видны модулям, объявленным после него.
+#[macro_use]
+pub mod i18n;
 pub mod cookies;
 #[cfg_attr(target_os = "windows", path = "default_win.rs")]
 pub mod default_browser;

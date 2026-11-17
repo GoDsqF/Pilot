@@ -35,7 +35,7 @@ pub struct Space {
 }
 
 /// Имя первого пространства и пространства по умолчанию.
-pub const FIRST_SPACE: &str = "Основное";
+pub const FIRST_SPACE: super::i18n::Text = super::i18n::Text::new("Основное", "Main");
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
@@ -555,7 +555,7 @@ impl Default for Tabs {
             closed_private: Vec::new(),
             exiting: false,
             clock: 0,
-            spaces: vec![Space { id: 0, name: FIRST_SPACE.to_owned(), color: 0 }],
+            spaces: vec![Space { id: 0, name: FIRST_SPACE.get().to_owned(), color: 0 }],
             space: 0,
             space_active: std::collections::HashMap::new(),
             next_space: 1,
@@ -1179,7 +1179,7 @@ impl Engine {
         let mut session = Session::new(saved, active);
         session.space = space_index(tabs.space);
         // Одно пространство без имени и цвета — как сессия до пространств.
-        let default = tabs.spaces.len() == 1 && tabs.spaces[0].name == FIRST_SPACE && tabs.spaces[0].color == 0;
+        let default = tabs.spaces.len() == 1 && FIRST_SPACE.is(&tabs.spaces[0].name) && tabs.spaces[0].color == 0;
         if !default {
             session.spaces = tabs
                 .spaces
@@ -1454,7 +1454,7 @@ impl Engine {
         let Some(host) = browser.and_then(|browser| browser.host()) else {
             return;
         };
-        let window_info = WindowInfo::default().set_as_popup(sys::cef_window_handle_t::default(), "Инструменты разработчика");
+        let window_info = WindowInfo::default().set_as_popup(sys::cef_window_handle_t::default(), tr!("Инструменты разработчика", "Developer tools"));
         let point = at.map(|(x, y)| Point { x, y });
         host.show_dev_tools(Some(&window_info), None, Some(&BrowserSettings::default()), point.as_ref());
     }

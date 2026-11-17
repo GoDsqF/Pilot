@@ -438,7 +438,7 @@ pub fn import_csv(text: &str) -> Result<(Vec<Login>, usize), String> {
     let user = column(&["username", "login_username", "user name", "login name", "login", "email"]);
     let pass = column(&["password", "login_password"]);
     let (Some(url), Some(pass)) = (url, pass) else {
-        return Err("Не похоже на файл паролей: нет столбцов адреса и пароля".to_owned());
+        return Err(tr!("Не похоже на файл паролей: нет столбцов адреса и пароля", "Doesn't look like a password file: no address and password columns").to_owned());
     };
     let time = now();
     let (mut logins, mut skipped) = (Vec::<Login>::new(), 0);
@@ -471,7 +471,7 @@ pub fn read_csv(path: &Path) -> Result<(Vec<Login>, usize), String> {
     const MAX: u64 = 32 * 1024 * 1024;
     let size = std::fs::metadata(path).map_err(|error| error.to_string())?.len();
     if size > MAX {
-        return Err("Файл слишком большой для файла паролей".to_owned());
+        return Err(tr!("Файл слишком большой для файла паролей", "The file is too big for a password file").to_owned());
     }
     let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
     import_csv(&String::from_utf8_lossy(&bytes))

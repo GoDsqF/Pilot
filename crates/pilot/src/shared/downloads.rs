@@ -1,5 +1,6 @@
 //! Загрузки: куда сохранять, список (`downloads.json` в профиле) и его вид в панели.
 
+use super::i18n::Text;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -49,13 +50,13 @@ impl Download {
     pub fn status(&self) -> String {
         match self.state {
             State::Active if self.total > 0 => {
-                let speed = if self.speed > 0 { format!(" · {}/с", size(self.speed)) } else { String::new() };
-                format!("{} из {}{speed}", size(self.received), size(self.total))
+                let speed = if self.speed > 0 { trf!(" · {}/с", " · {}/s", size(self.speed)) } else { String::new() };
+                trf!("{} из {}{speed}", "{} of {}{speed}", size(self.received), size(self.total))
             }
             State::Active => size(self.received),
-            State::Done => format!("Готово · {}", size(self.received.max(self.total))),
-            State::Canceled => "Отменена".to_owned(),
-            State::Failed => "Не загрузилось".to_owned(),
+            State::Done => trf!("Готово · {}", "Done · {}", size(self.received.max(self.total))),
+            State::Canceled => tr!("Отменена", "Canceled").to_owned(),
+            State::Failed => tr!("Не загрузилось", "Download failed").to_owned(),
         }
     }
 
@@ -66,15 +67,15 @@ impl Download {
 }
 
 pub fn size(bytes: i64) -> String {
-    const UNITS: [&str; 4] = ["Б", "КБ", "МБ", "ГБ"];
+    const UNITS: [Text; 4] = [Text::new("Б", "B"), Text::new("КБ", "KB"), Text::new("МБ", "MB"), Text::new("ГБ", "GB")];
     let mut value = bytes.max(0) as f64;
     let mut unit = 0;
     while value >= 1024.0 && unit + 1 < UNITS.len() {
         value /= 1024.0;
         unit += 1;
     }
-    let text = if unit == 0 || value >= 100.0 { format!("{value:.0}") } else { format!("{value:.1}").replace('.', ",") };
-    format!("{text} {}", UNITS[unit])
+    let text = if unit == 0 || value >= 100.0 { format!("{value:.0}") } else { if super::i18n::english() { format!("{value:.1}") } else { format!("{value:.1}").replace('.', ",") } };
+    format!("{text} {}", UNITS[unit].get())
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -177,6 +178,7 @@ mod tests {
 
     #[test]
     fn sizes() {
+        crate::shared::i18n::apply(crate::shared::i18n::Language::Russian);
         assert_eq!(size(512), "512 Б");
         assert_eq!(size(1536), "1,5 КБ");
         assert_eq!(size(10 * 1024 * 1024), "10,0 МБ");

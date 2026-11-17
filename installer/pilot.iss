@@ -50,6 +50,14 @@ SetupMutex=PilotSetup
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 Name: "en"; MessagesFile: "compiler:Default.isl"
 
+[CustomMessages]
+ru.PilotStillRunning=Pilot не закрылся — обновление отложено.
+en.PilotStillRunning=Pilot didn't close, so the update is postponed.
+ru.PilotCloseRetry=Pilot сейчас открыт. Закройте браузер и нажмите «Повторить».
+en.PilotCloseRetry=Pilot is open. Close the browser and click Retry.
+ru.PilotCloseRestart=Pilot открыт. Закройте браузер и запустите установку снова.
+en.PilotCloseRestart=Pilot is open. Close the browser and run the installer again.
+
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
@@ -146,14 +154,14 @@ begin
       Waited := Waited + 500;
     end;
     if PilotRunning then
-      Result := 'Pilot не закрылся — обновление отложено.';
+      Result := CustomMessage('PilotStillRunning');
     Exit;
   end;
   while PilotRunning do
-    if SuppressibleMsgBox('Pilot сейчас открыт. Закройте браузер и нажмите «Повторить».',
+    if SuppressibleMsgBox(CustomMessage('PilotCloseRetry'),
       mbInformation, MB_RETRYCANCEL, IDCANCEL) = IDCANCEL then
     begin
-      Result := 'Pilot открыт. Закройте браузер и запустите установку снова.';
+      Result := CustomMessage('PilotCloseRestart');
       Exit;
     end;
 end;

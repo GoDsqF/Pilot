@@ -13,7 +13,7 @@ telemetry.
 > [GitHub](https://github.com/GoDsqF/Pilot) is an automatically updated mirror; releases are
 > copied there too.
 
-The interface is currently in Russian.
+The interface is in English and Russian (Settings → Language).
 
 ## Installing
 
@@ -66,6 +66,9 @@ Details on how your data is protected: [docs/SECURITY.md](docs/SECURITY.md).
 
 ## Keyboard shortcuts
 
+Defaults below. Any of them can be changed in Settings → Shortcuts (except switching tabs and
+spaces by number); actions without a default key, such as Passwords or New space, can get one there.
+
 | Keys | Action |
 |---|---|
 | Ctrl+T | New tab (search history and tabs) |
@@ -84,6 +87,7 @@ Details on how your data is protected: [docs/SECURITY.md](docs/SECURITY.md).
 | Ctrl+Shift+C | Copy page address |
 | Ctrl+F, F3 | Find in page, next match |
 | Ctrl+ +/−/0 | Zoom |
+| Ctrl+J | Downloads |
 | Ctrl+, | Settings |
 | F12 | Developer tools |
 

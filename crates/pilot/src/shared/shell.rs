@@ -8,6 +8,7 @@ use super::favicons::Favicons;
 use super::gfx::{Gfx, PageSlot};
 use super::gpu::Gpu;
 use super::history::History;
+use super::i18n;
 use super::osr::{self, Keyboard};
 use super::passwords;
 use super::update;
@@ -1134,7 +1135,12 @@ impl Shell {
         let mut session = self.session.load();
         self.clock = Clock::new(session.clock);
         self.sites = std::mem::take(&mut session.sites);
+        let settings_saved = self.settings_store.exists();
         self.settings = self.settings_store.load();
+        // Профиль прежних версий без своих настроек: интерфейс был русским — не меняем его сам.
+        if !settings_saved && !session.tabs.is_empty() {
+            self.settings.language = i18n::Language::Russian;
+        }
         shield::configure(self.settings.adblock, &self.settings.adblock_off);
         permissions::configure(&self.settings.site_permissions);
         downloads::set_folder(std::path::Path::new(&self.settings.download_folder));
@@ -1218,6 +1224,8 @@ impl Shell {
     /// масштаб — в настройки профиля Chromium, когда он готов (`prefs_pending`, первая страница).
     /// `old` — прежние: меняем только изменившееся; `None` — всё.
     fn apply_browser_settings(&mut self, old: Option<&Settings>) {
+        i18n::apply(self.settings.language);
+        super::keys::apply(&self.settings.shortcuts);
         settings::set_search(self.settings.search);
         if old.is_none_or(|old| old.hide_ip != self.settings.hide_ip) {
             self.engine.set_hide_ip(self.settings.hide_ip);
@@ -1445,10 +1453,10 @@ impl Shell {
         };
         let chain = site::chain(&browser);
         if chain.is_empty() {
-            return self.sidebar.toast("У этой страницы нет сертификата");
+            return self.sidebar.toast(tr!("У этой страницы нет сертификата", "This page has no certificate"));
         }
         let url = self.engine.view().active_page().map(|page| page.url.clone()).unwrap_or_default();
-        let title = format!("Сертификат {}", permissions::display(&passwords::origin(&url).unwrap_or_default()));
+        let title = trf!("Сертификат {}", "Certificate for {}", permissions::display(&passwords::origin(&url).unwrap_or_default()));
         platform::show_certificate(gfx.window(), chain, &title);
     }
 
@@ -1553,12 +1561,12 @@ impl Shell {
             engine::SaveAnswer::Save => {
                 self.passwords.store(&offer.origin, &offer.username, &offer.password);
                 crate::log!("passwords: {} for {}", if offer.update { "updated" } else { "saved" }, offer.origin);
-                self.sidebar.toast(if offer.update { "Пароль обновлён" } else { "Пароль сохранён" });
+                self.sidebar.toast(if offer.update { tr!("Пароль обновлён", "Password updated") } else { tr!("Пароль сохранён", "Password saved") });
                 self.refresh_passwords();
             }
             engine::SaveAnswer::Never => {
                 self.passwords.set_never(&offer.origin, true);
-                self.sidebar.toast("На этом сайте Pilot не будет предлагать сохранить пароль");
+                self.sidebar.toast(tr!("На этом сайте Pilot не будет предлагать сохранить пароль", "Pilot won't offer to save passwords on this site"));
                 self.refresh_passwords();
             }
             engine::SaveAnswer::Dismiss => {}
@@ -1596,8 +1604,8 @@ impl Shell {
             return;
         };
         let message = match self.after_verify {
-            Some(Guarded::Export) => "Pilot выгрузит сохранённые пароли в файл. Подтвердите, что это вы.",
-            _ => "Pilot покажет сохранённый пароль. Подтвердите, что это вы.",
+            Some(Guarded::Export) => tr!("Pilot выгрузит сохранённые пароли в файл. Подтвердите, что это вы.", "Pilot will export saved passwords to a file. Confirm that it's you."),
+            _ => tr!("Pilot покажет сохранённый пароль. Подтвердите, что это вы.", "Pilot will show a saved password. Confirm that it's you."),
         };
         let proxy = self.proxy.clone();
         platform::verify_user(gfx.window(), message, move |verified| {
@@ -1614,7 +1622,7 @@ impl Shell {
             Guarded::Copy(key) => {
                 if let Some(login) = self.passwords.find(&key) {
                     let password = login.password.clone();
-                    self.copy(password, "Пароль скопирован");
+                    self.copy(password, tr!("Пароль скопирован", "Password copied"));
                 }
             }
             Guarded::Export => self.export_passwords(),
@@ -1630,14 +1638,14 @@ impl Shell {
         let count = self.passwords.logins().len();
         crate::log!("passwords: export of {count}");
         let proxy = self.proxy.clone();
-        let title = "Экспорт паролей";
+        let title = tr!("Экспорт паролей", "Export passwords");
         platform::save_file(gfx.window(), title, &downloads::current_folder(), "Pilot Passwords.csv", platform::CSV_FILE, move |chosen| {
             let Some(path) = chosen else {
                 return;
             };
             let note = match std::fs::write(&path, text) {
-                Ok(()) => format!("Паролей выгружено: {count}. Файл не зашифрован — удалите его после переноса"),
-                Err(error) => format!("Не удалось сохранить файл: {error}"),
+                Ok(()) => trf!("Паролей выгружено: {count}. Файл не зашифрован — удалите его после переноса", "Passwords exported: {count}. The file isn't encrypted — delete it after the transfer"),
+                Err(error) => trf!("Не удалось сохранить файл: {error}", "Couldn't save the file: {error}"),
             };
             let _ = proxy.send_event(AppEvent::PasswordsSaved(note));
         });
@@ -1648,15 +1656,15 @@ impl Shell {
             Ok((logins, skipped)) => {
                 let merged = self.passwords.merge(logins);
                 crate::log!("passwords: import: {merged:?}, skipped {skipped}");
-                let mut note = format!("Добавлено паролей: {}", merged.added);
+                let mut note = trf!("Добавлено паролей: {}", "Passwords added: {}", merged.added);
                 if merged.same > 0 {
-                    note.push_str(&format!(", уже были: {}", merged.same));
+                    note.push_str(&trf!(", уже были: {}", ", already there: {}", merged.same));
                 }
                 if merged.kept > 0 {
-                    note.push_str(&format!(", оставлены ваши (в файле другой пароль): {}", merged.kept));
+                    note.push_str(&trf!(", оставлены ваши (в файле другой пароль): {}", ", kept yours (the file has a different password): {}", merged.kept));
                 }
                 if skipped > 0 {
-                    note.push_str(&format!(", пропущено строк без сайта или пароля: {skipped}"));
+                    note.push_str(&trf!(", пропущено строк без сайта или пароля: {skipped}", ", skipped rows without a site or password: {skipped}"));
                 }
                 note.push('.');
                 (note, Some(path))
@@ -1719,7 +1727,7 @@ impl Shell {
     /// Собранные cookies — в файл, который выберет человек (`platform::save_text_file`).
     fn save_cookies(&mut self, site: Option<String>, entries: Vec<cookies::Entry>) {
         if entries.is_empty() {
-            return self.sidebar.toast(if site.is_some() { "У этого сайта нет cookies" } else { "Cookies нет" });
+            return self.sidebar.toast(if site.is_some() { tr!("У этого сайта нет cookies", "This site has no cookies") } else { tr!("Cookies нет", "No cookies") });
         }
         let Some(gfx) = &self.gfx else {
             return;
@@ -1730,13 +1738,13 @@ impl Shell {
         let text = cookies::netscape(&entries);
         let count = entries.len();
         let proxy = self.proxy.clone();
-        platform::save_text_file(gfx.window(), "Сохранить cookies", &downloads::current_folder(), &name, move |chosen| {
+        platform::save_text_file(gfx.window(), tr!("Сохранить cookies", "Save cookies"), &downloads::current_folder(), &name, move |chosen| {
             let Some(path) = chosen else {
                 return;
             };
             let note = match std::fs::write(&path, text) {
-                Ok(()) => format!("Cookies сохранены ({count}): {}", path.file_name().unwrap_or_default().to_string_lossy()),
-                Err(error) => format!("Не удалось сохранить cookies: {error}"),
+                Ok(()) => trf!("Cookies сохранены ({count}): {}", "Cookies saved ({count}): {}", path.file_name().unwrap_or_default().to_string_lossy()),
+                Err(error) => trf!("Не удалось сохранить cookies: {error}", "Couldn't save cookies: {error}"),
             };
             let _ = proxy.send_event(AppEvent::CookiesSaved(note));
         });
@@ -1747,13 +1755,13 @@ impl Shell {
             ClearData::History => {
                 self.history.clear();
                 self.history.save();
-                self.sidebar.toast("История очищена");
+                self.sidebar.toast(tr!("История очищена", "History cleared"));
             }
             ClearData::Cache => {
                 if let Some(context) = cef::request_context_get_global_context() {
                     context.clear_http_cache(None);
                 }
-                self.sidebar.toast("Кэш очищен");
+                self.sidebar.toast(tr!("Кэш очищен", "Cache cleared"));
             }
             ClearData::Cookies => {
                 if let Some(cookies) = cef::cookie_manager_get_global_manager(None) {
@@ -1778,7 +1786,7 @@ impl Shell {
                 if let Some(tab) = view.active.or_else(|| view.tabs.iter().find(|tab| !tab.sleeping).map(|tab| tab.id)) {
                     self.send_dev_tools_all(tab, messages);
                 }
-                self.sidebar.toast("Cookies и данные сайтов удалены");
+                self.sidebar.toast(tr!("Cookies и данные сайтов удалены", "Cookies and site data deleted"));
             }
         }
         self.request_redraw();
@@ -1939,7 +1947,7 @@ impl Shell {
             Command::NewSpace if !self.engine.is_private() => {
                 // Следующий цвет по кругу, без «без цвета»: новое сразу отличается от остальных.
                 let count = self.engine.space_count();
-                let name = format!("Пространство {}", count + 1);
+                let name = trf!("Пространство {}", "Space {}", count + 1);
                 let color = (count % (ui::SPACE_COLORS.len() - 1) + 1) as u8;
                 let id = self.engine.new_space(name.clone(), color);
                 self.space_switched();
@@ -1974,7 +1982,7 @@ impl Shell {
             Command::SplitWith(id) => {
                 if !self.engine.split_with(id) {
                     // Рядом нельзя (избранное, уже `MAX_PANES` панелей): просто переходим на неё.
-                    self.sidebar.toast(&format!("Рядом не открыть: избранное или уже {MAX_PANES} вкладки"));
+                    self.sidebar.toast(&trf!("Рядом не открыть: избранное или уже {MAX_PANES} вкладки", "Can't open beside: it's a favorite, or {MAX_PANES} tabs are already open side by side"));
                     self.engine.select(id);
                 }
                 self.on_tabs_changed();
@@ -1998,7 +2006,7 @@ impl Shell {
                     self.sidebar.start_new_tab_beside();
                     self.request_redraw();
                 } else {
-                    self.sidebar.toast(&format!("Рядом не открыть: избранное или уже {MAX_PANES} вкладки"));
+                    self.sidebar.toast(&trf!("Рядом не открыть: избранное или уже {MAX_PANES} вкладки", "Can't open beside: it's a favorite, or {MAX_PANES} tabs are already open side by side"));
                 }
             }
             Command::Unsplit(id) => {
@@ -2122,7 +2130,7 @@ impl Shell {
                 if let Some(gfx) = &self.gfx {
                     crate::log!("downloads: folder dialog");
                     let proxy = self.proxy.clone();
-                    platform::pick_folder(gfx.window(), "Папка загрузок", &downloads::current_folder(), move |chosen| {
+                    platform::pick_folder(gfx.window(), tr!("Папка загрузок", "Downloads folder"), &downloads::current_folder(), move |chosen| {
                         if let Some(path) = chosen {
                             let _ = proxy.send_event(AppEvent::DownloadFolder(path));
                         }
@@ -2130,7 +2138,7 @@ impl Shell {
                 }
             }
             Command::ExportCookies(_) if self.engine.is_private() => {
-                self.sidebar.toast("В инкогнито cookies не выгружаются");
+                self.sidebar.toast(tr!("В инкогнито cookies не выгружаются", "Cookies can't be exported in incognito"));
             }
             Command::ExportCookies(url) => {
                 let site = url.map(|url| super::tidy::site(&url).to_owned());
@@ -2139,7 +2147,7 @@ impl Shell {
                 if !cookies::collect(site.clone(), move |entries| {
                     let _ = proxy.send_event(AppEvent::CookiesCollected(only, entries));
                 }) {
-                    self.sidebar.toast("Хранилище cookies недоступно");
+                    self.sidebar.toast(tr!("Хранилище cookies недоступно", "Cookie storage is unavailable"));
                 }
             }
             Command::OpenPasswords => {
@@ -2157,7 +2165,7 @@ impl Shell {
             Command::CopyPassword(key) => self.guarded(Guarded::Copy(key)),
             Command::ExportPasswords => {
                 if self.passwords.logins().is_empty() {
-                    self.sidebar.toast("Сохранённых паролей нет");
+                    self.sidebar.toast(tr!("Сохранённых паролей нет", "No saved passwords"));
                 } else {
                     self.guarded(Guarded::Export);
                 }
@@ -2170,7 +2178,7 @@ impl Shell {
                 self.passwords.remove(&key);
                 self.revealed.remove(&key);
                 crate::log!("passwords: removed one for {}", key.origin);
-                self.sidebar.toast("Пароль удалён");
+                self.sidebar.toast(tr!("Пароль удалён", "Password deleted"));
                 self.refresh_passwords();
             }
             Command::ForgetNever(origin) => {
@@ -2180,7 +2188,7 @@ impl Shell {
             Command::ImportPasswords => {
                 if let Some(gfx) = &self.gfx {
                     let proxy = self.proxy.clone();
-                    let title = "Импорт паролей из CSV";
+                    let title = tr!("Импорт паролей из CSV", "Import passwords from CSV");
                     platform::open_file(gfx.window(), title, &downloads::current_folder(), platform::CSV_FILE, move |chosen| {
                         if let Some(path) = chosen {
                             let result = passwords::read_csv(&path);
@@ -2191,8 +2199,8 @@ impl Shell {
             }
             Command::DeleteImportFile(path) => {
                 let note = match std::fs::remove_file(&path) {
-                    Ok(()) => "Файл удалён".to_owned(),
-                    Err(error) => format!("Не удалось удалить файл: {error}"),
+                    Ok(()) => tr!("Файл удалён", "File deleted").to_owned(),
+                    Err(error) => trf!("Не удалось удалить файл: {error}", "Couldn't delete the file: {error}"),
                 };
                 self.sidebar.set_import_note(None);
                 self.sidebar.toast(&note);
@@ -2203,10 +2211,10 @@ impl Shell {
             Command::CopyUrl => {
                 let url = self.engine.view().active_page().map(|page| page.url.clone()).unwrap_or_default();
                 if !url.is_empty() {
-                    self.copy(url, "Адрес скопирован");
+                    self.copy(url, tr!("Адрес скопирован", "Address copied"));
                 }
             }
-            Command::CopyText(text) => self.copy(text, "Скопировано"),
+            Command::CopyText(text) => self.copy(text, tr!("Скопировано", "Copied")),
             Command::ReloadTab(id) => self.engine.reload_tab(id),
             Command::CopyImage(id, url) => self.engine.copy_image(id, &url),
             Command::DevTools(target) => {
@@ -2425,7 +2433,7 @@ impl Shell {
         crate::log!("private mode: {}", if private { "on" } else { "off" });
         if !private {
             self.downloads.forget_private();
-            self.sidebar.toast("Инкогнито закрыто, его данные стёрты");
+            self.sidebar.toast(tr!("Инкогнито закрыто, его данные стёрты", "Incognito closed, its data erased"));
             self.focus_page();
         }
         self.request_redraw();
@@ -3306,9 +3314,9 @@ impl ApplicationHandler<AppEvent> for Shell {
                     let note = match image {
                         Some(image) => {
                             gfx.ctx().copy_image(image);
-                            "Изображение скопировано"
+                            tr!("Изображение скопировано", "Image copied")
                         }
-                        None => "Не удалось скопировать изображение",
+                        None => tr!("Не удалось скопировать изображение", "Couldn't copy the image"),
                     };
                     self.sidebar.toast(note);
                     gfx.window().request_redraw();
@@ -3363,7 +3371,7 @@ impl ApplicationHandler<AppEvent> for Shell {
                     }
                 } else {
                     crate::log!("passwords: verification declined");
-                    self.sidebar.toast("Не подтверждено — пароли скрыты");
+                    self.sidebar.toast(tr!("Не подтверждено — пароли скрыты", "Not confirmed — passwords stay hidden"));
                 }
                 self.request_redraw();
             }
@@ -3376,9 +3384,9 @@ impl ApplicationHandler<AppEvent> for Shell {
             AppEvent::Download(download) => {
                 // Подсказка — на смене состояния: началась, закончилась.
                 let note = match (self.downloads.state_of(download.id), download.state) {
-                    (None, downloads::State::Active) => Some("Загружается"),
-                    (None | Some(downloads::State::Active), downloads::State::Done) => Some("Загружено"),
-                    (None | Some(downloads::State::Active), downloads::State::Failed) => Some("Не загрузилось"),
+                    (None, downloads::State::Active) => Some(tr!("Загружается", "Downloading")),
+                    (None | Some(downloads::State::Active), downloads::State::Done) => Some(tr!("Загружено", "Downloaded")),
+                    (None | Some(downloads::State::Active), downloads::State::Failed) => Some(tr!("Не загрузилось", "Download failed")),
                     _ => None,
                 };
                 if let Some(note) = note {

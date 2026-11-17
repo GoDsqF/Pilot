@@ -1,7 +1,9 @@
 //! Настройки пользователя: `settings.json` в профиле. Каждая что-то меняет в браузере.
 
+use super::i18n::{Language, Text};
 use super::permissions::Decisions;
-use super::tidy;
+use super::{keys, tidy};
+use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -46,6 +48,12 @@ pub struct Settings {
     /// Скачивать новые версии Pilot сами (`update`).
     #[serde(default = "yes")]
     pub auto_update: bool,
+    /// Язык интерфейса (`i18n`). В файле прежних версий его нет: там интерфейс был русским.
+    #[serde(default = "russian")]
+    pub language: Language,
+    /// Горячие клавиши, изменённые пользователем (`keys::Overrides`); остальные — по умолчанию.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shortcuts: keys::Overrides,
 }
 
 impl Default for Settings {
@@ -65,6 +73,8 @@ impl Default for Settings {
             site_permissions: Decisions::new(),
             save_passwords: true,
             auto_update: true,
+            language: Language::System,
+            shortcuts: keys::Overrides::new(),
         }
     }
 }
@@ -87,7 +97,7 @@ impl Search {
         match self {
             Search::DuckDuckGo => "DuckDuckGo",
             Search::Google => "Google",
-            Search::Yandex => "Яндекс",
+            Search::Yandex => tr!("Яндекс", "Yandex"),
             Search::Bing => "Bing",
             Search::Brave => "Brave Search",
         }
@@ -136,7 +146,11 @@ pub enum Theme {
 }
 
 impl Theme {
-    pub const ALL: [(Theme, &'static str); 3] = [(Theme::System, "Как в системе"), (Theme::Light, "Светлая"), (Theme::Dark, "Тёмная")];
+    pub const ALL: [(Theme, Text); 3] = [
+        (Theme::System, Text::new("Как в системе", "Same as system")),
+        (Theme::Light, Text::new("Светлая", "Light")),
+        (Theme::Dark, Text::new("Тёмная", "Dark")),
+    ];
 }
 
 pub const ZOOMS: [u32; 8] = [67, 75, 80, 90, 100, 110, 125, 150];
@@ -154,6 +168,10 @@ fn default_zoom() -> u32 {
     100
 }
 
+fn russian() -> Language {
+    Language::Russian
+}
+
 fn yes() -> bool {
     true
 }
@@ -165,7 +183,7 @@ mod tests {
     #[test]
     fn old_file_gets_defaults() {
         let settings: Settings = serde_json::from_str(r#"{"tidy_hours": 168}"#).unwrap();
-        assert_eq!(settings, Settings { tidy_hours: 168, ..Settings::default() });
+        assert_eq!(settings, Settings { tidy_hours: 168, language: Language::Russian, ..Settings::default() });
     }
 
     #[test]

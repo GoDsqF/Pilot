@@ -17,6 +17,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
+/// Язык интерфейса Windows — русский (по нему выбирается язык Pilot «как в Windows»).
+pub fn system_language_is_russian() -> bool {
+    const LANG_RUSSIAN: u16 = 0x19;
+    let language = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
+    language & 0x3ff == LANG_RUSSIAN
+}
+
 pub fn hwnd(window: &Window) -> *mut core::ffi::c_void {
     let handle = window.window_handle().expect("window handle");
     match handle.as_raw() {
@@ -541,12 +548,12 @@ pub fn show_certificate(window: &Window, chain: Vec<Vec<u8>>, title: &str) {
 /// Вид файла в окнах «Открыть» и «Сохранить как»: название и расширение без точки.
 #[derive(Clone, Copy)]
 pub struct FileKind {
-    pub name: &'static str,
+    pub name: super::i18n::Text,
     pub ext: &'static str,
 }
 
-pub const TEXT_FILE: FileKind = FileKind { name: "Текстовый файл (*.txt)", ext: "txt" };
-pub const CSV_FILE: FileKind = FileKind { name: "Таблица CSV (*.csv)", ext: "csv" };
+pub const TEXT_FILE: FileKind = FileKind { name: super::i18n::Text::new("Текстовый файл (*.txt)", "Text file (*.txt)"), ext: "txt" };
+pub const CSV_FILE: FileKind = FileKind { name: super::i18n::Text::new("Таблица CSV (*.csv)", "CSV table (*.csv)"), ext: "csv" };
 
 /// Окно «Сохранить как» Windows поверх `window` (своим потоком): папка `start`, имя `name`,
 /// только `.txt`. Ответ — в `done`, из того потока; `None` — отменили.
@@ -602,7 +609,7 @@ fn file_dialog_now(owner: isize, title: &str, start: &Path, save: Option<&str>, 
             let extra = if save.is_some() { FOS_OVERWRITEPROMPT } else { FOS_FILEMUSTEXIST };
             dialog.SetOptions(dialog.GetOptions()? | extra | FOS_FORCEFILESYSTEM)?;
             dialog.SetTitle(&HSTRING::from(title))?;
-            let (name, spec, ext) = (HSTRING::from(kind.name), HSTRING::from(format!("*.{}", kind.ext)), HSTRING::from(kind.ext));
+            let (name, spec, ext) = (HSTRING::from(kind.name.get()), HSTRING::from(format!("*.{}", kind.ext)), HSTRING::from(kind.ext));
             let types = [COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) }];
             dialog.SetFileTypes(&types)?;
             dialog.SetDefaultExtension(&ext)?;

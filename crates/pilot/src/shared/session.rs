@@ -120,6 +120,10 @@ impl<T: Serialize + DeserializeOwned + Default> Store<T> {
         }
     }
 
+    pub fn exists(&self) -> bool {
+        self.path.exists()
+    }
+
     /// Битый файл не теряем молча: откладываем в `.bad` и начинаем с пустого.
     pub fn load(&mut self) -> T {
         let Ok(text) = fs::read_to_string(&self.path) else {

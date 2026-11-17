@@ -29,7 +29,7 @@ fn entries(app: &str, prog_id: &str, exe: &str) -> Vec<(String, String, String)>
     let client = client_key(app);
     let capabilities = format!(r"{client}\Capabilities");
     let icon = format!("{exe},0");
-    let about = "Pilot — быстрый приватный браузер";
+    let about = tr!("Pilot — быстрый приватный браузер", "Pilot, a fast private browser");
     let mut list = vec![
         (class.clone(), String::new(), format!("{app} HTML Document")),
         (format!(r"{class}\DefaultIcon"), String::new(), icon.clone()),
