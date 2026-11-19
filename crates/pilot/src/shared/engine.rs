@@ -394,6 +394,8 @@ pub struct TabsView {
     pub splits: Vec<Vec<TabId>>,
     /// Что в окне сейчас: разделение активной вкладки с долями ширины, иначе она одна.
     pub panes: Vec<(TabId, f32)>,
+    /// Вкладки другого режима (обычные, пока открыто инкогнито): не видны, но живы.
+    pub hidden: Vec<TabId>,
 }
 
 impl TabsView {
@@ -571,6 +573,11 @@ impl Tabs {
     /// Вкладки текущего режима окна (обычные или приватные), по порядку.
     fn visible(&self) -> impl Iterator<Item = &Tab> {
         self.list.iter().filter(|tab| tab.private == self.private)
+    }
+
+    /// Вкладки другого режима: обычные, пока открыто инкогнито.
+    fn hidden(&self) -> impl Iterator<Item = &Tab> {
+        self.list.iter().filter(|tab| tab.private != self.private)
     }
 
     /// В сайдбаре сейчас: режим окна и текущее пространство (избранное — во всех).
@@ -960,6 +967,15 @@ impl Tabs {
         self.active = next.map(|tab| tab.id);
     }
 
+    /// Выгруженная закреплённая в окне не остаётся: из разделения уходит, активной — соседняя
+    /// панель; одна в окне — окно пустое, соседняя строка сама не открывается.
+    fn put_to_sleep(&mut self, id: TabId) {
+        if self.active == Some(id) {
+            self.active = self.beside(id);
+        }
+        self.unsplit(id);
+    }
+
     fn remove(&mut self, id: TabId) {
         let Some(index) = self.position(id) else {
             return;
@@ -1115,6 +1131,7 @@ impl Engine {
                 .map(|split| split.tabs.clone())
                 .collect(),
             panes: tabs.panes(),
+            hidden: tabs.hidden().map(|tab| tab.id).collect(),
         }
     }
 
@@ -1797,14 +1814,7 @@ impl Engine {
                     title: pin.title,
                     ..Default::default()
                 };
-                // Выгруженная в окне не остаётся: из разделения уходит, активной — соседняя панель.
-                if tabs.active == Some(id) {
-                    match tabs.beside(id) {
-                        Some(next) => tabs.active = Some(next),
-                        None => tabs.select_neighbor(index),
-                    }
-                }
-                tabs.unsplit(id);
+                tabs.put_to_sleep(id);
             }
             _ => tabs.remove(id),
         }
@@ -3062,6 +3072,8 @@ mod tests {
         tabs.active = Some(7);
         let shown: Vec<_> = tabs.visible().map(|tab| tab.id).collect();
         assert_eq!(shown, [8, 7]);
+        let hidden: Vec<_> = tabs.hidden().map(|tab| tab.id).collect();
+        assert_eq!(hidden, [0, 1, 2], "normal tabs stay alive (their icons too) while hidden");
         tabs.remove(7);
         assert_eq!(tabs.active, Some(8), "neighbour of the same mode, not a hidden normal tab");
         assert_eq!(tabs.closed_private, ["https://p.test/"]);
@@ -3089,6 +3101,30 @@ mod tests {
         tabs.active = Some(8);
         tabs.remove(8);
         assert_eq!(tabs.active, Some(1), "plain tab: the next one");
+    }
+
+    #[test]
+    fn closed_pinned_tab_leaves_the_window_empty() {
+        let pin = Pin { url: "https://mail.test/".into(), title: "Mail".into(), favorite: false, row: false };
+        let mut tabs = Tabs::default();
+        tabs.list.push(Tab::new(0, "https://mail.test/", "", Some(pin), 0));
+        for id in 1..3 {
+            tabs.list.push(Tab::new(id, "https://a.test/", "", None, 0));
+        }
+        tabs.active = Some(0);
+        tabs.put_to_sleep(0);
+        assert_eq!(tabs.active, None, "no next tab opens by itself");
+        assert_eq!(tabs.list.len(), 3, "the pinned tab stays in the list");
+
+        tabs.active = Some(1);
+        tabs.put_to_sleep(0);
+        assert_eq!(tabs.active, Some(1), "a background pinned tab changes nothing");
+
+        tabs.splits.push(super::Split { tabs: vec![0, 2], sizes: vec![0.5, 0.5] });
+        tabs.active = Some(0);
+        tabs.put_to_sleep(0);
+        assert_eq!(tabs.active, Some(2), "in a split: the pane beside it");
+        assert!(tabs.splits.is_empty());
     }
 
     #[test]

@@ -1116,7 +1116,8 @@ impl Sidebar {
         if recorded.is_some() {
             self.recorded = recorded;
         }
-        self.icons.retain(|id, _| view.tabs.iter().any(|tab| tab.id == *id));
+        // Значки скрытых вкладок (обычных в инкогнито) хранятся: после выхода они на месте.
+        self.icons.retain(|id, _| view.tabs.iter().any(|tab| tab.id == *id) || view.hidden.contains(id));
         if !self.spaces.is_empty() && self.space != view.space {
             let index = |id: SpaceId| view.spaces.iter().position(|space| space.id == id);
             let from_left = matches!((index(self.space), index(view.space)), (Some(old), Some(new)) if new < old);
@@ -1363,6 +1364,10 @@ impl Sidebar {
                 if self.is_private() {
                     let (new, exit) = (keys::hint(keys::Action::NewTab), keys::hint(keys::Action::TogglePrivate));
                     trf!("Инкогнито · {new} — новая вкладка · {exit} — выйти", "Incognito · {new} — new tab · {exit} — exit")
+                } else if view.tabs.iter().any(|tab| view.shows(tab)) {
+                    // Закреплённую закрыли — вкладки есть, просто ни одна не выбрана.
+                    let new = keys::hint(keys::Action::NewTab);
+                    trf!("Выберите вкладку · {new} — новая", "Pick a tab · {new} — new one")
                 } else {
                     let new = keys::hint(keys::Action::NewTab);
                     trf!("Нет открытых вкладок · {new} — новая", "No open tabs · {new} — new one")

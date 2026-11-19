@@ -1,7 +1,8 @@
 # Incognito (engine.rs enter_private / leave_private, private_context): a normal page stores a cookie
 # and localStorage; "Открыть ссылку в инкогнито" opens the same site in a private tab — it must see
 # nothing; leave by the badge, enter again — empty again; normal storage untouched; no private
-# address in history.json / session.json. Page titles show what the storage had.
+# address in history.json / session.json. Page titles show what the storage had. 4-left.png: the normal
+# tab keeps its icon after incognito (the page has one).
 # Server: WSL python3 -m http.server 8765 --bind 127.0.0.1 in scripts/tests/pages. Off-screen.
 param(
     [string]$Profile = "$(Split-Path (Split-Path $PSScriptRoot))\target\test-profile-private",
