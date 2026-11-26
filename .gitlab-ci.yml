@@ -15,7 +15,7 @@ windows-bundle:
     LIBCLANG_PATH: /usr/lib/llvm-19/lib
   script:
     - apt-get update -qq
-    - apt-get install -y --no-install-recommends clang-19 lld-19 llvm-19 libclang-19-dev cmake ninja-build ca-certificates curl
+    - apt-get install -y --no-install-recommends clang-19 lld-19 llvm-19 libclang-19-dev cmake ninja-build ca-certificates curl zip
     - export PATH="/usr/lib/llvm-19/bin:$PATH"
     - if ! command -v clang-cl >/dev/null; then ln -s "$(command -v clang-19)" /usr/local/bin/clang-cl; fi
     - rustup target add x86_64-pc-windows-msvc
@@ -34,8 +34,18 @@ windows-bundle:
       printf '%s  %s\n' "$PILOT_CEF_SHA256" target/cef-windows-x64.tar.gz | sha256sum -c -
       tar -xzf target/cef-windows-x64.tar.gz --no-same-owner --no-same-permissions -C "$CEF_PATH"
       bash scripts/build-windows-cross.sh target/bundle-ci
+    - |
+      set -eu
+      archive="pilot-windows-x64-$CI_COMMIT_SHORT_SHA.zip"
+      (cd target/bundle-ci && zip -qr "../$archive" .)
+      package="$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/pilot-ci-windows/$CI_JOB_ID/$archive"
+      curl --fail --silent --show-error --header "JOB-TOKEN: $CI_JOB_TOKEN" \
+        --upload-file "target/$archive" "$package"
+      printf '%s\n' "$package" | tee target/windows-bundle-url.txt
+      (cd target && sha256sum "$archive") | tee target/windows-bundle-sha256.txt
   artifacts:
     name: "pilot-windows-x64-$CI_COMMIT_SHORT_SHA"
     paths:
-      - target/bundle-ci/
+      - target/windows-bundle-url.txt
+      - target/windows-bundle-sha256.txt
     expire_in: 3 days

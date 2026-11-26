@@ -132,7 +132,8 @@ existing `target\bundle-release`.
 
 ## GitLab: build a Windows bundle on Linux
 
-The manual `windows-bundle` job needs a Linux x86-64 runner that supports Docker images.
+The manual `windows-bundle` job needs a Linux x86-64 Docker runner that allows the
+`rust:1.100-trixie` image.
 It cross-compiles Pilot with `cargo-xwin` and LLVM 19 using a prebuilt Windows CEF with the
 Pilot extension bridge. It does not build Chromium, produce an installer, or publish an update.
 
@@ -149,7 +150,10 @@ Put that archive in the project's Generic Package Registry under
 `pilot-cef/<package-version>/cef-windows-x64.tar.gz`. Pass `PILOT_CEF_PACKAGE_VERSION` and
 `PILOT_CEF_SHA256` when starting a pipeline in the GitLab UI or API. They can also be set as
 CI/CD variables to make the job available on protected refs. It uses the per-job token to download
-the package. The resulting bundle is a short-lived CI artifact.
+CEF and uploads the complete ZIP to `pilot-ci-windows/<job-id>/` in the Package Registry, since the
+bundle exceeds the job artifact size limit. The job log and short-lived artifacts contain the
+download URL and SHA-256. CI packages are not releases; remove old ones from the registry when
+they are no longer needed.
 
 To run the same build locally on Linux, install Rust 1.100 with `x86_64-pc-windows-msvc`,
 `cargo-xwin` 0.24.1, LLVM/Clang/LLD 19, libclang, CMake and Ninja. Put `clang-cl`, `lld-link`,
