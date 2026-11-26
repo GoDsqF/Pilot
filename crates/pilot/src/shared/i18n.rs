@@ -47,20 +47,28 @@ const ENGLISH: u8 = 2;
 static CURRENT: AtomicU8 = AtomicU8::new(UNSET);
 
 pub fn apply(language: Language) {
-    let english = match language {
-        Language::Russian => false,
-        Language::English => true,
-        Language::System => !super::platform::system_language_is_russian(),
+    let value = match language {
+        Language::Russian => RUSSIAN,
+        Language::English => ENGLISH,
+        Language::System => system_language(),
     };
-    CURRENT.store(if english { ENGLISH } else { RUSSIAN }, Ordering::Relaxed);
+    CURRENT.store(value, Ordering::Relaxed);
+}
+
+fn system_language() -> u8 {
+    if super::platform::system_language_is_russian() { RUSSIAN } else { ENGLISH }
 }
 
 /// До загрузки настроек (регистрация в Windows, ранние ошибки) — язык системы.
 pub fn english() -> bool {
     match CURRENT.load(Ordering::Relaxed) {
         UNSET => {
-            apply(Language::System);
-            CURRENT.load(Ordering::Relaxed) == ENGLISH
+            let system = system_language();
+            // A concurrent settings update wins over this lazy initialization.
+            match CURRENT.compare_exchange(UNSET, system, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => system == ENGLISH,
+                Err(current) => current == ENGLISH,
+            }
         }
         current => current == ENGLISH,
     }
@@ -87,4 +95,3 @@ impl Text {
         text == self.ru || text == self.en
     }
 }
-

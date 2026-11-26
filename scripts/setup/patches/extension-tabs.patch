@@ -1,0 +1,65 @@
+--- a/chrome/browser/extensions/api/tabs/tabs_api.cc
++++ b/chrome/browser/extensions/api/tabs/tabs_api.cc
+@@ -116,6 +116,8 @@
+ 
+ static_assert(BUILDFLAG(ENABLE_EXTENSIONS_CORE));
+ 
++#include "cef/libcef/browser/chrome/extensions/pilot_extensions.inc"
++
+ namespace extensions {
+ 
+ namespace tabs = api::tabs;
+@@ -890,6 +892,11 @@
+   EXTENSION_FUNCTION_VALIDATE(params);
+ 
+   tabs_internal::ApiParameterExtractor<windows::Get::Params> extractor(params);
++  auto pilot_windows = pilot::WindowList(this, params->window_id,
++                                         extractor.populate_tabs(), extractor.type_filters());
++  if (!pilot_windows.empty()) {
++    return RespondNow(WithArguments(std::move(pilot_windows.front())));
++  }
+   WindowController* window_controller = nullptr;
+   std::string error;
+   if (!windows_util::GetControllerFromWindowID(this, params->window_id,
+@@ -913,6 +920,11 @@
+ 
+   tabs_internal::ApiParameterExtractor<windows::GetCurrent::Params> extractor(
+       params);
++  auto pilot_windows = pilot::WindowList(this, extension_misc::kCurrentWindowId,
++                                         extractor.populate_tabs(), extractor.type_filters());
++  if (!pilot_windows.empty()) {
++    return RespondNow(WithArguments(std::move(pilot_windows.front())));
++  }
+   WindowController* window_controller = nullptr;
+   std::string error;
+   if (!windows_util::GetControllerFromWindowID(
+@@ -937,6 +949,11 @@
+   tabs_internal::ApiParameterExtractor<windows::GetLastFocused::Params>
+       extractor(params);
+ 
++  auto pilot_windows = pilot::WindowList(this, extension_misc::kCurrentWindowId,
++                                         extractor.populate_tabs(), extractor.type_filters());
++  if (!pilot_windows.empty()) {
++    return RespondNow(WithArguments(std::move(pilot_windows.front())));
++  }
+   BrowserWindowInterface* last_focused_browser = nullptr;
+   ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
+       [&](BrowserWindowInterface* browser) {
+@@ -968,7 +985,8 @@
+ 
+   tabs_internal::ApiParameterExtractor<windows::GetAll::Params> extractor(
+       params);
+-  base::ListValue window_list;
++  auto window_list = pilot::WindowList(this, extension_misc::kUnknownWindowId,
++                                       extractor.populate_tabs(), extractor.type_filters());
+   WindowController::PopulateTabBehavior populate_tab_behavior =
+       extractor.populate_tabs() ? WindowController::kPopulateTabs
+                                 : WindowController::kDontPopulateTabs;
+@@ -1982,6 +2000,7 @@
+                         .ToValue());
+     }
+   }
++  pilot::AppendTabs(this, query_info_, url_patterns, result);
+   return result;
+ }
+ 

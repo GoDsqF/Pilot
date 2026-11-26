@@ -1,0 +1,14 @@
+--- a/libcef/browser/chrome/extensions/chrome_extension_util.cc
++++ b/libcef/browser/chrome/extensions/chrome_extension_util.cc
+@@ -71,4 +71,11 @@ bool IsAlloyContents(content::WebContents* contents, bool primary_only) {
+   return false;
+ }
+ 
++// Keep CEF-specific headers and types out of Chromium's extensions target.
++content::WebContents* GetPilotAlloyContents(int browser_id) {
++  auto browser = CefBrowserHostBase::GetBrowserForBrowserId(browser_id);
++  return browser && browser->IsAlloyStyle() ? browser->GetWebContents()
++                                           : nullptr;
++}
++
+ }  // namespace cef

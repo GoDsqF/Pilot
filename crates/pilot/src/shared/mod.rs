@@ -13,6 +13,8 @@ pub mod default_browser;
 pub mod dnd;
 pub mod downloads;
 pub mod engine;
+#[cfg(target_os = "windows")]
+mod extension_popup;
 pub mod favicons;
 pub mod gfx;
 pub mod gpu;

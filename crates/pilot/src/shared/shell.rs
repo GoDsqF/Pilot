@@ -46,6 +46,55 @@ const WHEEL_NOTCH: f32 = 120.0;
 const VERIFIED_FOR: Duration = Duration::from_secs(60);
 /// Отправленный вход ждёт признака успеха не дольше.
 const PASSWORD_TRY_MEMORY: Duration = Duration::from_secs(60);
+
+/// Only a real Chrome Web Store detail page can offer installation in browser chrome.
+#[cfg(target_os = "windows")]
+fn web_store_item(browser: &cef::Browser) -> Option<String> {
+    use cef::ImplFrame as _;
+    let address = CefString::from(&browser.main_frame()?.url()).to_string();
+    web_store_item_id(&address)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn web_store_item_id(address: &str) -> Option<String> {
+    let url = url::Url::parse(address).ok()?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("chromewebstore.google.com")
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let parts: Vec<_> = url.path_segments()?.collect();
+    let id = match parts.as_slice() {
+        ["detail", id] => id,
+        ["detail", name, id] if !name.is_empty() => id,
+        _ => return None,
+    };
+    (id.len() == 32 && id.bytes().all(|ch| (b'a'..=b'p').contains(&ch))).then(|| id.to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn extension_install_accepts_only_web_store_details() {
+    let id = "abcdefghijklmnopabcdefghijklmnop";
+    let origin = "https://chromewebstore.google.com";
+    for address in [format!("{origin}/detail/{id}"), format!("{origin}/detail/name/{id}?hl=ru")] {
+        assert_eq!(web_store_item_id(&address).as_deref(), Some(id));
+    }
+    for address in [
+        format!("http://chromewebstore.google.com/detail/{id}"),
+        format!("{origin}.example.com/detail/{id}"),
+        format!("{origin}:8080/detail/{id}"),
+        format!("https://user@chromewebstore.google.com/detail/{id}"),
+        format!("{origin}/search/{id}"),
+        format!("{origin}/detail/name/{id}/other"),
+        format!("{origin}/detail/name/{}", "z".repeat(32)),
+    ] {
+        assert_eq!(web_store_item_id(&address), None, "{address}");
+    }
+}
 /// Имя с шага без пароля годится для шага с паролем столько.
 const USERNAME_STEP_MEMORY: Duration = Duration::from_secs(600);
 
@@ -554,19 +603,17 @@ struct Tooltip {
     since: Instant,
 }
 
-pub struct Shell {
-    /// Видеокарта до создания окна.
-    pending_gpu: Option<Gpu>,
-    /// `PILOT_GPU_LOSS_AFTER=<мс>`: проверка восстановления — устройство уничтожается само.
-    gpu_loss_at: Option<Instant>,
-    keyboard: Arc<Keyboard>,
+struct BrowserWindow {
+    serial: u64,
+    #[cfg(target_os = "windows")]
+    extension_popup: Option<super::extension_popup::Popup>,
+    private_downloads: downloads::List,
     pointer: PagePointer,
-    /// Курсор, который просила страница каждой вкладки: показываем тот, что у вкладки под мышью.
-    cursors: HashMap<TabId, egui::CursorIcon>,
     /// Страница активной вкладки (в разделении — её панель) в точках egui на последнем кадре.
     page_area: egui::Rect,
     /// Страницы в окне на последнем кадре: панели разделения или одна активная вкладка.
     panes: Vec<(TabId, egui::Rect)>,
+    active: Option<TabId>,
     /// Разделение в окне, о котором уже написано в журнал.
     split_logged: Vec<TabId>,
     /// Под какой размер Chromium раскладывает страницы — вся их область (в переходе Ctrl+S —
@@ -579,22 +626,112 @@ pub struct Shell {
     move_hold: Option<egui::Rect>,
     zoom: Option<Zoom>,
     resize: Option<Resize>,
-    /// Где видео на страницах вкладок (`video`), последний замер.
-    videos: HashMap<TabId, VideoRect>,
     /// Видео, развёрнутое во весь экран: туда оно и вернётся.
     fullscreen_video: Option<VideoRect>,
     /// Кнопка закрытия окна: закрываем из `about_to_wait`, там есть цикл событий.
     close_requested: bool,
-    engine: Arc<Engine>,
-    proxy: EventLoopProxy<AppEvent>,
     /// Перетаскивание: цель OLE окна и запуск своего. Поле до `gfx`: снимаем до закрытия окна.
     dnd: Option<Rc<Dnd>>,
     gfx: Option<Gfx>,
     sidebar: Sidebar,
+    title: String,
+    /// Защита страницы активной вкладки (`site::info`) и для какой вкладки, адреса и загрузки:
+    /// спрашиваем CEF, только когда что-то из них сменилось.
+    site_info: Option<((TabId, String, bool), site::Info)>,
+    /// Проверка Windows пройдена: до этого времени показ и копирование без нового вопроса.
+    verified_until: Option<Instant>,
+    /// Что сделать, когда проверка пройдёт; `Some` — окно проверки открыто.
+    after_verify: Option<Guarded>,
+    /// Пароли, показанные в панели.
+    revealed: HashSet<passwords::Key>,
+    focus_in_shell: bool,
+    /// Вкладка, где идёт поиск по странице, и её адрес тогда (сменился — счёт устарел).
+    find_tab: Option<(TabId, String)>,
+    /// Когда отдан последний запрос поиска и пришёл ли первый ответ: в журнал — за сколько
+    /// Chromium показал первое совпадение и досчитал остальные.
+    find_at: Option<(Instant, Option<Duration>)>,
+    tooltip: Option<Tooltip>,
+    /// Вкладка, развёрнутая на весь экран (видео): окно без рамки, без сайдбара.
+    fullscreen: Option<TabId>,
+    /// Окно во весь экран: где оно было в рамке (клиентская область, экран, физические пиксели)
+    /// и скруглены ли углы (не развёрнуто). При выходе окно остаётся во весь экран, пока идёт
+    /// переход, и только потом встаёт сюда: иначе переход обрезан маленьким окном.
+    restore: Option<(egui::Rect, bool)>,
+    /// Идёт набор через IME: положение каретки в набираемом тексте, UTF-16.
+    composition: Option<usize>,
+    /// Монитор окна: при переезде на другой меняется частота кадров страниц.
+    monitor: Option<MonitorHandle>,
+    next_repaint: Option<Instant>,
+    /// Начало прошлой перерисовки окна: перерисовки по просьбе egui — не чаще кадра монитора.
+    last_redraw: Instant,
+}
+
+impl BrowserWindow {
+    fn new(serial: u64, dev: bool) -> Self {
+        Self {
+            serial,
+            private_downloads: downloads::List::default(),
+            pointer: PagePointer::default(),
+            page_area: egui::Rect::NOTHING,
+            panes: Vec::new(),
+            active: None,
+            split_logged: Vec::new(),
+            layout_area: egui::Rect::NOTHING,
+            morph: None,
+            sidebar_drag: false,
+            move_hold: None,
+            zoom: None,
+            resize: None,
+            fullscreen_video: None,
+            close_requested: false,
+            #[cfg(target_os = "windows")]
+            extension_popup: None,
+            gfx: None,
+            sidebar: Sidebar::with_dev(dev),
+            title: String::new(),
+            site_info: None,
+            verified_until: None,
+            after_verify: None,
+            revealed: HashSet::new(),
+            focus_in_shell: false,
+            find_tab: None,
+            find_at: None,
+            tooltip: None,
+            fullscreen: None,
+            restore: None,
+            composition: None,
+            monitor: None,
+            dnd: None,
+            next_repaint: None,
+            last_redraw: Instant::now(),
+        }
+    }
+
+    fn id(&self) -> Option<WindowId> {
+        self.gfx.as_ref().map(|gfx| gfx.window().id())
+    }
+}
+
+pub struct Shell {
+    window: BrowserWindow,
+    windows: HashMap<WindowId, BrowserWindow>,
+    next_window: u64,
+    focused: Option<WindowId>,
+    dev: bool,
+    /// Видеокарта до создания окна.
+    pending_gpu: Option<Gpu>,
+    /// `PILOT_GPU_LOSS_AFTER=<мс>`: проверка восстановления — устройство уничтожается само.
+    gpu_loss_at: Option<Instant>,
+    keyboard: Arc<Keyboard>,
+    /// Курсор, который просила страница каждой вкладки: показываем тот, что у вкладки под мышью.
+    cursors: HashMap<TabId, egui::CursorIcon>,
+    /// Где видео на страницах вкладок (`video`), последний замер.
+    videos: HashMap<TabId, VideoRect>,
+    engine: Arc<Engine>,
+    proxy: EventLoopProxy<AppEvent>,
     context_ready: bool,
     started: bool,
     placed: HashMap<TabId, Placement>,
-    title: String,
     session: Store,
     favicons: Favicons,
     history: History,
@@ -615,10 +752,7 @@ pub struct Shell {
     /// Решения «только сейчас» (`permissions::set_session`): сайт → вкладки и их сайт, где
     /// решили (вопрос мог прийти из фрейма чужого сайта). Живёт, пока одна из них на том сайте
     /// или сайт открыт в любой вкладке.
-    once_sites: HashMap<String, Vec<(TabId, String)>>,
-    /// Защита страницы активной вкладки (`site::info`) и для какой вкладки, адреса и загрузки:
-    /// спрашиваем CEF, только когда что-то из них сменилось.
-    site_info: Option<((TabId, String, bool), site::Info)>,
+    once_sites: HashMap<(Option<u64>, String), Vec<(TabId, String)>>,
     passwords: passwords::Vault,
     /// Отправленный вход вкладки: ждёт признака успеха (переход, поле пароля исчезло).
     password_tries: HashMap<TabId, PasswordTry>,
@@ -627,12 +761,6 @@ pub struct Shell {
     /// «Сохранить пароль?» по вкладкам; показывается у активной, если нет вопроса о разрешении.
     save_offers: Vec<SaveOffer>,
     next_offer: u64,
-    /// Проверка Windows пройдена: до этого времени показ и копирование без нового вопроса.
-    verified_until: Option<Instant>,
-    /// Что сделать, когда проверка пройдёт; `Some` — окно проверки открыто.
-    after_verify: Option<Guarded>,
-    /// Пароли, показанные в панели.
-    revealed: HashSet<passwords::Key>,
     tidy_at: Instant,
     /// Вкладки со звуком и с камерой/микрофоном: их не убираем.
     hearing: HashMap<TabId, video::Hearing>,
@@ -647,27 +775,7 @@ pub struct Shell {
     save_at: Option<Instant>,
     /// `PILOT_FRAME_LOG=<файл>`: время, положение страницы и работа каждого кадра.
     frame_log: Option<std::fs::File>,
-    focus_in_shell: bool,
-    /// Вкладка, где идёт поиск по странице, и её адрес тогда (сменился — счёт устарел).
-    find_tab: Option<(TabId, String)>,
-    /// Когда отдан последний запрос поиска и пришёл ли первый ответ: в журнал — за сколько
-    /// Chromium показал первое совпадение и досчитал остальные.
-    find_at: Option<(Instant, Option<Duration>)>,
-    tooltip: Option<Tooltip>,
-    /// Вкладка, развёрнутая на весь экран (видео): окно без рамки, без сайдбара.
-    fullscreen: Option<TabId>,
-    /// Окно во весь экран: где оно было в рамке (клиентская область, экран, физические пиксели)
-    /// и скруглены ли углы (не развёрнуто). При выходе окно остаётся во весь экран, пока идёт
-    /// переход, и только потом встаёт сюда: иначе переход обрезан маленьким окном.
-    restore: Option<(egui::Rect, bool)>,
-    /// Идёт набор через IME: положение каретки в набираемом тексте, UTF-16.
-    composition: Option<usize>,
-    /// Монитор окна: при переезде на другой меняется частота кадров страниц.
-    monitor: Option<MonitorHandle>,
     next_pump: Instant,
-    next_repaint: Option<Instant>,
-    /// Начало прошлой перерисовки окна: перерисовки по просьбе egui — не чаще кадра монитора.
-    last_redraw: Instant,
 }
 
 impl Shell {
@@ -690,31 +798,21 @@ impl Shell {
             .and_then(|ms| ms.parse().ok())
             .map(|ms| Instant::now() + Duration::from_millis(ms));
         Self {
+            window: BrowserWindow::new(0, dev),
+            windows: HashMap::new(),
+            next_window: 1,
+            focused: None,
+            dev,
             pending_gpu: Some(gpu),
             gpu_loss_at,
             keyboard,
-            pointer: PagePointer::default(),
             cursors: HashMap::new(),
-            page_area: egui::Rect::NOTHING,
-            panes: Vec::new(),
-            split_logged: Vec::new(),
-            layout_area: egui::Rect::NOTHING,
-            morph: None,
-            sidebar_drag: false,
-            move_hold: None,
-            zoom: None,
-            resize: None,
             videos: HashMap::new(),
-            fullscreen_video: None,
-            close_requested: false,
             engine,
             proxy,
-            gfx: None,
-            sidebar: Sidebar::with_dev(dev),
             context_ready: false,
             started: false,
             placed: HashMap::new(),
-            title: String::new(),
             session,
             favicons,
             history,
@@ -728,15 +826,11 @@ impl Shell {
             prefs_pending: true,
             asks: Vec::new(),
             once_sites: HashMap::new(),
-            site_info: None,
             passwords,
             password_tries: HashMap::new(),
             password_users: HashMap::new(),
             save_offers: Vec::new(),
             next_offer: 1,
-            verified_until: None,
-            after_verify: None,
-            revealed: HashSet::new(),
             downloads: downloads::List::default(),
             downloads_store,
             tidy_at: Instant::now() + tidy::tick(),
@@ -747,18 +841,52 @@ impl Shell {
             dev_tools_pending: HashMap::new(),
             save_at: None,
             frame_log: std::env::var_os("PILOT_FRAME_LOG").and_then(|path| std::fs::File::create(path).ok()),
-            focus_in_shell: false,
-            find_tab: None,
-            find_at: None,
-            tooltip: None,
-            fullscreen: None,
-            restore: None,
-            composition: None,
-            monitor: None,
-            dnd: None,
             next_pump: Instant::now(),
-            next_repaint: None,
-            last_redraw: Instant::now(),
+        }
+    }
+
+    fn use_window(&mut self, id: WindowId) -> bool {
+        if self.window.id() == Some(id) { return true; }
+        let Some(mut next) = self.windows.remove(&id) else { return false; };
+        std::mem::swap(&mut next, &mut self.window);
+        self.windows.insert(next.id().expect("registered window"), next);
+        self.engine.use_window(self.window.serial);
+        true
+    }
+
+    fn restore_focus(&mut self) {
+        if let Some(id) = self.focused { self.use_window(id); }
+        if let Some(gfx) = &self.window.gfx { self.keyboard.set_window(gfx.window()); }
+        self.keyboard.set_page_focused(!self.window.focus_in_shell && self.engine.active().is_some());
+        self.keyboard.set_fullscreen(self.window.fullscreen.is_some());
+    }
+
+    fn use_owner(&mut self, owner: u64) -> bool {
+        if self.window.serial == owner { return true; }
+        let id = self.windows.iter().find_map(|(&id, window)| (window.serial == owner).then_some(id));
+        id.is_some_and(|id| self.use_window(id))
+    }
+
+    fn refresh_all_tabs(&mut self) {
+        let current = self.window.id();
+        let others: Vec<_> = self.windows.keys().copied().collect();
+        self.refresh_tabs();
+        for id in others {
+            if self.use_window(id) { self.refresh_tabs(); }
+        }
+        if let Some(id) = current { self.use_window(id); }
+    }
+
+    fn publish_extension_window(&self) {
+        if let Some(api) = platform::ExtensionWindows::get() {
+            api.publish(self.window.serial, self.window.id() == self.focused, self.engine.is_private(), self.engine.extension_tabs().into_iter());
+        }
+    }
+
+    fn request_all_windows(&self) {
+        self.request_redraw();
+        for window in self.windows.values() {
+            if let Some(gfx) = &window.gfx { gfx.window().request_redraw(); }
         }
     }
 
@@ -768,18 +896,18 @@ impl Shell {
     }
 
     fn request_redraw(&self) {
-        if let Some(gfx) = &self.gfx {
+        if let Some(gfx) = &self.window.gfx {
             gfx.window().request_redraw();
         }
     }
 
     /// Клавиатура уходит интерфейсу.
     fn focus_shell(&mut self) {
-        self.focus_in_shell = true;
+        self.window.focus_in_shell = true;
         self.keyboard.set_page_focused(false);
         if let Some(host) = self.engine.active_browser().and_then(|browser| browser.host()) {
             // Недонабранное через IME остаётся в поле, как при уходе из поля в Chrome.
-            if self.composition.take().is_some() {
+            if self.window.composition.take().is_some() {
                 host.ime_finish_composing_text(0);
             }
             host.set_focus(0);
@@ -789,9 +917,9 @@ impl Shell {
     fn focus_address(&mut self, new_tab: bool) {
         self.focus_shell();
         if new_tab {
-            self.sidebar.start_new_tab();
+            self.window.sidebar.start_new_tab();
         } else {
-            self.sidebar.focus_address();
+            self.window.sidebar.focus_address();
         }
         self.request_redraw();
     }
@@ -801,45 +929,47 @@ impl Shell {
         if self.engine.active().is_none() {
             return;
         }
-        self.sidebar.release_focus();
-        self.focus_in_shell = false;
-        self.keyboard.set_page_focused(true);
-        self.engine.focus_pane();
+        self.window.sidebar.release_focus();
+        self.window.focus_in_shell = false;
+        if self.window.id() == self.focused {
+            self.keyboard.set_page_focused(true);
+            self.engine.focus_pane();
+        }
         // Включить IME для страницы может только кадр egui.
         self.request_redraw();
     }
 
     fn set_tooltip(&mut self, tab: TabId, text: String) {
         if text.trim().is_empty() {
-            self.tooltip = None;
-        } else if self.tooltip.as_ref().is_none_or(|tooltip| tooltip.tab != tab || tooltip.text != text) {
-            self.tooltip = Some(Tooltip { tab, text, since: Instant::now() });
+            self.window.tooltip = None;
+        } else if self.window.tooltip.as_ref().is_none_or(|tooltip| tooltip.tab != tab || tooltip.text != text) {
+            self.window.tooltip = Some(Tooltip { tab, text, since: Instant::now() });
         }
         self.request_redraw();
     }
 
     fn enter_fullscreen(&mut self, tab: TabId) {
-        let Some(gfx) = &self.gfx else {
+        let Some(gfx) = &self.window.gfx else {
             return;
         };
         let window = client_rect(gfx.window());
         // Повторный вход посреди выхода: окно ещё во весь экран, а место в рамке прежнее.
         let rounded = !gfx.window().is_maximized();
-        let (restore, _) = *self.restore.get_or_insert((window, rounded));
+        let (restore, _) = *self.window.restore.get_or_insert((window, rounded));
         let scale = gfx.ctx().pixels_per_point();
         let page = egui::Rect::from_min_max(
-            window.min + self.page_area.min.to_vec2() * scale,
-            window.min + self.page_area.max.to_vec2() * scale,
+            window.min + self.window.page_area.min.to_vec2() * scale,
+            window.min + self.window.page_area.max.to_vec2() * scale,
         );
         let before = self.engine.osr().and_then(|osr| osr.frame(tab));
         // Замер годен, если раскладка с тех пор не менялась.
-        let page_aspect = self.page_area.width() / self.page_area.height().max(1.0);
-        self.fullscreen_video =
+        let page_aspect = self.window.page_area.width() / self.window.page_area.height().max(1.0);
+        self.window.fullscreen_video =
             self.videos.get(&tab).copied().filter(|video| (video.viewport / page_aspect - 1.0).abs() < 0.02);
-        self.zoom = before.map(|before| Zoom::new(tab, true, page, Some(restore), before, self.fullscreen_video));
-        self.fullscreen = Some(tab);
-        self.morph = None;
-        self.sidebar.set_fullscreen(true);
+        self.window.zoom = before.map(|before| Zoom::new(tab, true, page, Some(restore), before, self.window.fullscreen_video));
+        self.window.fullscreen = Some(tab);
+        self.window.morph = None;
+        self.window.sidebar.set_fullscreen(true);
         self.keyboard.set_fullscreen(true);
         if gfx.window().fullscreen().is_none() {
             self.swap_window(|window| window.set_fullscreen(Some(Fullscreen::Borderless(None))));
@@ -848,20 +978,20 @@ impl Shell {
 
     /// Развернуть или восстановить окно — с переходом. Посреди перехода — обратно оттуда, где рамка.
     fn toggle_maximize(&mut self) {
-        let Some(gfx) = &self.gfx else {
+        let Some(gfx) = &self.window.gfx else {
             return;
         };
-        if self.fullscreen.is_some() || self.zoom.is_some() {
+        if self.window.fullscreen.is_some() || self.window.zoom.is_some() {
             return;
         }
         let window = gfx.window();
         let now = Instant::now();
-        let slow_motion = self.sidebar.tuning().slow_motion;
-        let from = match &self.resize {
+        let slow_motion = self.window.sidebar.tuning().slow_motion;
+        let from = match &self.window.resize {
             Some(resize) => resize.rect_at(resize.progress(now, slow_motion)),
             None => client_rect(window),
         };
-        let maximize = self.resize.as_ref().map_or(!window.is_maximized(), |resize| !resize.maximize);
+        let maximize = self.window.resize.as_ref().map_or(!window.is_maximized(), |resize| !resize.maximize);
         let grow = maximize && !window.is_maximized();
         let rect = |[x, y, w, h]: [i32; 4]| {
             egui::Rect::from_min_size(egui::pos2(x as f32, y as f32), egui::vec2(w as f32, h as f32))
@@ -881,14 +1011,14 @@ impl Shell {
             client_rect(window)
         };
         // В разделении снимков нет: живые кадры панелей растянуты по рамке на ходу.
-        if self.morph.is_none() && !self.split() {
+        if self.window.morph.is_none() && !self.split() {
             let frame = self.engine.osr().zip(self.engine.active()).and_then(|(osr, tab)| osr.frame(tab));
-            self.morph = frame.map(Morph::new);
+            self.window.morph = frame.map(Morph::new);
         }
         let tab = self.engine.active();
         let ask = tab.and_then(|tab| Some((tab, video::layout_request(tab, false)?)));
-        let hold = self.layout_area;
-        if let Some(morph) = &mut self.morph {
+        let hold = self.window.layout_area;
+        if let Some(morph) = &mut self.window.morph {
             morph.by_width = true;
             // Сначала — где блоки сейчас, потом Chromium перестраивает страницу.
             if let (Some((tab, request)), None) = (&ask, &morph.flip) {
@@ -896,11 +1026,11 @@ impl Shell {
                 self.send_dev_tools(*tab, request);
             }
         }
-        self.resize = Some(Resize { from, to, maximize, start: now });
+        self.window.resize = Some(Resize { from, to, maximize, start: now });
         if grow {
             // Первый кадр — рамка на прежнем месте: на экране ничего не сдвинулось.
             self.swap_window(|window| window.set_maximized(true));
-            if let (Some(gfx), Some(resize)) = (&self.gfx, &mut self.resize) {
+            if let (Some(gfx), Some(resize)) = (&self.window.gfx, &mut self.window.resize) {
                 resize.to = client_rect(gfx.window());
             }
         } else {
@@ -919,13 +1049,13 @@ impl Shell {
     /// после перестройки.
     fn ask_layout(&mut self) {
         let now = Instant::now();
-        let Some(morph) = &mut self.morph else {
+        let Some(morph) = &mut self.window.morph else {
             return;
         };
         let Some(flip) = morph.flip.as_mut().filter(|flip| flip.before.is_some() && morph.after.is_some()) else {
             return;
         };
-        if flip.next_ask.is_some_and(|at| at > now) || flip.done(now, self.sidebar.tuning().slow_motion) {
+        if flip.next_ask.is_some_and(|at| at > now) || flip.done(now, self.window.sidebar.tuning().slow_motion) {
             return;
         }
         flip.next_ask = Some(now + FLIP_ASK_EVERY);
@@ -938,7 +1068,7 @@ impl Shell {
     /// Окно сменило размер само (полноэкранный режим): кадр нового размера — сразу, не дожидаясь
     /// `Resized`. Иначе система покажет старый кадр в окне нового размера, со сдвигом.
     fn window_resized(&mut self) {
-        let Some(gfx) = &mut self.gfx else {
+        let Some(gfx) = &mut self.window.gfx else {
             return;
         };
         let size = gfx.window().inner_size();
@@ -950,7 +1080,7 @@ impl Shell {
     /// под ней — новый размер и кадр под него. На экране всё время одна и та же картинка.
     fn swap_window(&mut self, change: impl FnOnce(&Window)) {
         self.note("swap_window");
-        let Some(gfx) = &mut self.gfx else {
+        let Some(gfx) = &mut self.window.gfx else {
             return;
         };
         let window = gfx.window_arc();
@@ -964,7 +1094,7 @@ impl Shell {
         self.window_resized();
         if covered {
             settle();
-            if let Some(gfx) = &self.gfx {
+            if let Some(gfx) = &self.window.gfx {
                 gfx.uncover();
             }
         }
@@ -973,7 +1103,7 @@ impl Shell {
     /// Окно обратно в рамку: после перехода выхода или сразу.
     fn restore_window(&mut self) {
         self.note("restore_window");
-        if self.restore.take().is_some() {
+        if self.window.restore.take().is_some() {
             self.swap_window(|window| window.set_fullscreen(None));
         }
     }
@@ -983,21 +1113,21 @@ impl Shell {
     /// страница).
     fn leave_fullscreen(&mut self, animate: bool) {
         self.note("leave_fullscreen");
-        let Some(gfx) = &self.gfx else {
+        let Some(gfx) = &self.window.gfx else {
             return;
         };
         let from = client_rect(gfx.window());
-        let before = self.fullscreen.zip(self.engine.osr()).and_then(|(tab, osr)| Some((tab, osr.frame(tab)?)));
-        let video = self.fullscreen_video.take();
-        let window = self.restore.map(|(rect, _)| rect);
-        self.morph = None;
-        self.zoom = before
+        let before = self.window.fullscreen.zip(self.engine.osr()).and_then(|(tab, osr)| Some((tab, osr.frame(tab)?)));
+        let video = self.window.fullscreen_video.take();
+        let window = self.window.restore.map(|(rect, _)| rect);
+        self.window.morph = None;
+        self.window.zoom = before
             .filter(|_| animate && window.is_some())
             .map(|(tab, before)| Zoom::new(tab, false, from, window, before, video));
-        self.fullscreen = None;
-        self.sidebar.set_fullscreen(false);
+        self.window.fullscreen = None;
+        self.window.sidebar.set_fullscreen(false);
         self.keyboard.set_fullscreen(false);
-        if self.zoom.is_some() {
+        if self.window.zoom.is_some() {
             self.request_redraw();
         } else {
             self.restore_window();
@@ -1006,7 +1136,7 @@ impl Shell {
 
     /// Esc, Ctrl+L, смена вкладки: страницу просим выйти из полноэкранного режима, окно — сразу.
     fn exit_fullscreen(&mut self, animate: bool) {
-        let Some(tab) = self.fullscreen else {
+        let Some(tab) = self.window.fullscreen else {
             return;
         };
         let browser = self.engine.browsers().into_iter().find(|(id, _)| *id == tab);
@@ -1018,22 +1148,16 @@ impl Shell {
 
     /// Окно переехало на другой монитор: страницы рисуют с его частотой.
     fn refresh_monitor(&mut self) {
-        let (Some(gfx), Some(osr)) = (&self.gfx, self.engine.osr()) else {
+        let (Some(gfx), Some(osr)) = (&self.window.gfx, self.engine.osr()) else {
             return;
         };
         let monitor = gfx.window().current_monitor();
-        if monitor == self.monitor {
+        if monitor == self.window.monitor {
             return;
         }
-        let frame_rate = monitor_frame_rate(monitor.as_ref());
-        self.monitor = monitor;
-        if osr.set_frame_rate(frame_rate) {
-            for (_, browser) in self.engine.browsers() {
-                if let Some(host) = browser.host() {
-                    host.set_windowless_frame_rate(frame_rate);
-                }
-            }
-        }
+        self.window.monitor = monitor;
+        osr.set_frame_rate(monitor_frame_rate(self.window.monitor.as_ref()));
+        self.place_pages();
     }
 
     /// Страница начала перетаскивание (текст, ссылка, картинка, HTML5 DnD): системный цикл OLE.
@@ -1045,8 +1169,8 @@ impl Shell {
         let Some(host) = browser.and_then(|(_, browser)| browser.host()) else {
             return;
         };
-        self.tooltip = None;
-        let (operation, (x, y)) = match self.dnd.clone() {
+        self.window.tooltip = None;
+        let (operation, (x, y)) = match self.window.dnd.clone() {
             Some(dnd) => {
                 let this: *mut Shell = self;
                 // Цикл winit стоит, пока идёт перетаскивание: насос CEF и кадры — по таймеру.
@@ -1059,8 +1183,8 @@ impl Shell {
             None => (Default::default(), (0, 0)),
         };
         // Кнопку отпустили внутри цикла OLE: winit этого не видел.
-        self.pointer.buttons = 0;
-        self.pointer.captured = None;
+        self.window.pointer.buttons = 0;
+        self.window.pointer.captured = None;
         host.drag_source_ended_at(x, y, operation);
         host.drag_source_system_drag_ended();
     }
@@ -1081,16 +1205,16 @@ impl Shell {
                 let text = CefString::from(text.as_str());
                 let selection = Range { from: caret, to: caret };
                 host.ime_set_composition(Some(&text), Some(&[underline]), Some(&NO_RANGE), Some(&selection));
-                self.composition = Some(caret as usize);
+                self.window.composition = Some(caret as usize);
             }
             // Пустой набор: отмена (Esc) или перед `Commit` — тогда текст вставит он.
             Ime::Preedit(..) | Ime::Disabled => {
-                if self.composition.take().is_some() {
+                if self.window.composition.take().is_some() {
                     host.ime_cancel_composition();
                 }
             }
             Ime::Commit(text) => {
-                self.composition = None;
+                self.window.composition = None;
                 host.ime_commit_text(Some(&CefString::from(text.as_str())), Some(&NO_RANGE), 0);
             }
             Ime::Enabled => {}
@@ -1099,21 +1223,21 @@ impl Shell {
 
     /// Куда IME ставит окно вариантов: каретка набираемого текста, иначе конец прошлого набора.
     fn page_ime_area(&self) -> Option<egui::Rect> {
-        if !self.keyboard.is_page_focused() || self.sidebar.is_editing() {
+        if !self.keyboard.is_page_focused() || self.window.sidebar.is_editing() {
             return None;
         }
         let osr = self.engine.osr()?;
         let caret = self
             .engine
             .active()
-            .and_then(|tab| osr.composition_caret(tab, self.composition.unwrap_or(usize::MAX)));
-        let origin = self.page_area.min.to_vec2();
+            .and_then(|tab| osr.composition_caret(tab, self.window.composition.unwrap_or(usize::MAX)));
+        let origin = self.window.page_area.min.to_vec2();
         Some(match caret {
             Some(rect) => egui::Rect::from_min_size(
                 egui::pos2(rect.x as f32, rect.y as f32) + origin,
                 egui::vec2(rect.width.max(1) as f32, rect.height as f32),
             ),
-            None => egui::Rect::from_min_size(self.page_area.min, egui::vec2(1.0, 16.0)),
+            None => egui::Rect::from_min_size(self.window.page_area.min, egui::vec2(1.0, 16.0)),
         })
     }
 
@@ -1125,7 +1249,7 @@ impl Shell {
     }
 
     fn wake(&self, id: TabId) {
-        if let Some(gfx) = &self.gfx {
+        if let Some(gfx) = &self.window.gfx {
             self.engine.wake(id, platform::parent_handle(gfx.window()));
         }
     }
@@ -1167,9 +1291,9 @@ impl Shell {
         }
         // Первая проверка вскоре после старта: вкладки могли устареть ещё в прошлый раз.
         self.tidy_at = Instant::now() + tidy::FIRST_TICK;
-        self.sidebar.set_collapsed(session.sidebar_collapsed);
+        self.window.sidebar.set_collapsed(session.sidebar_collapsed);
         if let Some(width) = session.sidebar_width {
-            self.sidebar.set_width(width);
+            self.window.sidebar.set_width(width);
         }
         self.engine.restore(session, |url| resolve_input(url).as_deref() == Some(url));
         self.load_favicons();
@@ -1183,11 +1307,11 @@ impl Shell {
     /// Значки восстановленных вкладок с диска: видно, какая где, до загрузки страниц.
     fn load_favicons(&mut self) {
         let tabs = self.engine.view().tabs;
-        if let Some(gfx) = &self.gfx {
+        if let Some(gfx) = &self.window.gfx {
             for tab in &tabs {
                 let image = self.favicons.load(&tab.page.url).and_then(|png| engine::decode_favicon(&png));
                 if image.is_some() {
-                    self.sidebar.set_icon(gfx.ctx(), tab.id, image);
+                    self.window.sidebar.set_icon(gfx.ctx(), tab.id, image);
                 }
             }
         }
@@ -1200,8 +1324,8 @@ impl Shell {
         if !self.engine.is_exiting() {
             // Сессия — удобство: ошибка записи не должна ронять браузер.
             let mut session = self.engine.session();
-            session.sidebar_collapsed = self.sidebar.is_collapsed();
-            session.sidebar_width = Some(self.sidebar.width()).filter(|width| *width != SIDEBAR_WIDTH);
+            session.sidebar_collapsed = self.window.sidebar.is_collapsed();
+            session.sidebar_width = Some(self.window.sidebar.width()).filter(|width| *width != SIDEBAR_WIDTH);
             session.clock = self.clock.now();
             session.sites = self.sites.clone();
             let _ = self.session.save(&session);
@@ -1212,9 +1336,9 @@ impl Shell {
     }
 
     fn copy(&mut self, text: String, note: &str) {
-        if let Some(gfx) = &self.gfx {
+        if let Some(gfx) = &self.window.gfx {
             gfx.ctx().copy_text(text);
-            self.sidebar.toast(note);
+            self.window.sidebar.toast(note);
             gfx.window().request_redraw();
         }
     }
@@ -1305,6 +1429,7 @@ impl Shell {
             return;
         };
         let ask = self.asks.remove(index);
+        let scope = self.engine.private_owner(ask.tab);
         let allow = match answer {
             Answer::Allow | Answer::Once => Some(true),
             Answer::Block => Some(false),
@@ -1313,11 +1438,11 @@ impl Shell {
         self.engine.answer(id, allow);
         if let Some(allow) = allow {
             // Ответ в инкогнито — на сеанс: на диск не запоминаем.
-            if answer == Answer::Once || self.engine.is_private_tab(ask.tab) {
+            if answer == Answer::Once || scope.is_some() {
                 let kinds: Vec<_> = ask.kinds.iter().copied().filter(|kind| kind.once || !allow).collect();
-                permissions::set_session(&ask.origin, &kinds, Some(allow));
+                permissions::set_session(scope, &ask.origin, &kinds, Some(allow));
                 let top = self.tab_url(ask.tab).and_then(|url| passwords::origin(&url)).unwrap_or_default();
-                self.once_sites.entry(ask.origin.clone()).or_default().push((ask.tab, top));
+                self.once_sites.entry((scope, ask.origin.clone())).or_default().push((ask.tab, top));
             } else {
                 permissions::remember(&mut self.settings.site_permissions, &ask.origin, &ask.kinds, allow);
                 permissions::configure(&self.settings.site_permissions);
@@ -1325,10 +1450,11 @@ impl Shell {
             }
             let (settled, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.asks)
                 .into_iter()
-                .partition(|other| other.origin == ask.origin && permissions::decided(&other.origin, &other.kinds).is_some());
+                .partition(|other| other.origin == ask.origin && self.engine.private_owner(other.tab) == scope
+                    && permissions::decided(scope, &other.origin, &other.kinds).is_some());
             self.asks = waiting;
             for other in settled {
-                self.engine.answer(other.id, permissions::decided(&other.origin, &other.kinds));
+                self.engine.answer(other.id, permissions::decided(scope, &other.origin, &other.kinds));
             }
         }
         self.show_ask();
@@ -1341,16 +1467,16 @@ impl Shell {
         let Some(kind) = permissions::Kind::by_key(key) else {
             return;
         };
-        let private = self.engine.active().is_some_and(|tab| self.engine.is_private_tab(tab));
-        if once || private {
-            permissions::set_session(origin, &[*kind], allow);
+        let scope = self.engine.is_private().then_some(self.window.serial);
+        if once || scope.is_some() {
+            permissions::set_session(scope, origin, &[*kind], allow);
             if let Some(tab) = self.engine.active() {
-                self.once_sites.entry(origin.to_owned()).or_default().push((tab, origin.to_owned()));
+                self.once_sites.entry((scope, origin.to_owned())).or_default().push((tab, origin.to_owned()));
             }
-            self.sync_chromium(origin, kind, allow, true);
+            self.sync_chromium(scope, origin, kind, allow);
             return self.request_redraw();
         }
-        permissions::set_session(origin, &[*kind], None);
+        permissions::set_session(None, origin, &[*kind], None);
         match allow {
             Some(allow) => permissions::remember(&mut self.settings.site_permissions, origin, &[*kind], allow),
             None => {
@@ -1363,19 +1489,19 @@ impl Shell {
             }
         }
         permissions::configure(&self.settings.site_permissions);
-        self.sync_chromium(origin, kind, allow, false);
+        self.sync_chromium(None, origin, kind, allow);
         self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
         self.request_redraw();
     }
 
-    /// Решение — в хранилище Chromium: обычного профиля или всех (`everywhere`: сеанс и инкогнито).
-    fn sync_chromium(&self, origin: &str, kind: &permissions::Kind, allow: Option<bool>, everywhere: bool) {
+    /// Решение — только в соответствующее хранилище Chromium.
+    fn sync_chromium(&self, scope: Option<u64>, origin: &str, kind: &permissions::Kind, allow: Option<bool>) {
         let Some(content) = kind.content_type() else {
             return;
         };
         let mut contexts: Vec<cef::RequestContext> = Vec::new();
         for (tab, browser) in self.engine.browsers() {
-            if !everywhere && self.engine.is_private_tab(tab) {
+            if scope != self.engine.private_owner(tab) {
                 continue;
             }
             let Some(mut context) = browser.host().and_then(|host| host.request_context()) else {
@@ -1399,24 +1525,26 @@ impl Shell {
     /// Сайты, которых больше нет во вкладках: их «только сейчас» снимается (и в Chromium).
     /// Вкладка ушла с сайта, где решили, — не в счёт, даже если вернётся.
     fn expire_once_permissions(&mut self) {
-        let tops: HashMap<TabId, String> = self
-            .engine
-            .view()
-            .tabs
-            .iter()
-            .filter_map(|tab| Some((tab.id, passwords::origin(&tab.page.url)?)))
+        let tops: HashMap<_, _> = self.engine.pages().into_iter()
+            .filter_map(|(tab, url, scope)| Some((tab, (scope, passwords::origin(&url)?))))
             .collect();
         for places in self.once_sites.values_mut() {
-            places.retain(|(tab, top)| tops.get(tab) == Some(top));
+            places.retain(|(tab, top)| tops.get(tab).is_some_and(|(_, current)| current == top));
         }
         self.once_sites.retain(|_, places| !places.is_empty());
-        let once_sites = &self.once_sites;
-        let expired = permissions::expire_session(|origin| tops.values().any(|top| top == origin) || once_sites.contains_key(origin));
-        for (origin, kinds) in expired {
-            crate::log!("permissions: once-decisions of a closed site expired ({})", kinds.len());
-            for kind in kinds {
-                if permissions::decided(&origin, &[*kind]).is_none() {
-                    self.sync_chromium(&origin, kind, None, true);
+        let mut scopes: HashSet<_> = tops.values().map(|(scope, _)| *scope).collect();
+        scopes.extend([None, Some(self.window.serial)]);
+        for scope in scopes {
+            let expired = permissions::expire_session(scope, |origin| {
+                tops.values().any(|(owner, top)| *owner == scope && top == origin)
+                    || self.once_sites.contains_key(&(scope, origin.to_owned()))
+            });
+            for (origin, kinds) in expired {
+                crate::log!("permissions: once-decisions of a closed site expired ({})", kinds.len());
+                for kind in kinds {
+                    if permissions::decided(scope, &origin, &[*kind]).is_none() {
+                        self.sync_chromium(scope, &origin, kind, None);
+                    }
                 }
             }
         }
@@ -1428,11 +1556,11 @@ impl Shell {
             return ui::SiteView::default();
         };
         let key = (tab, page.url.clone(), page.loading);
-        if self.site_info.as_ref().is_none_or(|(known, _)| *known != key) {
+        if self.window.site_info.as_ref().is_none_or(|(known, _)| *known != key) {
             let info = self.engine.active_browser().map(|browser| site::info(&browser, &page.url)).unwrap_or_default();
-            self.site_info = Some((key, info));
+            self.window.site_info = Some((key, info));
         }
-        let info = self.site_info.as_ref().map(|(_, info)| info.clone()).unwrap_or_default();
+        let info = self.window.site_info.as_ref().map(|(_, info)| info.clone()).unwrap_or_default();
         let origin = passwords::origin(&page.url).unwrap_or_default();
         let permissions = if origin.is_empty() {
             Vec::new()
@@ -1440,7 +1568,7 @@ impl Shell {
             permissions::KINDS
                 .iter()
                 .filter(|kind| kind.remembered())
-                .map(|kind| (kind, permissions::state(&origin, kind)))
+                .map(|kind| (kind, permissions::state(self.engine.private_owner(tab), &origin, kind)))
                 .collect()
         };
         ui::SiteView { origin, info, permissions, private: self.engine.is_private_tab(tab) }
@@ -1448,12 +1576,12 @@ impl Shell {
 
     /// Сертификат активной страницы — в окне Windows.
     fn show_certificate(&mut self) {
-        let (Some(browser), Some(gfx)) = (self.engine.active_browser(), &self.gfx) else {
+        let (Some(browser), Some(gfx)) = (self.engine.active_browser(), &self.window.gfx) else {
             return;
         };
         let chain = site::chain(&browser);
         if chain.is_empty() {
-            return self.sidebar.toast(tr!("У этой страницы нет сертификата", "This page has no certificate"));
+            return self.window.sidebar.toast(tr!("У этой страницы нет сертификата", "This page has no certificate"));
         }
         let url = self.engine.view().active_page().map(|page| page.url.clone()).unwrap_or_default();
         let title = trf!("Сертификат {}", "Certificate for {}", permissions::display(&passwords::origin(&url).unwrap_or_default()));
@@ -1477,13 +1605,13 @@ impl Shell {
             Signal::Focus { origin: claimed, field } if claimed == origin && self.engine.active() == Some(tab) => {
                 let items = self.passwords.suggestions(&origin);
                 let menu = (!items.is_empty()).then(|| ui::FillMenu { tab, origin, field, items });
-                self.sidebar.set_fill(menu);
+                self.window.sidebar.set_fill(menu);
                 self.request_redraw();
             }
             Signal::Focus { .. } => {}
             Signal::Blur => {
-                if self.sidebar.fill_tab() == Some(tab) {
-                    self.sidebar.set_fill(None);
+                if self.window.sidebar.fill_tab() == Some(tab) {
+                    self.window.sidebar.set_fill(None);
                     self.request_redraw();
                 }
             }
@@ -1561,12 +1689,12 @@ impl Shell {
             engine::SaveAnswer::Save => {
                 self.passwords.store(&offer.origin, &offer.username, &offer.password);
                 crate::log!("passwords: {} for {}", if offer.update { "updated" } else { "saved" }, offer.origin);
-                self.sidebar.toast(if offer.update { tr!("Пароль обновлён", "Password updated") } else { tr!("Пароль сохранён", "Password saved") });
+                self.window.sidebar.toast(if offer.update { tr!("Пароль обновлён", "Password updated") } else { tr!("Пароль сохранён", "Password saved") });
                 self.refresh_passwords();
             }
             engine::SaveAnswer::Never => {
                 self.passwords.set_never(&offer.origin, true);
-                self.sidebar.toast(tr!("На этом сайте Pilot не будет предлагать сохранить пароль", "Pilot won't offer to save passwords on this site"));
+                self.window.sidebar.toast(tr!("На этом сайте Pilot не будет предлагать сохранить пароль", "Pilot won't offer to save passwords on this site"));
                 self.refresh_passwords();
             }
             engine::SaveAnswer::Dismiss => {}
@@ -1577,7 +1705,7 @@ impl Shell {
 
     /// Подставить выбранный вход: только в источник вкладки и только из его подсказок.
     fn fill_password(&mut self, tab: TabId, key: &passwords::Key) {
-        self.sidebar.set_fill(None);
+        self.window.sidebar.set_fill(None);
         let Some(origin) = self.tab_url(tab).and_then(|url| passwords::origin(&url)) else {
             return;
         };
@@ -1596,27 +1724,28 @@ impl Shell {
 
     /// Показ, копирование, экспорт — после проверки Windows (раз в `VERIFIED_FOR`).
     fn guarded(&mut self, action: Guarded) {
-        if self.verified_until.is_some_and(|until| Instant::now() < until) {
+        if self.window.verified_until.is_some_and(|until| Instant::now() < until) {
             return self.run_guarded(action);
         }
-        let asking = self.after_verify.replace(action).is_some();
-        let Some(gfx) = self.gfx.as_ref().filter(|_| !asking) else {
+        let asking = self.window.after_verify.replace(action).is_some();
+        let Some(gfx) = self.window.gfx.as_ref().filter(|_| !asking) else {
             return;
         };
-        let message = match self.after_verify {
+        let message = match self.window.after_verify {
             Some(Guarded::Export) => tr!("Pilot выгрузит сохранённые пароли в файл. Подтвердите, что это вы.", "Pilot will export saved passwords to a file. Confirm that it's you."),
             _ => tr!("Pilot покажет сохранённый пароль. Подтвердите, что это вы.", "Pilot will show a saved password. Confirm that it's you."),
         };
         let proxy = self.proxy.clone();
+        let window_id = gfx.window().id();
         platform::verify_user(gfx.window(), message, move |verified| {
-            let _ = proxy.send_event(AppEvent::Verified(verified));
+            let _ = proxy.send_event(AppEvent::Verified(window_id, verified));
         });
     }
 
     fn run_guarded(&mut self, action: Guarded) {
         match action {
             Guarded::Reveal(key) => {
-                self.revealed.insert(key);
+                self.window.revealed.insert(key);
                 self.refresh_passwords();
             }
             Guarded::Copy(key) => {
@@ -1631,7 +1760,7 @@ impl Shell {
 
     /// CSV в формате Chrome — в файл, который выберет человек.
     fn export_passwords(&mut self) {
-        let Some(gfx) = &self.gfx else {
+        let Some(gfx) = &self.window.gfx else {
             return;
         };
         let text = self.passwords.export_csv();
@@ -1674,7 +1803,7 @@ impl Shell {
                 (error, None)
             }
         };
-        self.sidebar.set_import_note(Some(note));
+        self.window.sidebar.set_import_note(Some(note));
         self.refresh_passwords();
     }
 
@@ -1686,11 +1815,11 @@ impl Shell {
             .iter()
             .map(|login| {
                 let key = passwords::Key { origin: login.origin.clone(), username: login.username.clone() };
-                let revealed = self.revealed.contains(&key).then(|| login.password.clone());
+                let revealed = self.window.revealed.contains(&key).then(|| login.password.clone());
                 ui::PasswordEntry { key, revealed }
             })
             .collect();
-        self.sidebar.set_passwords(ui::PasswordsView { entries, never: self.passwords.never().to_vec() });
+        self.window.sidebar.set_passwords(ui::PasswordsView { entries, never: self.passwords.never().to_vec() });
         self.request_redraw();
     }
 
@@ -1699,15 +1828,15 @@ impl Shell {
         let active = self.engine.active();
         let ask = self.asks.iter().find(|ask| Some(ask.tab) == active).cloned();
         let offer = if ask.is_some() { None } else { self.save_offers.iter().find(|offer| Some(offer.tab) == active) };
-        self.sidebar.set_save_offer(offer.map(|offer| ui::SaveOffer {
+        self.window.sidebar.set_save_offer(offer.map(|offer| ui::SaveOffer {
             id: offer.id,
             origin: offer.origin.clone(),
             username: offer.username.clone(),
             update: offer.update,
         }));
-        self.sidebar.set_ask(ask);
-        if self.sidebar.fill_tab().is_some_and(|tab| Some(tab) != active) {
-            self.sidebar.set_fill(None);
+        self.window.sidebar.set_ask(ask);
+        if self.window.sidebar.fill_tab().is_some_and(|tab| Some(tab) != active) {
+            self.window.sidebar.set_fill(None);
         }
         self.request_redraw();
     }
@@ -1727,9 +1856,9 @@ impl Shell {
     /// Собранные cookies — в файл, который выберет человек (`platform::save_text_file`).
     fn save_cookies(&mut self, site: Option<String>, entries: Vec<cookies::Entry>) {
         if entries.is_empty() {
-            return self.sidebar.toast(if site.is_some() { tr!("У этого сайта нет cookies", "This site has no cookies") } else { tr!("Cookies нет", "No cookies") });
+            return self.window.sidebar.toast(if site.is_some() { tr!("У этого сайта нет cookies", "This site has no cookies") } else { tr!("Cookies нет", "No cookies") });
         }
-        let Some(gfx) = &self.gfx else {
+        let Some(gfx) = &self.window.gfx else {
             return;
         };
         // Сам файл и значения — не в журнал: это входы на сайты.
@@ -1755,13 +1884,13 @@ impl Shell {
             ClearData::History => {
                 self.history.clear();
                 self.history.save();
-                self.sidebar.toast(tr!("История очищена", "History cleared"));
+                self.window.sidebar.toast(tr!("История очищена", "History cleared"));
             }
             ClearData::Cache => {
                 if let Some(context) = cef::request_context_get_global_context() {
                     context.clear_http_cache(None);
                 }
-                self.sidebar.toast(tr!("Кэш очищен", "Cache cleared"));
+                self.window.sidebar.toast(tr!("Кэш очищен", "Cache cleared"));
             }
             ClearData::Cookies => {
                 if let Some(cookies) = cef::cookie_manager_get_global_manager(None) {
@@ -1786,7 +1915,7 @@ impl Shell {
                 if let Some(tab) = view.active.or_else(|| view.tabs.iter().find(|tab| !tab.sleeping).map(|tab| tab.id)) {
                     self.send_dev_tools_all(tab, messages);
                 }
-                self.sidebar.toast(tr!("Cookies и данные сайтов удалены", "Cookies and site data deleted"));
+                self.window.sidebar.toast(tr!("Cookies и данные сайтов удалены", "Cookies and site data deleted"));
             }
         }
         self.request_redraw();
@@ -1861,13 +1990,13 @@ impl Shell {
         let now = self.touch();
         tidy::prune_sites(&mut self.sites, now);
         // В инкогнито список — приватные: их в архив (на диск) не убираем.
-        if self.settings.tidy_hours == 0 || self.fullscreen.is_some() || self.engine.is_private() {
+        if self.settings.tidy_hours == 0 || self.window.fullscreen.is_some() || self.engine.is_private() {
             return;
         }
         let view = self.engine.view();
         let after = u64::from(self.settings.tidy_hours) * tidy::hour();
         // Вкладки в окне (активная и её разделение) не убираем.
-        let keep = |id: TabId| view.panes.iter().any(|(pane, _)| *pane == id) || self.sounds(id) || self.capturing.contains(&id);
+        let keep = |id: TabId| self.windows.values().any(|window| window.panes.iter().any(|(tab, _)| *tab == id)) || view.panes.iter().any(|(pane, _)| *pane == id) || self.sounds(id) || self.capturing.contains(&id);
         let stale = tidy::stale(&view.tabs, &self.sites, now, after, keep);
         if stale.is_empty() {
             return;
@@ -1884,7 +2013,7 @@ impl Shell {
 
     fn command(&mut self, command: Command) {
         if matches!(command, Command::FocusAddress | Command::NewTab | Command::NewTabBeside | Command::ToggleSidebar)
-            && self.fullscreen.is_some()
+            && self.window.fullscreen.is_some()
         {
             // Адресная строка и сайдбар — в окне, не поверх видео.
             self.exit_fullscreen(true);
@@ -1893,10 +2022,69 @@ impl Shell {
             }
         }
         match command {
+            Command::NewWindow(space) => {
+                if let Some(id) = self.window.id() {
+                    let _ = self.proxy.send_event(AppEvent::NewWindow(id, space));
+                }
+            }
+            Command::OpenExtensions => {
+                #[cfg(target_os = "windows")]
+                if !self.engine.is_private() {
+                    if let Some((api, (tab, browser))) = platform::ExtensionActions::get().zip(
+                        self.engine.active().and_then(|tab| self.engine.browser(tab).map(|browser| (tab, browser))),
+                    ) {
+                        let store_item = api.can_install().then(|| web_store_item(&browser)).flatten();
+                        self.window.extension_popup = None;
+                        self.window.sidebar.open_extensions(tab, api.list(&browser), store_item);
+                        self.focus_shell();
+                    }
+                }
+            }
+            Command::RunExtension { tab, id } => {
+                self.focus_page();
+                #[cfg(target_os = "windows")]
+                if !self.engine.is_private() && self.engine.active() == Some(tab) {
+                    if let Some((api, browser)) = platform::ExtensionActions::get().zip(self.engine.browser(tab)) {
+                        if let Some((url, name)) = api.click(&browser, &id) {
+                            self.window.extension_popup = super::extension_popup::Popup::open(&browser, &id, &url, &name);
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "windows"))]
+                let _ = (tab, id);
+            }
+            Command::InstallExtension(expected) => {
+                self.focus_page();
+                #[cfg(target_os = "windows")]
+                if !self.engine.is_private() {
+                    if let Some((api, (browser, window))) = platform::ExtensionActions::get().zip(
+                        self.engine.active().and_then(|tab| self.engine.browser(tab)).zip(self.window.id()),
+                    ) {
+                        // Recheck the actual active main frame; the panel may predate a navigation.
+                        if web_store_item(&browser).as_deref() == Some(expected.as_str()) {
+                            let proxy = self.proxy.clone();
+                            api.install(&browser, &expected, self.window.serial, move |success| {
+                                let _ = proxy.send_event(AppEvent::WindowCommand(window, Command::ExtensionInstallFinished(success)));
+                            });
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "windows"))]
+                let _ = expected;
+            }
+            Command::ExtensionInstallFinished(success) => {
+                if !self.engine.is_private() {
+                    self.window.sidebar.toast(if success {
+                        tr!("Расширение установлено", "Extension installed")
+                    } else {
+                        tr!("Расширение не установлено", "Extension not installed")
+                    });
+                }
+            }
             Command::ExitFullscreen => self.exit_fullscreen(true),
             Command::ToggleMaximize => self.toggle_maximize(),
             Command::Minimize | Command::DragWindow => {
-                if let Some(gfx) = &self.gfx {
+                if let Some(gfx) = &self.window.gfx {
                     let window = gfx.window();
                     match command {
                         Command::Minimize => platform::minimize(window),
@@ -1905,7 +2093,7 @@ impl Shell {
                     }
                 }
             }
-            Command::CloseWindow => self.close_requested = true,
+            Command::CloseWindow => self.window.close_requested = true,
             Command::FocusAddress => self.focus_address(false),
             Command::NewTab => self.focus_address(true),
             Command::FocusPage => self.focus_page(),
@@ -1951,10 +2139,10 @@ impl Shell {
                 let color = (count % (ui::SPACE_COLORS.len() - 1) + 1) as u8;
                 let id = self.engine.new_space(name.clone(), color);
                 self.space_switched();
-                if self.sidebar.is_collapsed() {
+                if self.window.sidebar.is_collapsed() {
                     self.command(Command::ToggleSidebar);
                 }
-                self.sidebar.rename_space(id, &name);
+                self.window.sidebar.rename_space(id, &name);
                 self.focus_shell();
             }
             Command::RenameSpace(id, name) => {
@@ -1982,7 +2170,7 @@ impl Shell {
             Command::SplitWith(id) => {
                 if !self.engine.split_with(id) {
                     // Рядом нельзя (избранное, уже `MAX_PANES` панелей): просто переходим на неё.
-                    self.sidebar.toast(&trf!("Рядом не открыть: избранное или уже {MAX_PANES} вкладки", "Can't open beside: it's a favorite, or {MAX_PANES} tabs are already open side by side"));
+                    self.window.sidebar.toast(&trf!("Рядом не открыть: избранное или уже {MAX_PANES} вкладки", "Can't open beside: it's a favorite, or {MAX_PANES} tabs are already open side by side"));
                     self.engine.select(id);
                 }
                 self.on_tabs_changed();
@@ -2003,10 +2191,10 @@ impl Shell {
                     self.focus_address(true);
                 } else if self.engine.view().can_split() {
                     self.focus_shell();
-                    self.sidebar.start_new_tab_beside();
+                    self.window.sidebar.start_new_tab_beside();
                     self.request_redraw();
                 } else {
-                    self.sidebar.toast(&trf!("Рядом не открыть: избранное или уже {MAX_PANES} вкладки", "Can't open beside: it's a favorite, or {MAX_PANES} tabs are already open side by side"));
+                    self.window.sidebar.toast(&trf!("Рядом не открыть: избранное или уже {MAX_PANES} вкладки", "Can't open beside: it's a favorite, or {MAX_PANES} tabs are already open side by side"));
                 }
             }
             Command::Unsplit(id) => {
@@ -2036,18 +2224,18 @@ impl Shell {
                 self.on_tabs_changed();
             }
             Command::ToggleSidebar => {
-                let tuning = self.sidebar.tuning();
+                let tuning = self.window.sidebar.tuning();
                 let split = self.split();
-                match &mut self.morph {
+                match &mut self.window.morph {
                     Some(morph) => morph.reverse(&tuning),
                     // В разделении снимков нет: живые кадры панелей растянуты по ходу.
                     None if split => {}
                     None => {
                         let frame = self.engine.osr().zip(self.engine.active()).and_then(|(osr, tab)| osr.frame(tab));
-                        self.morph = frame.map(Morph::new);
+                        self.window.morph = frame.map(Morph::new);
                     }
                 }
-                self.sidebar.toggle();
+                self.window.sidebar.toggle();
                 self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
                 self.request_redraw();
             }
@@ -2078,7 +2266,7 @@ impl Shell {
                     self.open_tab(&url, false, None);
                     self.focus_page();
                 }
-                if let Some(gfx) = &self.gfx {
+                if let Some(gfx) = &self.window.gfx {
                     platform::bring_to_front(gfx.window());
                 }
             }
@@ -2088,8 +2276,11 @@ impl Shell {
             }
             Command::InstallUpdate => {
                 update::install_on_exit();
-                self.close_requested = true;
-                self.request_redraw();
+                for window in self.windows.values_mut() {
+                    window.close_requested = true;
+                }
+                self.window.close_requested = true;
+                self.request_all_windows();
             }
             Command::MakeDefaultBrowser => {
                 if let Err(code) = default_browser::register() {
@@ -2103,31 +2294,35 @@ impl Shell {
                 self.request_redraw();
             }
             Command::OpenSettings => {
-                if self.fullscreen.is_some() {
+                if self.window.fullscreen.is_some() {
                     self.exit_fullscreen(true);
                 }
                 self.refresh_passwords();
-                self.sidebar.open_settings();
+                self.window.sidebar.open_settings();
                 self.focus_shell();
                 self.request_redraw();
             }
             Command::UpdateSettings(new) => self.update_settings(*new),
             Command::AnswerPermission(id, answer) => self.answer_permission(id, answer),
             Command::OpenDownloads => {
-                self.sidebar.open_downloads();
+                self.window.sidebar.open_downloads();
                 self.focus_shell();
                 self.request_redraw();
             }
-            Command::CancelDownload(id) => engine::cancel_download(id),
+            Command::CancelDownload(id) => engine::cancel_download(self.engine.is_private().then_some(self.window.serial), id),
             Command::OpenFile(path) => platform::open_path(&path),
             Command::ShowFile(path) => platform::show_in_folder(&path),
             Command::ClearDownloads => {
-                self.downloads.clear_finished();
+                if self.engine.is_private() {
+                    self.window.private_downloads.clear_finished();
+                } else {
+                    self.downloads.clear_finished();
+                }
                 self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
                 self.request_redraw();
             }
             Command::ChooseDownloadFolder => {
-                if let Some(gfx) = &self.gfx {
+                if let Some(gfx) = &self.window.gfx {
                     crate::log!("downloads: folder dialog");
                     let proxy = self.proxy.clone();
                     platform::pick_folder(gfx.window(), tr!("Папка загрузок", "Downloads folder"), &downloads::current_folder(), move |chosen| {
@@ -2138,7 +2333,7 @@ impl Shell {
                 }
             }
             Command::ExportCookies(_) if self.engine.is_private() => {
-                self.sidebar.toast(tr!("В инкогнито cookies не выгружаются", "Cookies can't be exported in incognito"));
+                self.window.sidebar.toast(tr!("В инкогнито cookies не выгружаются", "Cookies can't be exported in incognito"));
             }
             Command::ExportCookies(url) => {
                 let site = url.map(|url| super::tidy::site(&url).to_owned());
@@ -2147,15 +2342,15 @@ impl Shell {
                 if !cookies::collect(site.clone(), move |entries| {
                     let _ = proxy.send_event(AppEvent::CookiesCollected(only, entries));
                 }) {
-                    self.sidebar.toast(tr!("Хранилище cookies недоступно", "Cookie storage is unavailable"));
+                    self.window.sidebar.toast(tr!("Хранилище cookies недоступно", "Cookie storage is unavailable"));
                 }
             }
             Command::OpenPasswords => {
-                if self.fullscreen.is_some() {
+                if self.window.fullscreen.is_some() {
                     self.exit_fullscreen(true);
                 }
                 self.refresh_passwords();
-                self.sidebar.open_passwords();
+                self.window.sidebar.open_passwords();
                 self.focus_shell();
                 self.request_redraw();
             }
@@ -2165,20 +2360,20 @@ impl Shell {
             Command::CopyPassword(key) => self.guarded(Guarded::Copy(key)),
             Command::ExportPasswords => {
                 if self.passwords.logins().is_empty() {
-                    self.sidebar.toast(tr!("Сохранённых паролей нет", "No saved passwords"));
+                    self.window.sidebar.toast(tr!("Сохранённых паролей нет", "No saved passwords"));
                 } else {
                     self.guarded(Guarded::Export);
                 }
             }
             Command::HidePasswords => {
-                self.revealed.clear();
+                self.window.revealed.clear();
                 self.refresh_passwords();
             }
             Command::DeletePassword(key) => {
                 self.passwords.remove(&key);
-                self.revealed.remove(&key);
+                self.window.revealed.remove(&key);
                 crate::log!("passwords: removed one for {}", key.origin);
-                self.sidebar.toast(tr!("Пароль удалён", "Password deleted"));
+                self.window.sidebar.toast(tr!("Пароль удалён", "Password deleted"));
                 self.refresh_passwords();
             }
             Command::ForgetNever(origin) => {
@@ -2186,7 +2381,7 @@ impl Shell {
                 self.refresh_passwords();
             }
             Command::ImportPasswords => {
-                if let Some(gfx) = &self.gfx {
+                if let Some(gfx) = &self.window.gfx {
                     let proxy = self.proxy.clone();
                     let title = tr!("Импорт паролей из CSV", "Import passwords from CSV");
                     platform::open_file(gfx.window(), title, &downloads::current_folder(), platform::CSV_FILE, move |chosen| {
@@ -2202,8 +2397,8 @@ impl Shell {
                     Ok(()) => tr!("Файл удалён", "File deleted").to_owned(),
                     Err(error) => trf!("Не удалось удалить файл: {error}", "Couldn't delete the file: {error}"),
                 };
-                self.sidebar.set_import_note(None);
-                self.sidebar.toast(&note);
+                self.window.sidebar.set_import_note(None);
+                self.window.sidebar.toast(&note);
             }
             Command::SetPermission { origin, kind, allow, once } => self.set_permission(&origin, kind, allow, once),
             Command::ShowCertificate => self.show_certificate(),
@@ -2242,7 +2437,7 @@ impl Shell {
                 }
             }
             Command::TogglePrivate => {
-                if self.fullscreen.is_some() {
+                if self.window.fullscreen.is_some() {
                     self.exit_fullscreen(true);
                 }
                 if self.engine.is_private() {
@@ -2261,23 +2456,23 @@ impl Shell {
             }
             // Ctrl+F: прошлый текст только подсвечиваем. F3: сразу к совпадению, и с закрытой строкой.
             Command::Find | Command::FindAgain(_) => {
-                if self.engine.active().is_none() || self.fullscreen.is_some() {
+                if self.engine.active().is_none() || self.window.fullscreen.is_some() {
                     return;
                 }
-                let reopened = if self.sidebar.is_find_open() {
+                let reopened = if self.window.sidebar.is_find_open() {
                     None
                 } else {
                     self.focus_shell();
-                    self.sidebar.open_find()
+                    self.window.sidebar.open_find()
                 };
                 match command {
                     Command::FindAgain(forward) => {
-                        let text = self.sidebar.find_query().to_owned();
+                        let text = self.window.sidebar.find_query().to_owned();
                         self.find(&text, forward, true);
                     }
                     _ => {
                         self.focus_shell();
-                        self.sidebar.open_find();
+                        self.window.sidebar.open_find();
                         if let Some(text) = reopened {
                             self.find(&text, true, false);
                         }
@@ -2297,31 +2492,31 @@ impl Shell {
 
     /// В окне не одна вкладка (разделение), и ни одна не развёрнута на весь экран.
     fn split(&self) -> bool {
-        self.fullscreen.is_none() && self.engine.panes().len() > 1
+        self.window.fullscreen.is_none() && self.engine.panes().len() > 1
     }
 
     /// Под какие прямоугольники Chromium раскладывает страницы окна: панели разделения делят
     /// `layout_area`; в полноэкранном режиме — одна его вкладка на всю область.
     fn layout_panes(&self) -> Vec<(TabId, egui::Rect)> {
-        if let Some(tab) = self.fullscreen {
-            return vec![(tab, self.layout_area)];
+        if let Some(tab) = self.window.fullscreen {
+            return vec![(tab, self.window.layout_area)];
         }
         let panes = self.engine.panes();
         let shares: Vec<f32> = panes.iter().map(|(_, share)| *share).collect();
-        panes.iter().map(|(tab, _)| *tab).zip(ui::pane_rects(self.layout_area, &shares)).collect()
+        panes.iter().map(|(tab, _)| *tab).zip(ui::pane_rects(self.window.layout_area, &shares)).collect()
     }
 
     fn pane_rect(&self, tab: TabId) -> Option<egui::Rect> {
-        self.panes.iter().find(|(pane, _)| *pane == tab).map(|(_, rect)| *rect)
+        self.window.panes.iter().find(|(pane, _)| *pane == tab).map(|(_, rect)| *rect)
     }
 
     /// Страница под точкой окна (точки egui): её вкладка; интерфейс поверх страницы — не она.
     fn pane_at(&self, pos: egui::Pos2) -> Option<TabId> {
-        let gfx = self.gfx.as_ref()?;
-        if self.sidebar.covers(gfx.ctx(), pos) {
+        let gfx = self.window.gfx.as_ref()?;
+        if self.window.sidebar.covers(gfx.ctx(), pos) {
             return None;
         }
-        self.panes.iter().find(|(_, rect)| rect.contains(pos)).map(|(tab, _)| *tab)
+        self.window.panes.iter().find(|(tab, rect)| rect.contains(pos) && self.engine.owner(*tab) == Some(self.window.serial)).map(|(tab, _)| *tab)
     }
 
     /// Панель разделения становится активной (щелчок в ней, её меню, её видео на весь экран):
@@ -2332,7 +2527,7 @@ impl Shell {
         }
         self.engine.select(tab);
         if let Some(rect) = self.pane_rect(tab) {
-            self.page_area = rect;
+            self.window.page_area = rect;
         }
         self.on_tabs_changed();
     }
@@ -2343,10 +2538,10 @@ impl Shell {
         for id in self.engine.sleeping_panes() {
             self.wake(id);
         }
-        let (Some(gfx), Some(osr)) = (&self.gfx, self.engine.osr()) else {
+        let (Some(gfx), Some(osr)) = (&self.window.gfx, self.engine.osr()) else {
             return;
         };
-        let area = self.layout_area;
+        let area = self.window.layout_area;
         if !area.is_positive() {
             return;
         }
@@ -2357,21 +2552,21 @@ impl Shell {
             origin: (window.0 + (rect.min.x * scale).round() as i32, window.1 + (rect.min.y * scale).round() as i32),
         };
         let panes: Vec<(TabId, osr::View)> = self.layout_panes().into_iter().map(|(tab, rect)| (tab, view(rect))).collect();
-        let change = osr.set_views(view(area), &panes, scale, screen_bounds(gfx.window(), scale));
         let browsers = self.engine.browsers();
-        if change.screen {
-            // Другой масштаб или монитор: Chromium перечитает `screen_info`.
-            for (_, browser) in &browsers {
-                if let Some(host) = browser.host() {
-                    host.notify_screen_info_changed();
-                }
-            }
-        }
         self.placed.retain(|id, _| browsers.iter().any(|(tab, _)| tab == id));
+        let browsers: Vec<_> = browsers.into_iter().filter(|(id, _)| self.engine.owner(*id) == Some(self.window.serial)).collect();
+        let change = osr.set_views(view(area), &panes, browsers.iter().map(|(id, _)| *id), scale, screen_bounds(gfx.window(), scale));
+        let rate = monitor_frame_rate(self.window.monitor.as_ref());
         for (id, browser) in browsers {
             let Some(host) = browser.host() else {
                 continue;
             };
+            if change.screen.contains(&id) {
+                host.notify_screen_info_changed();
+            }
+            if host.windowless_frame_rate() != rate {
+                host.set_windowless_frame_rate(rate);
+            }
             let shown = panes.iter().any(|(tab, _)| *tab == id);
             let placement = if shown { Placement::Shown } else { Placement::Hidden };
             let previous = self.placed.insert(id, placement);
@@ -2401,12 +2596,12 @@ impl Shell {
         };
         if text.is_empty() {
             host.stop_finding(1);
-            self.sidebar.set_find_result(None);
+            self.window.sidebar.set_find_result(None);
             return;
         }
         let url = self.engine.view().active_page().map(|page| page.url.clone()).unwrap_or_default();
-        self.find_tab = Some((tab, url));
-        self.find_at = Some((Instant::now(), None));
+        self.window.find_tab = Some((tab, url));
+        self.window.find_at = Some((Instant::now(), None));
         host.find(Some(&CefString::from(text)), i32::from(forward), 0, i32::from(select));
     }
 
@@ -2414,7 +2609,7 @@ impl Shell {
         if self.engine.is_private() {
             return;
         }
-        if self.fullscreen.is_some() {
+        if self.window.fullscreen.is_some() {
             self.exit_fullscreen(true);
         }
         self.stop_find(true);
@@ -2426,14 +2621,14 @@ impl Shell {
     /// его загрузки уходят из списка, клавиатура — обычной вкладке.
     fn sync_private(&mut self) {
         let private = self.engine.is_private();
-        if self.sidebar.is_private() == private {
+        if self.window.sidebar.is_private() == private {
             return;
         }
-        self.sidebar.set_private(private);
-        crate::log!("private mode: {}", if private { "on" } else { "off" });
+        self.window.sidebar.set_private(private);
+        crate::log!("private mode: {} (window {})", if private { "on" } else { "off" }, self.window.serial);
         if !private {
-            self.downloads.forget_private();
-            self.sidebar.toast(tr!("Инкогнито закрыто, его данные стёрты", "Incognito closed, its data erased"));
+            self.window.private_downloads = downloads::List::default();
+            self.window.sidebar.toast(tr!("Инкогнито закрыто, его данные стёрты", "Incognito closed, its data erased"));
             self.focus_page();
         }
         self.request_redraw();
@@ -2441,8 +2636,8 @@ impl Shell {
 
     /// Закрыть строку поиска; `clear` — снять и выделение совпадения.
     fn stop_find(&mut self, clear: bool) {
-        self.sidebar.close_find();
-        let Some((tab, _)) = self.find_tab.take() else {
+        self.window.sidebar.close_find();
+        let Some((tab, _)) = self.window.find_tab.take() else {
             return;
         };
         let browser = self.engine.browsers().into_iter().find(|(id, _)| *id == tab);
@@ -2455,10 +2650,10 @@ impl Shell {
     /// Другое пространство: свёрнутый сайдбар его не покажет — имя подсказкой.
     fn space_switched(&mut self) {
         self.on_tabs_changed();
-        if self.sidebar.is_collapsed() {
+        if self.window.sidebar.is_collapsed() {
             let view = self.engine.view();
             if let Some(space) = view.current_space().filter(|_| view.spaces.len() > 1) {
-                self.sidebar.toast(&space.name);
+                self.window.sidebar.toast(&space.name);
             }
         }
         if self.engine.active().is_some() {
@@ -2467,29 +2662,44 @@ impl Shell {
     }
 
     fn on_tabs_changed(&mut self) {
-        if self.fullscreen.is_some_and(|tab| self.engine.active() != Some(tab)) {
+        self.engine.claim_panes();
+        self.refresh_tabs();
+        self.request_all_windows();
+    }
+
+    fn refresh_tabs(&mut self) {
+        let active = self.engine.active();
+        if self.window.active != active {
+            #[cfg(target_os = "windows")]
+            { self.window.extension_popup = None; }
+            self.window.active = active;
+            self.window.morph = None;
+            self.window.tooltip = None;
+        }
+        if self.window.fullscreen.is_some_and(|tab| active != Some(tab)) {
             self.exit_fullscreen(false);
         }
         self.sync_private();
+        self.publish_extension_window();
         // Журнал: какие вкладки в окне рядом.
         let split: Vec<TabId> = self.engine.panes().into_iter().map(|(tab, _)| tab).filter(|_| self.split()).collect();
-        if split != self.split_logged {
+        if split != self.window.split_logged {
             if split.is_empty() {
                 crate::log!("split: off");
             } else {
                 crate::log!("split: tabs {split:?} side by side, active {:?}", self.engine.active());
             }
-            self.split_logged = split;
+            self.window.split_logged = split;
         }
-        if self.sidebar.is_find_open() {
+        if self.window.sidebar.is_find_open() {
             let active = self.engine.active();
             let url = self.engine.view().active_page().map(|page| page.url.clone());
-            match &self.find_tab {
+            match &self.window.find_tab {
                 // Строка поиска — у своей вкладки: на другой вкладке её нет.
                 Some((tab, _)) if Some(*tab) != active => self.stop_find(true),
-                None if active.is_none() => self.sidebar.close_find(),
+                None if active.is_none() => self.window.sidebar.close_find(),
                 // Новый адрес — новая страница: прежний счёт к ней не относится.
-                Some((_, was)) if url.as_ref() != Some(was) => self.sidebar.set_find_result(None),
+                Some((_, was)) if url.as_ref() != Some(was) => self.window.sidebar.set_find_result(None),
                 _ => {}
             }
         }
@@ -2502,7 +2712,7 @@ impl Shell {
         self.cosmetic.retain(|id, _| placed.contains_key(id));
         self.scriptlets.retain(|id, _| placed.contains_key(id));
         self.cursors.retain(|id, _| placed.contains_key(id));
-        let alive: HashSet<TabId> = self.engine.view().tabs.iter().map(|tab| tab.id).collect();
+        let alive: HashSet<TabId> = self.engine.pages().into_iter().map(|(id, _, _)| id).collect();
         self.drop_asks(|ask| alive.contains(&ask.tab));
         self.dev_tools_pending.retain(|id, _| alive.contains(id));
         self.expire_once_permissions();
@@ -2513,7 +2723,7 @@ impl Shell {
         self.touch();
         self.record_history();
         self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
-        let Some(gfx) = &self.gfx else {
+        let Some(gfx) = &self.window.gfx else {
             return;
         };
         let title = self
@@ -2523,9 +2733,9 @@ impl Shell {
             .map(|page| page.title.clone())
             .filter(|title| !title.is_empty())
             .unwrap_or_else(|| "Pilot".to_owned());
-        if title != self.title {
+        if title != self.window.title {
             gfx.window().set_title(&title);
-            self.title = title;
+            self.window.title = title;
         }
         gfx.window().request_redraw();
     }
@@ -2534,7 +2744,7 @@ impl Shell {
     /// его дописываем.
     fn record_history(&mut self) {
         let view = self.engine.view();
-        self.visited.retain(|id, _| view.tabs.iter().any(|tab| tab.id == *id));
+        self.visited.retain(|id, _| self.engine.contains(*id));
         for tab in view.tabs.iter().filter(|tab| !tab.private) {
             let page = &tab.page;
             let seen = self.visited.entry(tab.id).or_insert_with(|| Seen { url: String::new(), title: String::new(), sleeping: true });
@@ -2559,22 +2769,22 @@ impl Shell {
     }
 
     fn page_layers(&mut self) -> Option<PageLayers> {
-        let gfx = self.gfx.as_mut()?;
+        let gfx = self.window.gfx.as_mut()?;
         let osr = self.engine.osr()?;
         let active = self.engine.active();
         let frame = active.and_then(|tab| osr.frame(tab));
         // Разделение: живые кадры панелей. На весь экран — одна вкладка, но пока она туда летит,
         // остальные панели гаснут на своих местах вместе с интерфейсом.
         let split = self.engine.panes();
-        let split = if split.len() > 1 && (self.fullscreen.is_none() || self.zoom.is_some()) { split } else { Vec::new() };
-        let flying = self.zoom.as_ref().map(|zoom| zoom.tab);
+        let split = if split.len() > 1 && (self.window.fullscreen.is_none() || self.window.zoom.is_some()) { split } else { Vec::new() };
+        let flying = self.window.zoom.as_ref().map(|zoom| zoom.tab);
         let mut crisp = None;
-        let zoom = self.zoom.as_mut().map(|zoom| {
+        let zoom = self.window.zoom.as_mut().map(|zoom| {
             let now = Instant::now();
             if let Some(frame) = &frame {
                 zoom.update(frame.clone(), now);
             }
-            let slow_motion = self.sidebar.tuning().slow_motion;
+            let slow_motion = self.window.sidebar.tuning().slow_motion;
             let progress = zoom.progress(now, slow_motion);
             let scale = gfx.ctx().pixels_per_point();
             let origin = client_rect(gfx.window()).min.to_vec2();
@@ -2626,7 +2836,7 @@ impl Shell {
                     VideoZoom { before: fit_uv(video.aspect, aspect(&zoom.before)), after: now_at, land, flight }
                 }
             });
-            let corner = if self.restore.is_some_and(|(_, rounded)| rounded) { WINDOW_CORNER } else { 0 };
+            let corner = if self.window.restore.is_some_and(|(_, rounded)| rounded) { WINDOW_CORNER } else { 0 };
             ZoomLayers {
                 from: points(zoom.from),
                 entering: zoom.entering,
@@ -2651,13 +2861,13 @@ impl Shell {
             })
             .collect();
         gfx.keep_panes(panes.len());
-        let stack = match (&mut self.morph, frame) {
+        let stack = match (&mut self.window.morph, frame) {
             (Some(morph), frame) => {
                 let now = Instant::now();
                 if let Some(frame) = frame {
                     morph.update(frame, now);
                 }
-                let tuning = self.sidebar.tuning();
+                let tuning = self.window.sidebar.tuning();
                 let alpha = morph.after_alpha(&tuning, now);
                 let fit = |frame: &osr::Frame| {
                     if morph.by_width { PageFit::Width(frame_points(frame, scale)) } else { PageFit::Stretch }
@@ -2672,7 +2882,7 @@ impl Shell {
                     stack.push((texture, alpha, fit(after)));
                     let sharp = alpha * tuning.sharpen_at(morph.progress);
                     // Пока тянут край сайдбара, итоговой области ещё нет: только растянутый кадр.
-                    crisp = (sharp > 0.0 && !morph.by_width && !self.sidebar_drag).then_some((texture, morph.final_rect, sharp));
+                    crisp = (sharp > 0.0 && !morph.by_width && !self.window.sidebar_drag).then_some((texture, morph.final_rect, sharp));
                 }
                 stack
             }
@@ -2681,10 +2891,10 @@ impl Shell {
             (None, Some(frame)) => vec![(gfx.page_texture(PageSlot::View, &frame), 1.0, PageFit::Actual(frame_points(&frame, scale)))],
             (None, None) => Vec::new(),
         };
-        let flip = self.morph.as_mut().and_then(|morph| {
+        let flip = self.window.morph.as_mut().and_then(|morph| {
             let flip = morph.flip.as_mut().filter(|flip| flip.before.is_some())?;
             let now = Instant::now();
-            let slow_motion = self.sidebar.tuning().slow_motion;
+            let slow_motion = self.window.sidebar.tuning().slow_motion;
             let before = (gfx.page_texture(PageSlot::Before, &morph.before), frame_points(&morph.before, scale));
             let after = morph
                 .after
@@ -2703,18 +2913,18 @@ impl Shell {
             );
             Some((rect, gfx.page_texture(PageSlot::Popup, &frame)))
         });
-        let tooltip = self
+        let tooltip = self.window
             .tooltip
             .as_ref()
-            .filter(|tooltip| self.pointer.over == Some(tooltip.tab) && self.pointer.captured.is_none());
+            .filter(|tooltip| self.window.pointer.over == Some(tooltip.tab) && self.window.pointer.captured.is_none());
         let shown_at = tooltip.map(|tooltip| tooltip.since + TOOLTIP_DELAY);
         let tooltip = tooltip.filter(|_| shown_at.is_some_and(|at| at <= Instant::now())).map(|tooltip| tooltip.text.clone());
         if let Some(at) = shown_at.filter(|_| tooltip.is_none()) {
             // Слот перерисовки один: ставим заново на каждом кадре, пока подсказка ждёт.
-            self.next_repaint = Some(self.next_repaint.map_or(at, |next| next.min(at)));
+            self.window.next_repaint = Some(self.window.next_repaint.map_or(at, |next| next.min(at)));
         }
-        let window = self.resize.as_ref().map(|resize| {
-            let progress = resize.progress(Instant::now(), self.sidebar.tuning().slow_motion);
+        let window = self.window.resize.as_ref().map(|resize| {
+            let progress = resize.progress(Instant::now(), self.window.sidebar.tuning().slow_motion);
             let scale = gfx.ctx().pixels_per_point();
             let origin = client_rect(gfx.window()).min.to_vec2();
             let points = |rect: egui::Rect| {
@@ -2725,7 +2935,7 @@ impl Shell {
             let corner = egui::emath::lerp(corners.0..=corners.1, progress) * f32::from(WINDOW_CORNER);
             WindowFrame { rect: points(resize.rect_at(progress)), to: points(resize.to), progress, corner: corner.round() as u8 }
         });
-        let cursor = self.pointer.over.or(active).and_then(|tab| self.cursors.get(&tab).copied());
+        let cursor = self.window.pointer.over.or(active).and_then(|tab| self.cursors.get(&tab).copied());
         Some(PageLayers { stack, crisp, popup, cursor, tooltip, zoom, window, flip, panes })
     }
 
@@ -2739,11 +2949,11 @@ impl Shell {
 
     fn redraw(&mut self) {
         let frame_start = Instant::now();
-        self.last_redraw = frame_start;
+        self.window.last_redraw = frame_start;
         let split = self.split();
         if split {
             // Снимки «до/после» и перетекание блоков — только у одиночной вкладки.
-            self.morph = None;
+            self.window.morph = None;
         }
         let Some(layers) = self.page_layers() else {
             return;
@@ -2752,28 +2962,29 @@ impl Shell {
         let page_ime = self.page_ime_area();
         let mut view = self.engine.view();
         let site_view = self.site_view(&view);
-        self.sidebar.set_site(site_view);
-        let Some(gfx) = &mut self.gfx else {
+        self.window.sidebar.set_site(site_view);
+        let Some(gfx) = &mut self.window.gfx else {
             return;
         };
         for tab in &mut view.tabs {
             tab.sound = self.hearing.get(&tab.id).is_some_and(video::Hearing::sounding);
         }
-        self.sidebar.set_maximized(gfx.window().is_maximized());
+        self.window.sidebar.set_maximized(gfx.window().is_maximized());
         let page_url = view.active_page().map(|page| page.url.as_str()).unwrap_or_default();
         let site = if engine::is_web_url(page_url) { tidy::site(page_url).to_owned() } else { String::new() };
-        self.sidebar.set_shield(ShieldView {
+        self.window.sidebar.set_shield(ShieldView {
             blocked: view.active.map_or(0, shield::blocked),
             enabled: self.settings.adblock,
             site_on: !self.settings.adblock_off.contains(&site),
             site,
             ready: shield::is_ready(),
         });
-        let sidebar = &mut self.sidebar;
+        let private = self.window.sidebar.is_private();
+        let sidebar = &mut self.window.sidebar;
         let history = &self.history;
         let archive = &self.archive;
         let settings = &self.settings;
-        let downloads = &self.downloads;
+        let downloads = if private { &self.window.private_downloads } else { &self.downloads };
         let empty_hint = self.started;
         let mut commands = Vec::new();
         let mut geometry = None;
@@ -2786,41 +2997,41 @@ impl Shell {
         let Some(geometry) = geometry else {
             return;
         };
-        let missing = self.sidebar.take_missing_icons();
+        let missing = self.window.sidebar.take_missing_icons();
         if !missing.is_empty() {
             for url in &missing {
                 let image = self.favicons.load(url).and_then(|png| engine::decode_favicon(&png));
-                self.sidebar.set_site_icon(gfx.ctx(), url, image);
+                self.window.sidebar.set_site_icon(gfx.ctx(), url, image);
             }
             gfx.window().request_redraw();
         }
         let scale = gfx.ctx().pixels_per_point();
         let px = |rect: &egui::Rect| egui::Rect::from_min_max((rect.min.to_vec2() * scale).to_pos2(), (rect.max.to_vec2() * scale).to_pos2());
-        platform::set_caption(self.sidebar.caption().map(|(bar, holes)| (px(bar), holes.iter().map(px).collect())));
+        platform::set_caption(gfx.window(), self.window.sidebar.caption().map(|(bar, holes)| (px(bar), holes.iter().map(px).collect())));
         let area = geometry.visible;
-        self.page_area = geometry.pane(view.active);
-        self.panes.clone_from(&geometry.panes);
-        if let Some(dnd) = &self.dnd {
+        self.window.page_area = geometry.pane(view.active);
+        self.window.panes.clone_from(&geometry.panes);
+        if let Some(dnd) = &self.window.dnd {
             let mut panes = [None; MAX_PANES];
-            for (slot, pane) in panes.iter_mut().zip(&self.panes) {
+            for (slot, pane) in panes.iter_mut().zip(&self.window.panes) {
                 *slot = Some(*pane);
             }
-            dnd.set_zone(dnd::Zone { panes, sidebar: self.sidebar.visible_rect(), scale });
+            dnd.set_zone(dnd::Zone { panes, sidebar: self.window.sidebar.visible_rect(), scale });
         }
-        let animating = self.sidebar.is_animating(gfx.ctx()) || self.zoom.is_some() || self.resize.is_some();
+        let animating = self.window.sidebar.is_animating(gfx.ctx()) || self.window.zoom.is_some() || self.window.resize.is_some();
         self.track_sidebar_drag(&geometry);
         let geometry = self.hold_while_moving(geometry);
-        self.layout_area = if split {
+        self.window.layout_area = if split {
             // Разделение: Chromium раскладывает панели один раз, сразу под итоговую область.
             if geometry.progress.is_some() { geometry.to } else { geometry.visible }
         } else {
             self.morph_layout(&geometry, scale)
         };
-        let slow_motion = self.sidebar.tuning().slow_motion;
-        if let Some(resize) = &self.resize {
+        let slow_motion = self.window.sidebar.tuning().slow_motion;
+        if let Some(resize) = &self.window.resize {
             if resize.progress(Instant::now(), slow_motion) >= 1.0 {
                 let restore = !resize.maximize;
-                self.resize = None;
+                self.window.resize = None;
                 if restore {
                     // Рамка на месте: окно встаёт в неё.
                     return self.swap_window(|window| window.set_maximized(false));
@@ -2829,13 +3040,13 @@ impl Shell {
             self.request_redraw();
         }
         // Летящая страница (полноэкранный режим) раскладывается под свою панель.
-        let flying = self.zoom.as_ref().map(|zoom| zoom.tab);
-        let landing = self.layout_panes().into_iter().find(|(pane, _)| Some(*pane) == flying).map_or(self.layout_area, |(_, rect)| rect);
-        if let Some(zoom) = &mut self.zoom {
+        let flying = self.window.zoom.as_ref().map(|zoom| zoom.tab);
+        let landing = self.layout_panes().into_iter().find(|(pane, _)| Some(*pane) == flying).map_or(self.window.layout_area, |(_, rect)| rect);
+        if let Some(zoom) = &mut self.window.zoom {
             zoom.target = (landing.width() * scale).round() as u32;
             if zoom.finished(Instant::now(), slow_motion) {
-                self.zoom = None;
-                if self.fullscreen.is_none() {
+                self.window.zoom = None;
+                if self.window.fullscreen.is_none() {
                     // Последний кадр перехода уже на экране: окно в рамку, кадр уже в ней.
                     return self.restore_window();
                 }
@@ -2845,13 +3056,13 @@ impl Shell {
         // Страницу двигаем до показа кадра: сайдбар и страница попадут в одну композицию.
         self.place_pages();
 
-        let Some(gfx) = &mut self.gfx else {
+        let Some(gfx) = &mut self.window.gfx else {
             return;
         };
         // На переходе вне окна виден рабочий стол.
-        let transparent = self.zoom.is_some() || self.resize.is_some();
+        let transparent = self.window.zoom.is_some() || self.window.resize.is_some();
         let present_start = Instant::now();
-        gfx.present(if transparent { egui::Color32::TRANSPARENT } else { super::ui::background() });
+        gfx.present(if transparent { egui::Color32::TRANSPARENT } else { self.window.sidebar.background() });
         let present = present_start.elapsed().as_micros();
         gfx.window().set_visible(true);
         if let Some(log) = &mut self.frame_log {
@@ -2860,11 +3071,11 @@ impl Shell {
             let work = frame_start.elapsed().as_micros();
             let anim = u8::from(animating);
             let px = |value: f32| (value * scale).round() as i32;
-            let (x, w, layout) = (px(area.min.x), px(area.width()), px(self.layout_area.width()));
+            let (x, w, layout) = (px(area.min.x), px(area.width()), px(self.window.layout_area.width()));
             // Номер кадра страницы: перерисовки бывают и без новых кадров (окно тащат).
             let serial = self.engine.osr().zip(self.engine.active()).and_then(|(osr, tab)| osr.frame(tab)).map_or(0, |frame| frame.serial);
             let size = gfx.window().inner_size();
-            let zoom = self.zoom.as_ref().map(|zoom| {
+            let zoom = self.window.zoom.as_ref().map(|zoom| {
                 let now = Instant::now();
                 let progress = zoom.progress(now, slow_motion);
                 format!(
@@ -2904,17 +3115,17 @@ impl Shell {
     /// Край сайдбара тянут: на ходу живой кадр прежней раскладки растянут по странице
     /// (`Morph` с пройденным путём), отпустили — он же снимок «до», новая раскладка проявляется.
     fn track_sidebar_drag(&mut self, geometry: &PageGeometry) {
-        if geometry.sidebar_drag && self.morph.is_none() && !self.split() {
+        if geometry.sidebar_drag && self.window.morph.is_none() && !self.split() {
             let frame = self.engine.osr().zip(self.engine.active()).and_then(|(osr, tab)| osr.frame(tab));
-            self.morph = frame.map(Morph::new);
+            self.window.morph = frame.map(Morph::new);
         }
-        if !geometry.sidebar_drag && self.sidebar_drag {
-            if let Some(morph) = &mut self.morph {
-                morph.reverse(&self.sidebar.tuning());
+        if !geometry.sidebar_drag && self.window.sidebar_drag {
+            if let Some(morph) = &mut self.window.morph {
+                morph.reverse(&self.window.sidebar.tuning());
             }
         }
-        self.sidebar_drag = geometry.sidebar_drag;
-        if self.sidebar.take_width_changed() {
+        self.window.sidebar_drag = geometry.sidebar_drag;
+        if self.window.sidebar.take_width_changed() {
             self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
             self.request_redraw();
         }
@@ -2926,26 +3137,27 @@ impl Shell {
     /// развернуть/восстановить); отпустили — перестройка одна, и только если размер другой.
     fn hold_while_moving(&mut self, mut geometry: PageGeometry) -> PageGeometry {
         // В разделении раскладку не держим: панели перестраиваются как при обычной смене размера.
-        let moving = platform::is_moving() && self.fullscreen.is_none() && self.zoom.is_none() && self.resize.is_none() && !self.split();
+        let moving = self.window.gfx.as_ref().is_some_and(|gfx| platform::is_moving(gfx.window()))
+            && self.window.fullscreen.is_none() && self.window.zoom.is_none() && self.window.resize.is_none() && !self.split();
         if !moving {
-            if self.move_hold.take().is_some() {
-                if let Some(morph) = &mut self.morph {
-                    morph.reverse(&self.sidebar.tuning());
+            if self.window.move_hold.take().is_some() {
+                if let Some(morph) = &mut self.window.morph {
+                    morph.reverse(&self.window.sidebar.tuning());
                 }
             }
             return geometry;
         }
-        let hold = *self.move_hold.get_or_insert(self.layout_area);
+        let hold = *self.window.move_hold.get_or_insert(self.window.layout_area);
         if !hold.is_positive() {
             return geometry;
         }
         let same = (hold.size() - geometry.visible.size()).length() < 0.5;
-        if same && self.morph.is_none() {
+        if same && self.window.morph.is_none() {
             return geometry;
         }
-        if self.morph.is_none() {
+        if self.window.morph.is_none() {
             let frame = self.engine.osr().zip(self.engine.active()).and_then(|(osr, tab)| osr.frame(tab));
-            self.morph = frame.map(|frame| Morph { by_width: true, ..Morph::new(frame) });
+            self.window.morph = frame.map(|frame| Morph { by_width: true, ..Morph::new(frame) });
         }
         geometry.to = egui::Rect::from_min_size(geometry.visible.min, hold.size());
         geometry.progress = Some(1.0);
@@ -2954,8 +3166,8 @@ impl Shell {
 
     /// Под какой размер просить Chromium: в переходе — сразу итоговый, перестройка одна.
     fn morph_layout(&mut self, geometry: &PageGeometry, scale: f32) -> egui::Rect {
-        let tuning = self.sidebar.tuning();
-        let Some(morph) = &mut self.morph else {
+        let tuning = self.window.sidebar.tuning();
+        let Some(morph) = &mut self.window.morph else {
             return geometry.visible;
         };
         let px = |value: f32| (value * scale).round() as u32;
@@ -2973,7 +3185,7 @@ impl Shell {
         morph.final_rect = geometry.to;
         if let Some(flip) = &morph.flip {
             if geometry.progress.is_none() && flip.done(now, tuning.slow_motion) {
-                self.morph = None;
+                self.window.morph = None;
                 return geometry.visible;
             }
             self.request_redraw();
@@ -2988,7 +3200,7 @@ impl Shell {
         let now = Instant::now();
         let settled = *morph.settled.get_or_insert(now);
         if morph.after_alpha(&tuning, now) >= 1.0 || now - settled > MORPH_TIMEOUT {
-            self.morph = None;
+            self.window.morph = None;
         } else {
             // «После» ещё проявляется.
             self.request_redraw();
@@ -3014,20 +3226,20 @@ impl Shell {
     /// OSR: мышь над страницей — в CEF. egui события получает тоже: ему нужно положение курсора.
     /// В разделении наведение и прокрутка идут панели под курсором, нажатие делает её активной.
     fn page_mouse(&mut self, event: &WindowEvent) {
-        let Some(scale) = self.gfx.as_ref().map(|gfx| gfx.ctx().pixels_per_point()) else {
+        let Some(scale) = self.window.gfx.as_ref().map(|gfx| gfx.ctx().pixels_per_point()) else {
             return;
         };
         match event {
             WindowEvent::CursorMoved { position, .. } => {
                 let pos = egui::pos2(position.x as f32 / scale, position.y as f32 / scale);
-                self.pointer.pos = Some(pos);
+                self.window.pointer.pos = Some(pos);
                 let over = self.pane_at(pos);
-                let (keys, buttons) = (self.pointer.keys, self.pointer.buttons);
-                match self.pointer.captured {
+                let (keys, buttons) = (self.window.pointer.keys, self.window.pointer.buttons);
+                match self.window.pointer.captured {
                     Some(tab) => self.send_move(tab, pos, keys | buttons, false),
                     None => {
                         // Курсор перешёл в другую панель или ушёл со страниц: прежней — «ушёл».
-                        if let Some(left) = self.pointer.over.filter(|left| Some(*left) != over) {
+                        if let Some(left) = self.window.pointer.over.filter(|left| Some(*left) != over) {
                             self.send_move(left, pos, keys, true);
                         }
                         if let Some(tab) = over {
@@ -3035,16 +3247,16 @@ impl Shell {
                         }
                     }
                 }
-                self.pointer.over = over;
+                self.window.pointer.over = over;
             }
             WindowEvent::CursorLeft { .. } => {
-                if let Some((tab, pos)) = self.pointer.over.zip(self.pointer.pos).filter(|_| self.pointer.captured.is_none()) {
-                    self.send_move(tab, pos, self.pointer.keys, true);
+                if let Some((tab, pos)) = self.window.pointer.over.zip(self.window.pointer.pos).filter(|_| self.window.pointer.captured.is_none()) {
+                    self.send_move(tab, pos, self.window.pointer.keys, true);
                 }
-                self.pointer.over = None;
+                self.window.pointer.over = None;
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                let Some(pos) = self.pointer.pos else {
+                let Some(pos) = self.window.pointer.pos else {
                     return;
                 };
                 let pressed = *state == ElementState::Pressed;
@@ -3063,11 +3275,11 @@ impl Shell {
                     _ => return,
                 };
                 // Нажатие — странице под курсором (или той, что уже держит мышь); отпускание — ей же.
-                let Some(tab) = self.pointer.captured.or(over.filter(|_| pressed)) else {
+                let Some(tab) = self.window.pointer.captured.or(over.filter(|_| pressed)) else {
                     return;
                 };
-                self.tooltip = None;
-                let pointer = &mut self.pointer;
+                self.window.tooltip = None;
+                let pointer = &mut self.window.pointer;
                 let count = if pressed {
                     let now = Instant::now();
                     let count = match pointer.last_click {
@@ -3099,27 +3311,27 @@ impl Shell {
                 }
                 if pressed {
                     self.focus_page();
-                } else if self.pointer.captured.is_none() && over != Some(tab) {
+                } else if self.window.pointer.captured.is_none() && over != Some(tab) {
                     // Отпустили вне своей страницы: курсор с неё ушёл.
-                    self.send_move(tab, pos, self.pointer.keys, true);
+                    self.send_move(tab, pos, self.window.pointer.keys, true);
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let Some((pos, tab)) = self.pointer.pos.and_then(|pos| Some((pos, self.pane_at(pos)?))) else {
+                let Some((pos, tab)) = self.window.pointer.pos.and_then(|pos| Some((pos, self.pane_at(pos)?))) else {
                     return;
                 };
                 let (x, y) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => (x * WHEEL_NOTCH, y * WHEEL_NOTCH),
                     MouseScrollDelta::PixelDelta(delta) => (delta.x as f32 / scale, delta.y as f32 / scale),
                 };
-                if let Some((host, event)) = self.pane_event(tab, pos, self.pointer.keys) {
+                if let Some((host, event)) = self.pane_event(tab, pos, self.window.pointer.keys) {
                     host.send_mouse_wheel_event(Some(&event), x.round() as i32, y.round() as i32);
                 }
-                self.tooltip = None;
+                self.window.tooltip = None;
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 let state = modifiers.state();
-                self.pointer.keys = [
+                self.window.pointer.keys = [
                     (state.shift_key(), osr::EVENTFLAG_SHIFT_DOWN),
                     (state.control_key(), osr::EVENTFLAG_CONTROL_DOWN),
                     (state.alt_key(), osr::EVENTFLAG_ALT_DOWN),
@@ -3134,7 +3346,7 @@ impl Shell {
 
     /// Видеокарта потеряна: новое устройство (тот же адаптер, если он ещё есть), всё заново.
     fn recover_gpu(&mut self) {
-        let Some(gfx) = &mut self.gfx else {
+        let Some(gfx) = &mut self.window.gfx else {
             return;
         };
         let software = gfx.gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu;
@@ -3148,9 +3360,13 @@ impl Shell {
         // Chromium остаётся на адаптере, выбранном при запуске: с другого кадры не открыть.
         let same_adapter = gpu.luid == prefer;
         let shared = gpu.shared_textures && same_adapter;
+        for window in self.windows.values_mut() {
+            window.morph = None;
+            if let Some(gfx) = &mut window.gfx { gfx.rebuild(gpu.clone()); }
+        }
         gfx.rebuild(gpu);
         crate::log!("GPU recovered, shared textures: {shared}");
-        self.morph = None;
+        self.window.morph = None;
         if let Some(osr) = self.engine.osr() {
             if osr.set_device(device, shared && osr.shared_textures()) {
                 self.engine.restart_pages();
@@ -3166,6 +3382,20 @@ impl Shell {
     }
 
     fn on_close_requested(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "windows")]
+        { self.window.extension_popup = None; }
+        if let Some(next) = self.focused.filter(|id| self.windows.contains_key(id)).or_else(|| self.windows.keys().next().copied()) {
+            let closed = self.window.serial;
+            let id = self.window.id().expect("open window");
+            if self.engine.is_private() { self.engine.leave_private(); }
+            self.use_window(next);
+            self.windows.remove(&id);
+            self.engine.forget_window(closed);
+            if let Some(api) = platform::ExtensionWindows::get() { api.remove(closed); }
+            if self.focused == Some(id) { self.focused = Some(next); }
+            self.on_tabs_changed();
+            return;
+        }
         // Выход — когда закроются все вкладки (`TabClosed`): страницы могут спросить onbeforeunload.
         self.save_session();
         if !self.engine.close_all() {
@@ -3174,44 +3404,41 @@ impl Shell {
     }
 }
 
-impl ApplicationHandler<AppEvent> for Shell {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.gfx.is_some() {
-            return;
-        }
-        let Some(gpu) = self.pending_gpu.take() else {
-            return;
-        };
+impl Shell {
+    fn open_window(&mut self, event_loop: &ActiveEventLoop, gpu: Gpu) {
         let gfx = Gfx::new(event_loop, gpu);
         let proxy = self.proxy.clone();
+        let id = gfx.window().id();
         gfx.ctx().set_request_repaint_callback(move |info| {
-            let _ = proxy.send_event(AppEvent::Repaint(info.delay));
+            let _ = proxy.send_event(AppEvent::Repaint(id, info.delay));
         });
-        self.monitor = gfx.window().current_monitor();
-        let frame_rate = monitor_frame_rate(self.monitor.as_ref());
+        self.window.monitor = gfx.window().current_monitor();
+        let frame_rate = monitor_frame_rate(self.window.monitor.as_ref());
         let device = osr::Device {
             device: gfx.gpu.device.clone(),
             queue: gfx.gpu.queue.clone(),
             generation: gfx.gpu.generation,
         };
-        let osr = osr::Osr::new(device, gfx.gpu.shared_textures, frame_rate, self.proxy.clone());
-        self.engine.attach_osr(osr);
-        self.dnd = Dnd::register(gfx.window(), self.engine.clone()).map(Rc::new);
+        if self.engine.osr().is_none() {
+            let osr = osr::Osr::new(device, gfx.gpu.shared_textures, frame_rate, self.proxy.clone());
+            self.engine.attach_osr(osr);
+        }
+        self.window.dnd = Dnd::register(gfx.window(), self.engine.clone()).map(Rc::new);
         let proxy = self.proxy.clone();
-        platform::on_maximize_request(move || {
-            let _ = proxy.send_event(AppEvent::Command(Command::ToggleMaximize));
+        platform::on_maximize_request(gfx.window(), move || {
+            let _ = proxy.send_event(AppEvent::WindowCommand(id, Command::ToggleMaximize));
         });
         let proxy = self.proxy.clone();
-        platform::on_move_end(move || {
-            let _ = proxy.send_event(AppEvent::MoveEnded);
+        platform::on_move_end(gfx.window(), move || {
+            let _ = proxy.send_event(AppEvent::MoveEnded(id));
         });
-        self.gfx = Some(gfx);
+        self.window.gfx = Some(gfx);
         // Скрытое окно не получает WM_PAINT: первый кадр рисуем напрямую, он же его покажет.
         self.redraw();
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        if self.gfx.as_ref().is_some_and(|gfx| gfx.is_curtain(id)) {
+    fn handle_window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.window.gfx.as_ref().is_some_and(|gfx| gfx.is_curtain(id)) {
             return;
         }
         // `PILOT_TEST_INPUT=1`: посланный тестом ввод. Настоящий курсор не над окном, и Windows сразу
@@ -3225,7 +3452,7 @@ impl ApplicationHandler<AppEvent> for Shell {
             WindowEvent::RedrawRequested => return self.redraw(),
             WindowEvent::Resized(size) => {
                 self.note(&format!("resized {}x{}", size.width, size.height));
-                if let Some(gfx) = &mut self.gfx {
+                if let Some(gfx) = &mut self.window.gfx {
                     gfx.resize(size.width, size.height);
                 }
             }
@@ -3240,7 +3467,7 @@ impl ApplicationHandler<AppEvent> for Shell {
                 state: ElementState::Pressed,
                 ..
             } => {
-                let on_page = self.pointer.pos.is_some_and(|pos| self.pane_at(pos).is_some());
+                let on_page = self.window.pointer.pos.is_some_and(|pos| self.pane_at(pos).is_some());
                 if !on_page {
                     self.focus_shell();
                 }
@@ -3248,7 +3475,7 @@ impl ApplicationHandler<AppEvent> for Shell {
             WindowEvent::CursorEntered { .. } => {
                 // winit молчит о позиции, если курсор вернулся в ту же точку, откуда ушёл:
                 // без неё egui не увидит курсор у левого края и не выдвинет сайдбар.
-                if let Some(gfx) = &mut self.gfx {
+                if let Some(gfx) = &mut self.window.gfx {
                     if let Some((x, y)) = platform::cursor_position(gfx.window()) {
                         let scale = gfx.ctx().pixels_per_point();
                         let pos = egui::pos2(x as f32 / scale, y as f32 / scale);
@@ -3256,10 +3483,10 @@ impl ApplicationHandler<AppEvent> for Shell {
                     }
                 }
             }
-            WindowEvent::Focused(false) => self.focus_in_shell = false,
+            WindowEvent::Focused(false) => self.window.focus_in_shell = false,
             WindowEvent::Focused(true) => {
                 // Возврат в окно (Alt+Tab) отдаёт клавиатуру странице.
-                if !self.focus_in_shell && !self.sidebar.is_editing() {
+                if !self.window.focus_in_shell && !self.window.sidebar.is_editing() {
                     self.focus_page();
                 }
             }
@@ -3267,50 +3494,51 @@ impl ApplicationHandler<AppEvent> for Shell {
         }
 
         self.page_mouse(&event);
-        if let Some(gfx) = &mut self.gfx {
+        if let Some(gfx) = &mut self.window.gfx {
             if gfx.on_window_event(&event) {
                 gfx.window().request_redraw();
             }
         }
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
+    fn handle_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::Pump(delay) if delay <= 0 => self.pump(),
             AppEvent::Pump(delay) => {
                 let at = Instant::now() + Duration::from_millis(delay as u64);
                 self.next_pump = self.next_pump.min(at);
             }
-            AppEvent::Repaint(delay) => {
+            AppEvent::NewWindow(..) => unreachable!(),
+            AppEvent::Repaint(_, delay) => {
                 // egui просит «ещё кадр» сразу (анимация, значок загрузки): чаще кадра монитора
                 // рисовать незачем, а без этого окно перерисовывалось тысячи раз в секунду.
-                let frame = Duration::from_secs(1) / monitor_frame_rate(self.monitor.as_ref()) as u32;
-                if let Some(at) = Instant::now().checked_add(delay).map(|at| at.max(self.last_redraw + frame)) {
-                    self.next_repaint = Some(self.next_repaint.map_or(at, |next| next.min(at)));
+                let frame = Duration::from_secs(1) / monitor_frame_rate(self.window.monitor.as_ref()) as u32;
+                if let Some(at) = Instant::now().checked_add(delay).map(|at| at.max(self.window.last_redraw + frame)) {
+                    self.window.next_repaint = Some(self.window.next_repaint.map_or(at, |next| next.min(at)));
                 }
             }
             AppEvent::ContextReady => {
                 self.context_ready = true;
                 self.request_redraw();
             }
-            AppEvent::TabsChanged => self.on_tabs_changed(),
+            AppEvent::TabsChanged => self.refresh_all_tabs(),
             AppEvent::BrowserReady(tab) => {
                 if let Some(messages) = self.dev_tools_pending.remove(&tab) {
                     crate::log!("tab {tab}: {} DevTools messages sent after the page appeared", messages.len());
                     self.send_dev_tools_all(tab, messages);
                 }
             }
-            AppEvent::TabClosed => {
+            AppEvent::TabClosed(_) => {
                 if self.engine.is_empty() && self.engine.is_exiting() {
                     return event_loop.exit();
                 }
-                self.on_tabs_changed();
-                if !self.sidebar.is_editing() {
+                self.refresh_all_tabs();
+                if !self.window.sidebar.is_editing() {
                     self.focus_page();
                 }
             }
             AppEvent::ImageCopied(image) => {
-                if let Some(gfx) = &self.gfx {
+                if let Some(gfx) = &self.window.gfx {
                     let note = match image {
                         Some(image) => {
                             gfx.ctx().copy_image(image);
@@ -3318,24 +3546,31 @@ impl ApplicationHandler<AppEvent> for Shell {
                         }
                         None => tr!("Не удалось скопировать изображение", "Couldn't copy the image"),
                     };
-                    self.sidebar.toast(note);
+                    self.window.sidebar.toast(note);
                     gfx.window().request_redraw();
                 }
             }
             AppEvent::Favicon(tab, icon) => {
                 let (image, png) = icon.unzip();
-                if let Some(png) = png.filter(|png| !png.is_empty() && !self.engine.is_private_tab(tab)) {
+                let private = self.engine.private_owner(tab);
+                if let Some(png) = png.filter(|png| !png.is_empty() && private.is_none()) {
                     let view = self.engine.view();
                     if let Some(tab) = view.tabs.iter().find(|info| info.id == tab) {
                         self.favicons.save(&tab.page.url, &png);
                     }
                 }
-                if let Some(gfx) = &self.gfx {
-                    self.sidebar.set_icon(gfx.ctx(), tab, image);
-                    gfx.window().request_redraw();
+                for window in std::iter::once(&mut self.window).chain(self.windows.values_mut()) {
+                    if private.is_some_and(|owner| owner != window.serial) { continue; }
+                    if let Some(gfx) = &window.gfx {
+                        window.sidebar.set_icon(gfx.ctx(), tab, image.clone());
+                        gfx.window().request_redraw();
+                    }
                 }
             }
-            AppEvent::PageFrame | AppEvent::MoveEnded => self.request_redraw(),
+            AppEvent::RefreshWindows => self.request_all_windows(),
+            AppEvent::PageFrame(tab) if self.pane_rect(tab).is_some() => self.request_redraw(),
+            AppEvent::PageFrame(_) => {}
+            AppEvent::MoveEnded(_) => self.request_redraw(),
             AppEvent::Tooltip(tab, text) => self.set_tooltip(tab, text),
             AppEvent::Fullscreen(tab, true) if self.engine.panes().iter().any(|(pane, _)| *pane == tab) => {
                 // Видео из панели разделения: на весь экран — одна она, выход — обратно в панель.
@@ -3351,39 +3586,43 @@ impl ApplicationHandler<AppEvent> for Shell {
             }
             AppEvent::Fullscreen(tab, false) => {
                 self.note("page-fullscreen-off");
-                if self.fullscreen == Some(tab) {
+                if self.window.fullscreen == Some(tab) {
                     self.leave_fullscreen(true);
                 }
             }
-            AppEvent::ImeCaret => self.request_redraw(),
+            AppEvent::ImeCaret(_) => self.request_redraw(),
             AppEvent::Video(tab, Some(video)) => {
                 self.note(&format!("video {:?} vp={:.3}", video.rect, video.viewport));
                 self.videos.insert(tab, video);
             }
             AppEvent::DevTools(tab, messages) => self.send_dev_tools_all(tab, messages),
             AppEvent::Password(tab, signal) => self.password_signal(tab, signal),
-            AppEvent::Verified(verified) => {
-                let action = self.after_verify.take();
+            AppEvent::Verified(_, verified) => {
+                let action = self.window.after_verify.take();
                 if verified {
-                    self.verified_until = Some(Instant::now() + VERIFIED_FOR);
+                    self.window.verified_until = Some(Instant::now() + VERIFIED_FOR);
                     if let Some(action) = action {
                         self.run_guarded(action);
                     }
                 } else {
                     crate::log!("passwords: verification declined");
-                    self.sidebar.toast(tr!("Не подтверждено — пароли скрыты", "Not confirmed — passwords stay hidden"));
+                    self.window.sidebar.toast(tr!("Не подтверждено — пароли скрыты", "Not confirmed — passwords stay hidden"));
                 }
                 self.request_redraw();
             }
             AppEvent::PasswordsRead(path, result) => self.passwords_read(path, result),
             AppEvent::PasswordsSaved(note) => {
-                self.sidebar.set_import_note(Some((note, None)));
+                self.window.sidebar.set_import_note(Some((note, None)));
                 self.request_redraw();
             }
             AppEvent::World(tab) => self.apply_cosmetic(tab),
-            AppEvent::Download(download) => {
+            AppEvent::Download(tab, download) => {
+                if download.private && (!self.engine.is_private() || self.engine.private_owner(tab) != Some(self.window.serial)) {
+                    return;
+                }
+                let downloads = if download.private { &mut self.window.private_downloads } else { &mut self.downloads };
                 // Подсказка — на смене состояния: началась, закончилась.
-                let note = match (self.downloads.state_of(download.id), download.state) {
+                let note = match (downloads.state_of(download.id), download.state) {
                     (None, downloads::State::Active) => Some(tr!("Загружается", "Downloading")),
                     (None | Some(downloads::State::Active), downloads::State::Done) => Some(tr!("Загружено", "Downloaded")),
                     (None | Some(downloads::State::Active), downloads::State::Failed) => Some(tr!("Не загрузилось", "Download failed")),
@@ -3391,26 +3630,28 @@ impl ApplicationHandler<AppEvent> for Shell {
                 };
                 if let Some(note) = note {
                     crate::log!("download: {note} {} ({})", download.path.display(), download.status());
-                    self.sidebar.toast(&format!("{note}: {}", download.name()));
+                    self.window.sidebar.toast(&format!("{note}: {}", download.name()));
                 }
                 let finished = download.state != downloads::State::Active;
-                self.downloads.update(download);
+                let private = download.private;
+                downloads.update(download);
                 if finished {
                     self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
                 }
-                self.request_redraw();
+                if private { self.request_redraw(); } else { self.request_all_windows(); }
             }
             AppEvent::CookiesCollected(site, entries) => self.save_cookies(site, entries),
-            AppEvent::CookiesSaved(note) => self.sidebar.toast(&note),
+            AppEvent::CookiesSaved(note) => self.window.sidebar.toast(&note),
             AppEvent::DownloadFolder(path) => {
                 self.settings.download_folder = path.to_string_lossy().into_owned();
                 downloads::set_folder(&path);
                 self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
                 self.request_redraw();
             }
+            AppEvent::Permission(ask) if !self.engine.contains(ask.tab) => self.engine.answer(ask.id, None),
             AppEvent::Permission(ask) => {
                 // Пока вопрос ждал в очереди, на него мог появиться ответ.
-                match permissions::decided(&ask.origin, &ask.kinds) {
+                match permissions::decided(self.engine.private_owner(ask.tab), &ask.origin, &ask.kinds) {
                     Some(allow) => self.engine.answer(ask.id, Some(allow)),
                     None => {
                         self.asks.push(ask);
@@ -3445,12 +3686,12 @@ impl ApplicationHandler<AppEvent> for Shell {
                 }
             }
             AppEvent::PageMenu(menu) => {
-                if self.engine.panes().iter().any(|(pane, _)| *pane == menu.tab) && self.fullscreen.is_none() {
+                if self.engine.panes().iter().any(|(pane, _)| *pane == menu.tab) && self.window.fullscreen.is_none() {
                     self.activate_pane(menu.tab);
                     // Клавиатура — меню (Esc), после выбора вернётся странице.
                     self.focus_shell();
-                    let at = self.page_area.min + egui::vec2(menu.x, menu.y);
-                    self.sidebar.open_page_menu(menu, at);
+                    let at = self.window.page_area.min + egui::vec2(menu.x, menu.y);
+                    self.window.sidebar.open_page_menu(menu, at);
                     self.request_redraw();
                 }
             }
@@ -3469,7 +3710,7 @@ impl ApplicationHandler<AppEvent> for Shell {
                 }
             }
             AppEvent::Layout(tab, after, layout) => {
-                if let Some(flip) = self.morph.as_mut().and_then(|morph| morph.flip.as_mut()).filter(|flip| flip.tab == tab) {
+                if let Some(flip) = self.window.morph.as_mut().and_then(|morph| morph.flip.as_mut()).filter(|flip| flip.tab == tab) {
                     if !after {
                         flip.before.get_or_insert(layout);
                     } else if flip.after.as_ref().is_none_or(|(_, latest, _)| *latest != layout) {
@@ -3484,11 +3725,11 @@ impl ApplicationHandler<AppEvent> for Shell {
                 self.videos.remove(&tab);
             }
             AppEvent::FindResult { tab, active, count, final_update } => {
-                if self.find_tab.as_ref().is_some_and(|(id, _)| *id == tab) {
-                    self.sidebar.set_find_result(Some((active, count)));
+                if self.window.find_tab.as_ref().is_some_and(|(id, _)| *id == tab) {
+                    self.window.sidebar.set_find_result(Some((active, count)));
                     self.request_redraw();
                 }
-                if let Some((at, first)) = &mut self.find_at {
+                if let Some((at, first)) = &mut self.window.find_at {
                     let first = *first.get_or_insert_with(|| at.elapsed());
                     if final_update {
                         let all = at.elapsed().as_millis();
@@ -3513,7 +3754,7 @@ impl ApplicationHandler<AppEvent> for Shell {
                     self.capturing.remove(&tab);
                 }
             }
-            AppEvent::StartDrag => self.drag_from_page(),
+            AppEvent::StartDrag(_) => self.drag_from_page(),
             AppEvent::Cursor(tab, icon) => {
                 if self.placed.contains_key(&tab) {
                     self.cursors.insert(tab, icon);
@@ -3524,23 +3765,87 @@ impl ApplicationHandler<AppEvent> for Shell {
             AppEvent::GpuLost(_) => {}
             AppEvent::SharedTexturesFailed => {
                 crate::log!("shared textures unavailable, pages switch to CPU frames");
-                self.morph = None;
+                self.window.morph = None;
                 self.engine.restart_pages();
             }
-            AppEvent::Command(command) => self.command(command),
+            AppEvent::Command(command) | AppEvent::WindowCommand(_, command) => self.command(command),
         }
     }
 
+}
+
+impl ApplicationHandler<AppEvent> for Shell {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(gpu) = self.pending_gpu.take() {
+            self.open_window(event_loop, gpu);
+            self.focused = self.window.id();
+            self.restore_focus();
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if !self.use_window(id) { return; }
+        if matches!(event, WindowEvent::Focused(true)) && self.focused != Some(id) {
+            let previous = self.focused.replace(id);
+            if let Some(previous) = previous.filter(|id| self.use_window(*id)) {
+                debug_assert_ne!(previous, id);
+                self.publish_extension_window();
+                self.use_window(id);
+            }
+            self.publish_extension_window();
+        }
+        self.handle_window_event(event_loop, id, event);
+        self.restore_focus();
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
+        match &event {
+            AppEvent::NewWindow(from, space) => {
+                if !self.use_window(*from) { return; }
+                let Some(gpu) = self.window.gfx.as_ref().map(|gfx| gfx.gpu.clone()) else { return };
+                let Some(current) = self.window.id() else { return };
+                let previous = self.focused.take();
+                if let Some(id) = previous.filter(|id| self.use_window(*id)) {
+                    self.publish_extension_window();
+                    if id != current { self.use_window(current); }
+                }
+                let next = BrowserWindow::new(self.next_window, self.dev);
+                self.next_window += 1;
+                self.windows.insert(current, std::mem::replace(&mut self.window, next));
+                self.engine.open_window(self.window.serial, *space);
+                self.open_window(event_loop, gpu);
+                self.load_favicons();
+                self.focused = self.window.id();
+                self.publish_extension_window();
+                self.focus_address(true);
+                self.restore_focus();
+                return;
+            }
+            AppEvent::Verified(id, _) | AppEvent::Repaint(id, _) | AppEvent::MoveEnded(id) | AppEvent::WindowCommand(id, _) => {
+                if !self.use_window(*id) { return; }
+            }
+            AppEvent::TabClosed(owner) => { self.use_owner(*owner); }
+            _ => {
+                if let Some(owner) = event.source_tab().and_then(|tab| self.engine.owner(tab)) {
+                    self.use_owner(owner);
+                }
+            }
+        }
+        self.handle_event(event_loop, event);
+        self.restore_focus();
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if std::mem::take(&mut self.close_requested) {
+        if let Some((&id, _)) = self.windows.iter().find(|(_, window)| window.close_requested) { self.use_window(id); }
+        if std::mem::take(&mut self.window.close_requested) {
             self.on_close_requested(event_loop);
         }
         let now = Instant::now();
         if now >= self.next_pump {
             self.pump();
         }
-        if self.next_repaint.is_some_and(|at| now >= at) {
-            self.next_repaint = None;
+        if self.window.next_repaint.is_some_and(|at| now >= at) {
+            self.window.next_repaint = None;
             self.request_redraw();
         }
         if self.started && now >= self.tidy_at {
@@ -3551,7 +3856,7 @@ impl ApplicationHandler<AppEvent> for Shell {
         }
         if self.gpu_loss_at.is_some_and(|at| now >= at) {
             self.gpu_loss_at = None;
-            if let Some(gfx) = &self.gfx {
+            if let Some(gfx) = &self.window.gfx {
                 crate::log!("PILOT_GPU_LOSS_AFTER: destroying the GPU device");
                 gfx.gpu.device.destroy();
                 // Потерю wgpu замечает при обращении к устройству, как после сбоя драйвера.
@@ -3559,7 +3864,14 @@ impl ApplicationHandler<AppEvent> for Shell {
                 self.request_redraw();
             }
         }
-        let wake = [self.next_repaint, self.save_at, self.gpu_loss_at, Some(self.tidy_at)]
+        for window in self.windows.values_mut() {
+            if window.next_repaint.is_some_and(|at| now >= at) {
+                window.next_repaint = None;
+                if let Some(gfx) = &window.gfx { gfx.window().request_redraw(); }
+            }
+        }
+        let other = self.windows.values().filter_map(|window| window.next_repaint).min();
+        let wake = [other, self.window.next_repaint, self.save_at, self.gpu_loss_at, Some(self.tidy_at)]
             .into_iter()
             .flatten()
             .fold(self.next_pump, Instant::min);

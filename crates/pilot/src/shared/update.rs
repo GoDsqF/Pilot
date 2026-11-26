@@ -154,7 +154,7 @@ fn set_status(status: Status) {
         }
         *current = status;
     }
-    let _ = state.proxy.send_event(AppEvent::Repaint(Duration::ZERO));
+    let _ = state.proxy.send_event(AppEvent::RefreshWindows);
 }
 
 /// Раз в полминуты из потока интерфейса CEF: пора — проверить; `auto` — настройка пользователя.

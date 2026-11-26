@@ -131,6 +131,7 @@ fn is_punctuation(key: Key) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Action {
+    NewWindow,
     NewTab,
     ReopenClosed,
     CloseTab,
@@ -208,6 +209,7 @@ macro_rules! entry {
 }
 
 pub const ENTRIES: &[Entry] = &[
+    entry!(NewWindow, "new_window", Tabs, "Новое окно", "New window", [ctrl(Key::N)]),
     entry!(NewTab, "new_tab", Tabs, "Новая вкладка", "New tab", [ctrl(Key::T)]),
     entry!(ReopenClosed, "reopen_closed", Tabs, "Вернуть закрытую вкладку", "Reopen closed tab", [ctrl_shift(Key::T)]),
     entry!(CloseTab, "close_tab", Tabs, "Закрыть вкладку", "Close tab", [ctrl(Key::W), ctrl(Key::F4)]),
@@ -247,6 +249,7 @@ impl Action {
     pub fn command(self) -> Command {
         use Command::*;
         match self {
+            Action::NewWindow => NewWindow(None),
             Action::NewTab => NewTab,
             Action::ReopenClosed => ReopenClosed,
             Action::CloseTab => Close(None),
@@ -490,7 +493,7 @@ mod tests {
         assert_eq!(press(Key::J), Some(Command::OpenDownloads));
         assert_eq!(press(Key::F), Some(Command::Find));
         assert_eq!(shortcut(true, true, false, Key::N), Some(Command::TogglePrivate));
-        assert_eq!(press(Key::N), None);
+        assert_eq!(press(Key::N), Some(Command::NewWindow(None)));
         assert_eq!(shortcut(false, false, false, Key::F3), Some(Command::FindAgain(true)));
         assert_eq!(shortcut(false, true, false, Key::F3), Some(Command::FindAgain(false)));
         assert_eq!(press(Key::G), Some(Command::FindAgain(true)));

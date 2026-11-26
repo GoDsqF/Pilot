@@ -138,9 +138,9 @@ fn decisions() -> &'static Mutex<Decisions> {
     DECISIONS.get_or_init(Default::default)
 }
 
-/// Решения на сеанс: «только сейчас» и ответы в инкогнито. Не на диск.
-fn session() -> &'static Mutex<Decisions> {
-    static SESSION: OnceLock<Mutex<Decisions>> = OnceLock::new();
+/// `None` — общий обычный профиль; `Some(window)` — отдельный сеанс инкогнито.
+fn session() -> &'static Mutex<HashMap<Option<u64>, Decisions>> {
+    static SESSION: OnceLock<Mutex<HashMap<Option<u64>, Decisions>>> = OnceLock::new();
     SESSION.get_or_init(Default::default)
 }
 
@@ -150,10 +150,11 @@ pub fn configure(decided: &Decisions) {
 }
 
 /// Решение на сеанс; `None` — снять.
-pub fn set_session(origin: &str, kinds: &[Kind], allow: Option<bool>) {
-    let mut all = session().lock().unwrap();
+pub fn set_session(scope: Option<u64>, origin: &str, kinds: &[Kind], allow: Option<bool>) {
+    let mut sessions = session().lock().unwrap();
+    let all = sessions.entry(scope).or_default();
     match allow {
-        Some(allow) => remember(&mut all, origin, kinds, allow),
+        Some(allow) => remember(all, origin, kinds, allow),
         None => {
             if let Some(site) = all.get_mut(origin) {
                 for kind in kinds {
@@ -167,9 +168,14 @@ pub fn set_session(origin: &str, kinds: &[Kind], allow: Option<bool>) {
     }
 }
 
+pub fn clear_session(window: u64) {
+    session().lock().unwrap().remove(&Some(window));
+}
+
 /// Снять решения сеанса сайтов, которых больше нет ни в одной вкладке: что снято.
-pub fn expire_session(open: impl Fn(&str) -> bool) -> Vec<(String, Vec<&'static Kind>)> {
-    let mut all = session().lock().unwrap();
+pub fn expire_session(scope: Option<u64>, open: impl Fn(&str) -> bool) -> Vec<(String, Vec<&'static Kind>)> {
+    let mut sessions = session().lock().unwrap();
+    let Some(all) = sessions.get_mut(&scope) else { return Vec::new() };
     let gone: Vec<String> = all.keys().filter(|origin| !open(origin)).cloned().collect();
     gone.into_iter()
         .filter_map(|origin| {
@@ -190,9 +196,9 @@ pub enum State {
     BlockOnce,
 }
 
-pub fn state(origin: &str, kind: &Kind) -> State {
+pub fn state(scope: Option<u64>, origin: &str, kind: &Kind) -> State {
     let saved = decisions().lock().unwrap().get(origin).and_then(|site| site.get(kind.key)).copied();
-    let once = session().lock().unwrap().get(origin).and_then(|site| site.get(kind.key)).copied();
+    let once = session().lock().unwrap().get(&scope).and_then(|all| all.get(origin)).and_then(|site| site.get(kind.key)).copied();
     match (once, saved) {
         (Some(true), _) => State::AllowOnce,
         (Some(false), _) => State::BlockOnce,
@@ -204,11 +210,11 @@ pub fn state(origin: &str, kind: &Kind) -> State {
 
 /// Ответ без вопроса: `Some(true)` — все виды разрешены, `Some(false)` — хоть один запрещён,
 /// `None` — надо спросить. Решение сеанса важнее сохранённого.
-pub fn decided(origin: &str, kinds: &[Kind]) -> Option<bool> {
+pub fn decided(scope: Option<u64>, origin: &str, kinds: &[Kind]) -> Option<bool> {
     let all = decisions().lock().unwrap();
     let once = session().lock().unwrap();
     let site = all.get(origin);
-    let site_once = once.get(origin);
+    let site_once = once.get(&scope).and_then(|all| all.get(origin));
     let mut allowed = true;
     for kind in kinds {
         let decision = site_once.and_then(|site| site.get(kind.key)).or_else(|| site.and_then(|site| site.get(kind.key)));
@@ -304,16 +310,16 @@ mod tests {
         let mut decided = Decisions::new();
         remember(&mut decided, site, &camera, true);
         configure(&decided);
-        assert_eq!(super::decided(site, &camera), Some(true));
-        assert_eq!(super::decided(site, &both), None, "microphone not decided yet");
+        assert_eq!(super::decided(None, site, &camera), Some(true));
+        assert_eq!(super::decided(None, site, &both), None, "microphone not decided yet");
         remember(&mut decided, site, &from_media(1), false);
         configure(&decided);
-        assert_eq!(super::decided(site, &both), Some(false));
-        assert_eq!(super::decided("https://other.example", &camera), None);
+        assert_eq!(super::decided(None, site, &both), Some(false));
+        assert_eq!(super::decided(None, "https://other.example", &camera), None);
         let screen = from_media(8);
         remember(&mut decided, site, &screen, true);
         configure(&decided);
-        assert_eq!(super::decided(site, &screen), None, "screen is asked every time");
+        assert_eq!(super::decided(None, site, &screen), None, "screen is asked every time");
         configure(&Decisions::new());
     }
 
@@ -321,16 +327,19 @@ mod tests {
     fn session_decisions_expire_with_the_site() {
         let site = "https://maps.example";
         let location = from_prompt(1 << 8);
-        assert_eq!(super::decided(site, &location), None);
-        set_session(site, &location, Some(true));
-        assert_eq!(super::decided(site, &location), Some(true));
-        assert_eq!(state(site, &location[0]), State::AllowOnce);
-        assert!(expire_session(|origin| origin == site).is_empty(), "site still open");
-        let gone = expire_session(|_| false);
+        let scope = Some(123);
+        assert_eq!(super::decided(scope, site, &location), None);
+        set_session(scope, site, &location, Some(true));
+        assert_eq!(super::decided(scope, site, &location), Some(true));
+        assert_eq!(super::decided(None, site, &location), None);
+        assert_eq!(super::decided(Some(124), site, &location), None);
+        assert_eq!(state(scope, site, &location[0]), State::AllowOnce);
+        assert!(expire_session(scope, |origin| origin == site).is_empty(), "site still open");
+        let gone = expire_session(scope, |_| false);
         assert_eq!(gone.len(), 1);
         assert_eq!(gone[0].1[0].key, "location");
-        assert_eq!(super::decided(site, &location), None);
-        assert_eq!(state(site, &location[0]), State::Ask);
+        assert_eq!(super::decided(scope, site, &location), None);
+        assert_eq!(state(scope, site, &location[0]), State::Ask);
     }
 
     #[test]

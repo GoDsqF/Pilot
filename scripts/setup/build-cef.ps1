@@ -7,6 +7,7 @@
 # (e.g. cef 156.4.0+156.0.26 -> cef_binary_156.0.26+g8ea0c73+chromium-156.0.8078.88).
 #
 #   -NoBuild   only fetch/update sources      -NoUpdate   only build what is already fetched
+#   -ExperimentalExtensions   add the experimental Pilot window/extension API bridge
 # Runs at below-normal priority: the PC stays usable. Result: <Root>\chromium_git\chromium\src\
 # cef\binary_distrib\cef_binary_<version>_windows64_minimal (point CEF_PATH there).
 param(
@@ -14,7 +15,8 @@ param(
     [string]$Branch = "8078",
     [string]$Commit = "8ea0c73",
     [switch]$NoBuild,
-    [switch]$NoUpdate
+    [switch]$NoUpdate,
+    [switch]$ExperimentalExtensions
 )
 # Not "Stop": PowerShell 5.1 turns any stderr line of a native tool (git progress) into a
 # terminating error. Exit codes are checked explicitly instead.
@@ -96,6 +98,7 @@ function Set-LinkOptimization {
 # Sources first, then our build setting, then the build: an update rewrites CEF's files.
 if (-not $NoUpdate) { Invoke-Automate @("--no-build", "--no-distrib") }
 if (-not $NoBuild) {
+    & "$PSScriptRoot\apply-cef-patches.ps1" -Source "$Root\chromium_git\chromium\src" -ExperimentalExtensions:$ExperimentalExtensions
     Set-LinkOptimization
     Invoke-Automate @("--no-update", "--force-build", "--force-distrib")
 }

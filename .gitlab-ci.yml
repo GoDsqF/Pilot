@@ -1,0 +1,41 @@
+windows-bundle:
+  image: rust:1.100-trixie
+  stage: build
+  rules:
+    - if: '$CI_COMMIT_REF_PROTECTED == "true" && $PILOT_CEF_PACKAGE_VERSION && $PILOT_CEF_SHA256'
+      when: manual
+    - if: '($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api") && $PILOT_CEF_PACKAGE_VERSION && $PILOT_CEF_SHA256'
+      when: manual
+  allow_failure: true
+  timeout: 1h
+  variables:
+    XWIN_ARCH: x86_64
+    CARGO_INCREMENTAL: "0"
+    DEBIAN_FRONTEND: noninteractive
+    LIBCLANG_PATH: /usr/lib/llvm-19/lib
+  script:
+    - apt-get update -qq
+    - apt-get install -y --no-install-recommends clang-19 lld-19 llvm-19 libclang-19-dev cmake ninja-build ca-certificates curl
+    - export PATH="/usr/lib/llvm-19/bin:$PATH"
+    - if ! command -v clang-cl >/dev/null; then ln -s "$(command -v clang-19)" /usr/local/bin/clang-cl; fi
+    - rustup target add x86_64-pc-windows-msvc
+    - cargo install cargo-xwin --version 0.24.1 --locked
+    - |
+      set -eu
+      case "$PILOT_CEF_PACKAGE_VERSION" in
+        ""|*[!a-zA-Z0-9.+-]*) echo "Invalid CEF package version" >&2; exit 1 ;;
+      esac
+      printf '%s\n' "$PILOT_CEF_SHA256" | grep -Eq '^[a-fA-F0-9]{64}$'
+      export CEF_PATH="$CI_PROJECT_DIR/target/cef-ci"
+      mkdir -p "$CEF_PATH"
+      curl --fail --silent --show-error --retry 2 --header "JOB-TOKEN: $CI_JOB_TOKEN" \
+        "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/pilot-cef/$PILOT_CEF_PACKAGE_VERSION/cef-windows-x64.tar.gz" \
+        -o target/cef-windows-x64.tar.gz
+      printf '%s  %s\n' "$PILOT_CEF_SHA256" target/cef-windows-x64.tar.gz | sha256sum -c -
+      tar -xzf target/cef-windows-x64.tar.gz --no-same-owner --no-same-permissions -C "$CEF_PATH"
+      bash scripts/build-windows-cross.sh target/bundle-ci
+  artifacts:
+    name: "pilot-windows-x64-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - target/bundle-ci/
+    expire_in: 3 days

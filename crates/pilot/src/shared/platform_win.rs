@@ -36,6 +36,153 @@ pub fn parent_handle(window: &Window) -> sys::cef_window_handle_t {
     sys::HWND(hwnd(window).cast())
 }
 
+/// Optional ABI of Pilot's experimental CEF build. Stock CEF has no such exports.
+pub struct ExtensionWindows {
+    window: unsafe extern "C" fn(u64, i32, i32),
+    tab: unsafe extern "C" fn(i32, u64, i32, i32, i32),
+}
+
+type ExtensionItem = unsafe extern "C" fn(*mut core::ffi::c_void, *const core::ffi::c_char, *const core::ffi::c_char);
+type ListExtensionActions = unsafe extern "C" fn(i32, *mut core::ffi::c_void, ExtensionItem);
+type ClickExtensionAction = unsafe extern "C" fn(i32, *const core::ffi::c_char, *mut core::ffi::c_void, ExtensionItem);
+type ExtensionInstallDone = unsafe extern "C" fn(u64, i32, *const core::ffi::c_char);
+type InstallExtension = unsafe extern "C" fn(i32, *const core::ffi::c_char, u64, ExtensionInstallDone);
+type ExtensionInstallCallbacks = std::collections::HashMap<u64, Box<dyn FnOnce(bool)>>;
+
+thread_local! {
+    static EXTENSION_INSTALLS: std::cell::RefCell<ExtensionInstallCallbacks> = Default::default();
+}
+
+/// Separate capability: older Pilot CEF builds may only support window snapshots.
+pub struct ExtensionActions {
+    list: ListExtensionActions,
+    click: Option<ClickExtensionAction>,
+    install: Option<InstallExtension>,
+}
+
+impl ExtensionActions {
+    pub fn get() -> Option<&'static Self> {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        static API: std::sync::OnceLock<Option<ExtensionActions>> = std::sync::OnceLock::new();
+        API.get_or_init(|| {
+            let lib: Vec<u16> = "libcef.dll\0".encode_utf16().collect();
+            // SAFETY: CEF holds the module, and the versioned export has this signature.
+            unsafe {
+                let module = GetModuleHandleW(lib.as_ptr());
+                if module.is_null() {
+                    return None;
+                }
+                let list = GetProcAddress(module, c"pilot_extension_actions_v1".as_ptr().cast())?;
+                let click = GetProcAddress(module, c"pilot_extension_click_v1".as_ptr().cast());
+                let install = GetProcAddress(module, c"pilot_extension_install_v1".as_ptr().cast());
+                Some(Self {
+                    list: std::mem::transmute::<_, ListExtensionActions>(list),
+                    click: click.map(|entry| std::mem::transmute::<_, ClickExtensionAction>(entry)),
+                    install: install.map(|entry| std::mem::transmute::<_, InstallExtension>(entry)),
+                })
+            }
+        }).as_ref()
+    }
+
+    pub fn list(&self, browser: &Browser) -> Vec<(String, String)> {
+        let mut items: Vec<(String, String)> = Vec::new();
+        // SAFETY: called on the CEF UI thread. The bridge does not retain the callback or context.
+        unsafe { (self.list)(browser.identifier(), std::ptr::from_mut(&mut items).cast(), append_extension_item) }
+        items.sort_by(|(id1, name1), (id2, name2)| name1.cmp(name2).then_with(|| id1.cmp(id2)));
+        items
+    }
+
+    pub fn click(&self, browser: &Browser, id: &str) -> Option<(String, String)> {
+        let click = self.click?;
+        let id = std::ffi::CString::new(id).ok()?;
+        let mut popup: Vec<(String, String)> = Vec::new();
+        // SAFETY: called on the CEF UI thread. The bridge invokes the callback synchronously
+        // only if the action has a popup; otherwise it handles the click itself.
+        unsafe { click(browser.identifier(), id.as_ptr(), std::ptr::from_mut(&mut popup).cast(), append_extension_item) }
+        popup.pop()
+    }
+
+    pub fn can_install(&self) -> bool {
+        self.install.is_some()
+    }
+
+    pub fn install(&self, browser: &Browser, id: &str, window: u64, done: impl FnOnce(bool) + 'static) {
+        let Some(install) = self.install else { return };
+        let Ok(id) = std::ffi::CString::new(id) else { return };
+        let inserted = EXTENSION_INSTALLS.with(|pending| {
+            use std::collections::hash_map::Entry;
+            if let Entry::Vacant(slot) = pending.borrow_mut().entry(window) {
+                slot.insert(Box::new(done));
+                true
+            } else {
+                false
+            }
+        });
+        unsafe extern "C" fn complete(window: u64, success: i32, _error: *const core::ffi::c_char) {
+            if let Some(done) = EXTENSION_INSTALLS.with(|pending| pending.borrow_mut().remove(&window)) {
+                done(success != 0);
+            }
+        }
+        if inserted {
+            // SAFETY: called on CEF's UI thread. CEF copies the ID and completes on the same
+            // thread; it never receives the Rust closure or a pointer to it.
+            unsafe { install(browser.identifier(), id.as_ptr(), window, complete) }
+        }
+    }
+}
+
+unsafe extern "C" fn append_extension_item(
+    context: *mut core::ffi::c_void,
+    key: *const core::ffi::c_char,
+    name: *const core::ffi::c_char,
+) {
+    if key.is_null() || name.is_null() {
+        return;
+    }
+    // SAFETY: both synchronous bridge functions pass back our Vec pointer and two
+    // NUL-terminated strings valid for the duration of this callback.
+    unsafe {
+        let items = &mut *context.cast::<Vec<(String, String)>>();
+        let key = std::ffi::CStr::from_ptr(key).to_string_lossy().into_owned();
+        let name = std::ffi::CStr::from_ptr(name).to_string_lossy().into_owned();
+        items.push((key, name));
+    }
+}
+
+impl ExtensionWindows {
+    pub fn get() -> Option<&'static Self> {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        static API: std::sync::OnceLock<Option<ExtensionWindows>> = std::sync::OnceLock::new();
+        API.get_or_init(|| {
+            let lib: Vec<u16> = "libcef.dll\0".encode_utf16().collect();
+            // SAFETY: CEF already holds the module for the lifetime of the shell. The
+            // versioned exports have these signatures in scripts/setup/cef/pilot_extensions.inc.
+            unsafe {
+                let module = GetModuleHandleW(lib.as_ptr());
+                if module.is_null() { return None; }
+                let window = GetProcAddress(module, c"pilot_extension_window_v1".as_ptr().cast())?;
+                let tab = GetProcAddress(module, c"pilot_extension_tab_v1".as_ptr().cast())?;
+                Some(Self { window: std::mem::transmute(window), tab: std::mem::transmute(tab) })
+            }
+        }).as_ref()
+    }
+
+    pub fn publish(&self, serial: u64, focused: bool, private: bool, tabs: impl Iterator<Item = (i32, bool, bool)>) {
+        // SAFETY: Shell calls this on CEF's UI thread with a complete window snapshot.
+        unsafe {
+            (self.window)(serial, i32::from(focused), i32::from(private));
+            for (index, (id, active, pinned)) in tabs.enumerate() {
+                (self.tab)(id, serial, index as i32, i32::from(active), i32::from(pinned));
+            }
+        }
+    }
+
+    pub fn remove(&self, serial: u64) {
+        // SAFETY: Shell calls this on CEF's UI thread as it closes the window.
+        unsafe { (self.window)(serial, 0, -1) }
+    }
+}
+
 /// Значок окна для Alt+Tab и панели задач — из ресурсов pilot.exe (группа 1, её пишет
 /// `stamp-exe.ps1`). winit ищет ресурсы в своём модуле, а это pilot.dll, где значка нет; без
 /// WM_SETICON Windows рисует пустой значок программы. Значки живут, пока живёт процесс.
@@ -69,35 +216,36 @@ pub fn hide_title_bar(window: &Window) {
     }
 }
 
+#[derive(Default)]
+struct FrameState {
+    on_maximize: Option<Box<dyn Fn()>>,
+    on_move_end: Option<Box<dyn Fn()>>,
+    moving: bool,
+    caption: Option<(egui::Rect, Vec<egui::Rect>)>,
+}
+
 thread_local! {
-    /// Развернуть/восстановить от системы (двойной клик по заголовку, Win+↑, меню окна): окно
-    /// меняет размер само, с переходом (`Shell::toggle_maximize`).
-    static ON_MAXIMIZE: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
-    /// Окно тащат (системный цикл перемещения): `is_moving`, по окончании — обработчик.
-    static MOVING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static ON_MOVE_END: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
-    /// Верхняя строка интерфейса и её кнопки, клиентские физические пиксели.
-    static CAPTION: std::cell::RefCell<Option<(egui::Rect, Vec<egui::Rect>)>> = const { std::cell::RefCell::new(None) };
+    static FRAMES: std::cell::RefCell<std::collections::HashMap<HWND, FrameState>> = Default::default();
 }
 
 /// Пустые места строки — заголовок окна для системы: тащить, двойной клик, меню окна, прилипание.
 /// `None` — заголовка нет (полноэкранный режим).
-pub fn set_caption(caption: Option<(egui::Rect, Vec<egui::Rect>)>) {
-    CAPTION.with(|current| *current.borrow_mut() = caption);
+pub fn set_caption(window: &Window, caption: Option<(egui::Rect, Vec<egui::Rect>)>) {
+    FRAMES.with(|all| all.borrow_mut().entry(hwnd(window)).or_default().caption = caption);
 }
 
 /// Окно тащат за заголовок (и развёрнутое при этом встаёт в рамку, а на другом мониторе может
 /// развернуться снова): страницу на это время не перестраиваем.
-pub fn is_moving() -> bool {
-    MOVING.with(std::cell::Cell::get)
+pub fn is_moving(window: &Window) -> bool {
+    FRAMES.with(|all| all.borrow().get(&hwnd(window)).is_some_and(|state| state.moving))
 }
 
-pub fn on_move_end(handler: impl Fn() + 'static) {
-    ON_MOVE_END.with(|current| *current.borrow_mut() = Some(Box::new(handler)));
+pub fn on_move_end(window: &Window, handler: impl Fn() + 'static) {
+    FRAMES.with(|all| all.borrow_mut().entry(hwnd(window)).or_default().on_move_end = Some(Box::new(handler)));
 }
 
-pub fn on_maximize_request(handler: impl Fn() + 'static) {
-    ON_MAXIMIZE.with(|current| *current.borrow_mut() = Some(Box::new(handler)));
+pub fn on_maximize_request(window: &Window, handler: impl Fn() + 'static) {
+    FRAMES.with(|all| all.borrow_mut().entry(hwnd(window)).or_default().on_maximize = Some(Box::new(handler)));
 }
 
 /// Системная анимация окна (развернуть, восстановить, свернуть). Выключена: переходы рисуем мы, а
@@ -230,10 +378,8 @@ fn in_caption(hwnd: HWND, x: i32, y: i32) -> bool {
         return false;
     }
     let point = egui::pos2(point.x as f32 + 0.5, point.y as f32 + 0.5);
-    CAPTION.with(|caption| {
-        caption
-            .borrow()
-            .as_ref()
+    FRAMES.with(|all| {
+        all.borrow().get(&hwnd).and_then(|state| state.caption.as_ref())
             .is_some_and(|(bar, holes)| bar.contains(point) && !holes.iter().any(|hole| hole.contains(point)))
     })
 }
@@ -265,6 +411,10 @@ unsafe extern "system" fn frame_proc(
 ) -> LRESULT {
     let default = || unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
     match msg {
+        WM_NCDESTROY => {
+            FRAMES.with(|all| all.borrow_mut().remove(&hwnd));
+            default()
+        }
         WM_NCCALCSIZE if wparam != 0 && has_caption(hwnd) => {
             let params = unsafe { &mut *(lparam as *mut NCCALCSIZE_PARAMS) };
             let top = params.rgrc[0].top;
@@ -275,10 +425,14 @@ unsafe extern "system" fn frame_proc(
         }
         // Цикл перемещения идёт внутри обработки SC_MOVE и кончается, когда окно отпустили.
         WM_SYSCOMMAND if (wparam & 0xFFF0) as u32 == SC_MOVE => {
-            MOVING.with(|moving| moving.set(true));
+            FRAMES.with(|all| all.borrow_mut().entry(hwnd).or_default().moving = true);
             let result = default();
-            MOVING.with(|moving| moving.set(false));
-            ON_MOVE_END.with(|handler| handler.borrow().as_ref().map(|handler| handler()));
+            FRAMES.with(|all| {
+                if let Some(state) = all.borrow_mut().get_mut(&hwnd) {
+                    state.moving = false;
+                    if let Some(handler) = &state.on_move_end { handler(); }
+                }
+            });
             result
         }
         WM_SYSCOMMAND if has_caption(hwnd) && unsafe { IsIconic(hwnd) } == 0 => {
@@ -287,7 +441,8 @@ unsafe extern "system" fn frame_proc(
                 set_transitions(hwnd, true);
             }
             let toggle = (command == SC_MAXIMIZE && !is_zoomed(hwnd)) || (command == SC_RESTORE && is_zoomed(hwnd));
-            let handled = toggle && ON_MAXIMIZE.with(|handler| handler.borrow().as_ref().map(|handler| handler()).is_some());
+            let handled = toggle && FRAMES.with(|all| all.borrow().get(&hwnd)
+                .and_then(|state| state.on_maximize.as_ref()).map(|handler| handler()).is_some());
             if handled { 0 } else { default() }
         }
         WM_NCHITTEST if has_caption(hwnd) => {
@@ -366,6 +521,7 @@ pub fn data_dir() -> PathBuf {
 
 pub struct KeyMessage {
     pub event: KeyEvent,
+    pub hwnd: usize,
     /// Alt+F4, Alt+Пробел: системе, а не странице.
     pub system_command: bool,
 }
@@ -386,15 +542,6 @@ fn key_toggled(vk: u16) -> bool {
 }
 
 /// Сообщение клавиатуры Windows → событие CEF, как `OsrWindowWin::OnKeyEvent` в cefclient.
-/// Сообщение окну Chromium (инструменты разработчика — обычное окно со своей клавиатурой).
-pub fn chromium_window(msg: *const core::ffi::c_void) -> bool {
-    let msg = unsafe { &*(msg as *const MSG) };
-    let mut name = [0u16; 32];
-    let length = unsafe { GetClassNameW(GetAncestor(msg.hwnd, GA_ROOT), name.as_mut_ptr(), name.len() as i32) };
-    let name = String::from_utf16_lossy(&name[..length.max(0) as usize]);
-    name.starts_with("Cef") || name.starts_with("Chrome_")
-}
-
 pub fn key_message(msg: *const core::ffi::c_void) -> Option<KeyMessage> {
     let msg = unsafe { &*(msg as *const MSG) };
     let type_ = match msg.message {
@@ -438,6 +585,7 @@ pub fn key_message(msg: *const core::ffi::c_void) -> Option<KeyMessage> {
     }
     let system_command = system && matches!(code, VK_F4 | VK_SPACE);
     Some(KeyMessage {
+        hwnd: msg.hwnd as usize,
         event: KeyEvent {
             type_,
             modifiers,

@@ -26,22 +26,6 @@ const NORMAL_BACKGROUND: Color32 = Color32::from_rgb(30, 30, 34);
 /// Инкогнито: окно фиолетовеет — не перепутать, где ты.
 const PRIVATE_BACKGROUND: Color32 = Color32::from_rgb(40, 30, 56);
 const PRIVATE_ACCENT: Color32 = Color32::from_rgb(132, 98, 210);
-static PRIVATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Фон текущего пространства (`space_background`), RGB.
-static SPACE_BACKGROUND: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(pack(NORMAL_BACKGROUND));
-
-const fn pack(color: Color32) -> u32 {
-    u32::from_le_bytes([color.r(), color.g(), color.b(), 255])
-}
-
-/// Фон окна: в инкогнито свой, в пространстве — с оттенком его цвета.
-pub fn background() -> Color32 {
-    if PRIVATE.load(std::sync::atomic::Ordering::Relaxed) {
-        return PRIVATE_BACKGROUND;
-    }
-    let [r, g, b, _] = SPACE_BACKGROUND.load(std::sync::atomic::Ordering::Relaxed).to_le_bytes();
-    Color32::from_rgb(r, g, b)
-}
 
 /// Цвета пространств, как темы в Arc; 0 — без цвета (обычный фон).
 pub const SPACE_COLORS: [Color32; 9] = [
@@ -149,6 +133,9 @@ pub struct Sidebar {
     launcher: Option<Launcher>,
     /// Панель по центру окна: архив или настройки (кнопки внизу сайдбара).
     panel: Option<Panel>,
+    extension_items: Vec<(String, String)>,
+    extension_tab: Option<TabId>,
+    extension_store_item: Option<String>,
     /// Вопрос активной страницы о разрешении и где он на этом кадре.
     ask: Option<Ask>,
     ask_rect: Option<Rect>,
@@ -199,6 +186,7 @@ pub struct Sidebar {
     missing_icons: Vec<String>,
     drag: Option<TabId>,
     collapsed: bool,
+    private: bool,
     /// Выдвинут наведением на левый край, держится, пока мышь над ним.
     peek_hover: bool,
     left_at: Option<f64>,
@@ -754,7 +742,7 @@ fn paint_page(ui: &egui::Ui, page: Rect, layers: &PageLayers, corner: u8) {
 /// Панели разделения: живой кадр каждой в её прямоугольнике, вокруг активной — рамка. `moving` —
 /// идёт переход (Ctrl+S, окно меняет размер): Chromium уже раскладывает страницы под итоговый
 /// размер, а кадры растянуты по панелям на ходу.
-fn paint_panes(ui: &egui::Ui, panes: &[(TabId, Rect)], layers: &PageLayers, active: Option<TabId>, moving: bool) {
+fn paint_panes(ui: &egui::Ui, panes: &[(TabId, Rect)], layers: &PageLayers, active: Option<TabId>, moving: bool, private: bool) {
     let rounded = egui::CornerRadius::same(PAGE_CORNER);
     for &(tab, rect) in panes {
         let frame = layers.panes.iter().find(|pane| pane.tab == tab).and_then(|pane| pane.frame);
@@ -773,17 +761,17 @@ fn paint_panes(ui: &egui::Ui, panes: &[(TabId, Rect)], layers: &PageLayers, acti
             let popup = popup.translate(rect.min.to_vec2());
             egui::Image::from_texture(egui::load::SizedTexture::new(texture, popup.size())).paint_at(ui, popup);
         }
-        let color = if PRIVATE.load(std::sync::atomic::Ordering::Relaxed) { PRIVATE_ACCENT } else { ui.visuals().selection.stroke.color };
+        let color = if private { PRIVATE_ACCENT } else { ui.visuals().selection.stroke.color };
         ui.painter().rect_stroke(rect, rounded, Stroke::new(1.5, color), egui::StrokeKind::Outside);
     }
 }
 
 /// Сайдбар поверх страницы: свой фон и тень, иначе он сольётся с ней.
-fn paint_overlay_panel(ui: &egui::Ui, rect: Rect) {
+fn paint_overlay_panel(ui: &egui::Ui, rect: Rect, background: Color32) {
     let corner = egui::CornerRadius { nw: 0, sw: 0, ne: 12, se: 12 };
     let shadow = egui::Shadow { offset: [0, 0], blur: 24, spread: 0, color: Color32::from_black_alpha(120) };
     ui.painter().add(shadow.as_shape(rect, corner));
-    ui.painter().rect_filled(rect, corner, background());
+    ui.painter().rect_filled(rect, corner, background);
 }
 
 /// Положение сайдбара: 0 — открыт, 1 — спрятан. Время — часы egui, в секундах.
@@ -1000,6 +988,14 @@ impl Sidebar {
         self.panel = Some(Panel::Settings);
     }
 
+    pub fn open_extensions(&mut self, tab: TabId, items: Vec<(String, String)>, store_item: Option<String>) {
+        self.launcher = None;
+        self.extension_items = items;
+        self.extension_tab = Some(tab);
+        self.extension_store_item = store_item;
+        self.panel = Some(Panel::Extensions);
+    }
+
     pub fn toggle(&mut self) {
         self.collapsed = !self.collapsed;
         self.peek_hover = false;
@@ -1023,11 +1019,20 @@ impl Sidebar {
     }
 
     pub fn set_private(&mut self, private: bool) {
-        PRIVATE.store(private, std::sync::atomic::Ordering::Relaxed);
+        self.private = private;
     }
 
     pub fn is_private(&self) -> bool {
-        PRIVATE.load(std::sync::atomic::Ordering::Relaxed)
+        self.private
+    }
+
+    /// Фон окна: в инкогнито свой, в пространстве — с оттенком его цвета.
+    pub fn background(&self) -> Color32 {
+        if self.private {
+            PRIVATE_BACKGROUND
+        } else {
+            space_background(self.spaces.iter().find(|space| space.id == self.space).map_or(0, |space| space.color))
+        }
     }
 
     pub fn set_maximized(&mut self, maximized: bool) {
@@ -1090,6 +1095,7 @@ impl Sidebar {
             self.recording = None;
         }
         let recording = self.recording.is_some();
+        let first_pass = ui.ctx().current_pass_index() == 0;
         let mut recorded = None;
         ui.input_mut(|input| {
             input.events.retain(|event| {
@@ -1099,14 +1105,14 @@ impl Sidebar {
                 let key = keys::from_egui(*key, *physical_key);
                 // Запись сочетания в настройках: нажатое не выполняется, а запоминается.
                 if recording {
-                    if recorded.is_none() {
+                    if first_pass && recorded.is_none() {
                         recorded = Some((key != Key::Escape).then(|| keys::Chord::new(modifiers.command, modifiers.shift, modifiers.alt, key)));
                     }
                     return false;
                 }
                 match keys::shortcut(modifiers.command, modifiers.shift, modifiers.alt, key) {
                     Some(command) => {
-                        commands.push(command);
+                        if first_pass { commands.push(command); }
                         false
                     }
                     None => true,
@@ -1126,8 +1132,6 @@ impl Sidebar {
         }
         self.spaces.clone_from(&view.spaces);
         self.space = view.space;
-        let color = view.current_space().map_or(0, |space| space.color);
-        SPACE_BACKGROUND.store(pack(space_background(color)), std::sync::atomic::Ordering::Relaxed);
         self.archive_count = archive.tabs.len();
         self.downloads_progress = downloads_progress(downloads);
         let geometry = self.layout(ui, view, empty_hint, page_layers, commands);
@@ -1142,6 +1146,7 @@ impl Sidebar {
                 Panel::Settings => self.settings_panel(ui, settings, commands),
                 Panel::Downloads => self.downloads_panel(ui, downloads, commands),
                 Panel::Passwords => self.passwords_panel(ui, commands),
+                Panel::Extensions => self.extensions_panel(ui, commands),
             }
         }
         // Панель закрыта любым путём: показанные пароли снова скрыты.
@@ -1199,7 +1204,7 @@ impl Sidebar {
                     if let Some((window, corner)) = zoom.window {
                         // Прежний интерфейс гаснет там, где было окно.
                         ui.set_opacity(opacity * (1.0 - zoom.progress));
-                        ui.painter().rect_filled(window, corner, background());
+                        ui.painter().rect_filled(window, corner, self.background());
                         self.windowed(ui, window, None, view, false, page_layers, commands);
                         self.visible = None;
                         self.caption = None;
@@ -1220,7 +1225,7 @@ impl Sidebar {
                 return self.windowed(ui, full, None, view, empty_hint, page_layers, commands);
             };
             // Окно меняет размер: рамка едет, вокруг неё рабочий стол.
-            ui.painter().rect_filled(frame.rect, frame.corner, background());
+            ui.painter().rect_filled(frame.rect, frame.corner, self.background());
             return self.windowed(ui, frame.rect, Some((frame.to, frame.progress)), view, empty_hint, page_layers, commands);
         };
         // Выход: окно ещё во весь экран. Чёрное вокруг уходит, интерфейс проявляется на месте
@@ -1228,7 +1233,7 @@ impl Sidebar {
         let (area, corner) = zoom.window.unwrap_or((full, 0));
         ui.painter().rect_filled(full, 0, Color32::from_black_alpha(((1.0 - zoom.progress) * 255.0).round() as u8));
         ui.set_opacity(opacity * zoom.progress);
-        ui.painter().rect_filled(area, corner, background());
+        ui.painter().rect_filled(area, corner, self.background());
         let geometry = self.windowed(ui, area, None, view, empty_hint, page_layers, commands);
         self.caption = None;
         ui.set_opacity(opacity);
@@ -1307,7 +1312,7 @@ impl Sidebar {
         // Адресная строка, поиск, подсказки входов — у активной панели.
         self.page = Some(geometry.pane(view.active));
         if split {
-            paint_panes(ui, &geometry.panes, page_layers, view.active, geometry.progress.is_some());
+            paint_panes(ui, &geometry.panes, page_layers, view.active, geometry.progress.is_some(), self.private);
             // Ручки — до сайдбара: выдвинутый поверх страниц, он их закрывает.
             if chrome.is_some() && geometry.progress.is_none() {
                 self.split_grips(ui, &geometry.panes, commands);
@@ -1326,7 +1331,7 @@ impl Sidebar {
                 pos2(edge_at(sidebar_hidden), full.bottom()),
             );
             if rect.right() > page.left() {
-                paint_overlay_panel(ui, rect);
+                paint_overlay_panel(ui, rect, self.background());
             }
             self.visible = Some(rect);
             let inner = Rect::from_min_max(rect.min + vec2(SIDEBAR_PADDING, 2.0), rect.max - Vec2::splat(SIDEBAR_PADDING));
@@ -1577,6 +1582,21 @@ impl Sidebar {
             holes.push(rect);
             shield_button(ui, rect, &self.shield, commands);
         }
+        #[cfg(target_os = "windows")]
+        if view.active.is_some() && !self.is_private() && super::platform::ExtensionActions::get().is_some() {
+            let label = tr!("Расширения", "Extensions");
+            let rect = Rect::from_min_size(
+                pos2(x - 102.0, bar.center().y - ICON_BUTTON_SIZE / 2.0),
+                vec2(96.0, ICON_BUTTON_SIZE),
+            );
+            if rect.left() > nav_right + 8.0 {
+                x = rect.left();
+                holes.push(rect);
+                if ui.put(rect, egui::Button::new(label)).clicked() {
+                    commands.push(Command::OpenExtensions);
+                }
+            }
+        }
 
         // Адрес по центру окна, пока помещается между кнопками.
         let room = Rect::from_min_max(pos2(nav_right + 16.0, bar.top()), pos2(x - 16.0, bar.bottom()));
@@ -1805,7 +1825,7 @@ impl Sidebar {
             return;
         }
         let page = page.unwrap();
-        let items = page_menu_items(&menu, page, view.can_split());
+        let items = page_menu_items(&menu, page, view.can_split(), self.private);
         let mut chosen = None;
         let area = egui::Area::new(Id::unique("page-menu"))
             .order(egui::Order::Foreground)
@@ -1997,6 +2017,44 @@ impl Sidebar {
         } else if escape || outside {
             self.panel = None;
             commands.push(Command::FocusPage);
+        }
+    }
+
+    fn extensions_panel(&mut self, ui: &mut egui::Ui, commands: &mut Vec<Command>) {
+        let escape = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+        let mut install = false;
+        let mut chosen = None;
+        let outside = center_panel(ui, "extensions", |body| {
+            body.label(RichText::new(tr!("Расширения", "Extensions")).size(17.0).strong());
+            body.add_space(8.0);
+            if self.extension_store_item.is_some() {
+                install = body.button(tr!("Установить из Chrome Web Store", "Install from Chrome Web Store")).clicked();
+                body.add_space(8.0);
+            }
+            if self.extension_items.is_empty() {
+                body.label(tr!("Нет активных расширений с кнопками.", "No enabled extensions with toolbar actions."));
+            } else {
+                ScrollArea::vertical().auto_shrink([false, true]).show(body, |ui| {
+                    for (id, name) in &self.extension_items {
+                        if ui.button(name).clicked() {
+                            chosen = Some(id.clone());
+                        }
+                    }
+                });
+            }
+        });
+        if install || chosen.is_some() || escape || outside || self.is_private() {
+            let tab = self.extension_tab.take();
+            let item = self.extension_store_item.take();
+            if let Some((tab, id)) = tab.zip(chosen).filter(|_| !self.is_private()) {
+                commands.push(Command::RunExtension { tab, id });
+            } else if let Some(id) = item.filter(|_| install && !self.is_private()) {
+                commands.push(Command::InstallExtension(id));
+            } else {
+                commands.push(Command::FocusPage);
+            }
+            self.panel = None;
+            self.extension_items.clear();
         }
     }
 
@@ -3064,6 +3122,11 @@ impl Sidebar {
         if armed {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         }
+        ui.separator();
+        if ui.button(tr!("Открыть в новом окне", "Open in New Window")).clicked() {
+            commands.push(Command::NewWindow(Some(space.id)));
+            ui.close();
+        }
     }
 }
 
@@ -3270,7 +3333,7 @@ fn action(label: &str, enabled: bool, commands: Vec<Command>) -> MenuItem {
 }
 
 /// Пункты меню страницы, как в обычных браузерах: сначала то, по чему кликнули.
-fn page_menu_items(menu: &PageMenu, page: &PageState, beside: bool) -> Vec<MenuItem> {
+fn page_menu_items(menu: &PageMenu, page: &PageState, beside: bool, private: bool) -> Vec<MenuItem> {
     const CAN_UNDO: i32 = 1;
     const CAN_REDO: i32 = 2;
     const CAN_CUT: i32 = 4;
@@ -3285,7 +3348,7 @@ fn page_menu_items(menu: &PageMenu, page: &PageState, beside: bool) -> Vec<MenuI
         items.push(action(tr!("Открыть ссылку в новой вкладке", "Open link in new tab"), true, vec![open(&menu.link, false)]));
         items.push(action(tr!("Открыть в фоновой вкладке", "Open in background tab"), true, vec![open(&menu.link, true)]));
         items.push(action(tr!("Открыть ссылку рядом", "Open link beside"), beside, vec![Command::OpenBeside(menu.link.clone())]));
-        if !PRIVATE.load(std::sync::atomic::Ordering::Relaxed) {
+        if !private {
             items.push(action(tr!("Открыть ссылку в инкогнито", "Open link in incognito"), true, vec![Command::OpenPrivate(menu.link.clone())]));
         }
         items.push(action(tr!("Копировать адрес ссылки", "Copy link address"), true, vec![Command::CopyText(menu.link.clone())]));
@@ -4190,6 +4253,7 @@ enum Panel {
     Downloads,
     Settings,
     Passwords,
+    Extensions,
 }
 
 /// «Сохранить пароль?» — что показать (сам пароль остаётся в `Shell`).

@@ -46,10 +46,17 @@ pub struct View {
     pub origin: (i32, i32),
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+struct DisplayView {
+    view: View,
+    scale: f32,
+    screen: Option<(Bounds, Bounds)>,
+}
+
 #[derive(Default)]
 struct State {
     /// Вкладки в окне: активная или панели её разделения, у каждой своё место.
-    views: HashMap<TabId, View>,
+    views: HashMap<TabId, DisplayView>,
     /// Вся область страниц: под неё раскладывается страница, которой в окне нет (создана в фоне).
     area: View,
     scale: f32,
@@ -80,7 +87,7 @@ pub struct ViewChange {
     /// У этих вкладок другой размер страницы: `was_resized`.
     pub resized: Vec<TabId>,
     /// Масштаб или монитор: `notify_screen_info_changed`.
-    pub screen: bool,
+    pub screen: Vec<TabId>,
 }
 
 #[derive(Clone)]
@@ -199,17 +206,21 @@ impl Osr {
     }
 
     /// Место каждой вкладки в окне (`panes`) и вся область страниц (`area`).
-    pub fn set_views(&self, area: View, panes: &[(TabId, View)], scale: f32, screen: Option<(Bounds, Bounds)>) -> ViewChange {
+    pub fn set_views(&self, area: View, panes: &[(TabId, View)], tabs: impl Iterator<Item = TabId>, scale: f32, screen: Option<(Bounds, Bounds)>) -> ViewChange {
         let mut state = self.state.lock().unwrap();
         let sized = |view: View| View { size: (view.size.0.max(1), view.size.1.max(1)), ..view };
-        let rescaled = state.scale != scale;
-        let resized = panes
-            .iter()
-            .filter(|(tab, view)| rescaled || state.views.get(tab).is_none_or(|old| old.size != sized(*view).size))
-            .map(|(tab, _)| *tab)
-            .collect();
-        let change = ViewChange { resized, screen: rescaled || state.screen != screen };
-        state.views = panes.iter().map(|(tab, view)| (*tab, sized(*view))).collect();
+        let mut change = ViewChange { resized: Vec::new(), screen: Vec::new() };
+        for id in tabs {
+            let view = panes.iter().find(|(pane, _)| *pane == id).map_or(area, |(_, view)| *view);
+            let display = DisplayView { view: sized(view), scale, screen };
+            let previous = state.views.insert(id, display);
+            if previous.is_none_or(|old| old.scale != scale || old.view.size != display.view.size) {
+                change.resized.push(id);
+            }
+            if previous.is_none_or(|old| old.scale != scale || old.screen != screen) {
+                change.screen.push(id);
+            }
+        }
         state.area = sized(area);
         state.scale = scale;
         state.screen = screen;
@@ -236,6 +247,7 @@ impl Osr {
 
     pub fn remove(&self, tab: TabId) {
         let mut state = self.state.lock().unwrap();
+        state.views.remove(&tab);
         state.frames.remove(&tab);
         state.popups.remove(&tab);
         state.composition.remove(&tab);
@@ -344,7 +356,7 @@ impl Osr {
             state.frames.insert(tab, frame);
         }
         drop(state);
-        let _ = self.proxy.send_event(AppEvent::PageFrame);
+        let _ = self.proxy.send_event(AppEvent::PageFrame(tab));
     }
 }
 
@@ -362,7 +374,7 @@ wrap_render_handler! {
         fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
             if let Some(rect) = rect {
                 let state = self.osr.state.lock().unwrap();
-                let (width, height) = state.views.get(&self.tab).unwrap_or(&state.area).size;
+                let (width, height) = state.views.get(&self.tab).map_or(state.area, |v| v.view).size;
                 *rect = Rect { x: 0, y: 0, width: width.max(1), height: height.max(1) };
             }
         }
@@ -372,10 +384,11 @@ wrap_render_handler! {
                 return 0;
             };
             let state = self.osr.state.lock().unwrap();
-            info.device_scale_factor = state.scale;
+            let display = state.views.get(&self.tab);
+            info.device_scale_factor = display.map_or(state.scale, |v| v.scale);
             // Без монитора Chromium считает экран размером со страницу: `<select>` у нижнего края
             // окна не раскрылся бы вниз за его пределы, `screen.width` врал бы сайтам.
-            if let Some((screen, available)) = state.screen {
+            if let Some((screen, available)) = display.map_or(state.screen, |v| v.screen) {
                 info.rect = rect(screen);
                 info.available_rect = rect(available);
             }
@@ -394,16 +407,18 @@ wrap_render_handler! {
             let (Some(screen_x), Some(screen_y)) = (screen_x, screen_y) else {
                 return 0;
             };
-            let origin = state.views.get(&self.tab).unwrap_or(&state.area).origin;
-            *screen_x = origin.0 + (view_x as f32 * state.scale).round() as c_int;
-            *screen_y = origin.1 + (view_y as f32 * state.scale).round() as c_int;
+            let display = state.views.get(&self.tab);
+            let origin = display.map_or(state.area, |v| v.view).origin;
+            let scale = display.map_or(state.scale, |v| v.scale);
+            *screen_x = origin.0 + (view_x as f32 * scale).round() as c_int;
+            *screen_y = origin.1 + (view_y as f32 * scale).round() as c_int;
             1
         }
 
         fn on_popup_show(&self, _browser: Option<&mut Browser>, show: c_int) {
             if show == 0 {
                 self.osr.state.lock().unwrap().popups.remove(&self.tab);
-                let _ = self.osr.proxy.send_event(AppEvent::PageFrame);
+                let _ = self.osr.proxy.send_event(AppEvent::PageFrame(self.tab));
             }
         }
 
@@ -427,7 +442,7 @@ wrap_render_handler! {
                 return 0;
             };
             *self.osr.drag.lock().unwrap() = Some((self.tab, Clone::clone(data), allowed_ops));
-            let _ = self.osr.proxy.send_event(AppEvent::StartDrag);
+            let _ = self.osr.proxy.send_event(AppEvent::StartDrag(self.tab));
             1
         }
 
@@ -443,7 +458,7 @@ wrap_render_handler! {
         ) {
             let bounds = character_bounds.unwrap_or_default().to_vec();
             self.osr.state.lock().unwrap().composition.insert(self.tab, bounds);
-            let _ = self.osr.proxy.send_event(AppEvent::ImeCaret);
+            let _ = self.osr.proxy.send_event(AppEvent::ImeCaret(self.tab));
         }
 
         fn on_accelerated_paint(
@@ -538,6 +553,7 @@ pub fn cursor_icon(cursor: CursorType) -> egui::CursorIcon {
 /// иначе раскладки, AltGr и повторы не передать точно. Горячие клавиши браузера — до страницы.
 pub struct Keyboard {
     engine: OnceLock<Arc<Engine>>,
+    window: std::sync::atomic::AtomicUsize,
     page_focused: AtomicBool,
     /// Esc выводит страницу из полноэкранного режима, как в обычных браузерах.
     fullscreen: AtomicBool,
@@ -549,6 +565,7 @@ impl Keyboard {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             engine: OnceLock::new(),
+            window: std::sync::atomic::AtomicUsize::new(0),
             page_focused: AtomicBool::new(false),
             fullscreen: AtomicBool::new(false),
         })
@@ -560,6 +577,10 @@ impl Keyboard {
 
     pub fn set_page_focused(&self, focused: bool) {
         self.page_focused.store(focused, Ordering::Relaxed);
+    }
+
+    pub fn set_window(&self, window: &winit::window::Window) {
+        self.window.store(platform::hwnd(window) as usize, Ordering::Relaxed);
     }
 
     pub fn is_page_focused(&self) -> bool {
@@ -578,7 +599,7 @@ impl Keyboard {
         if !self.page_focused.load(Ordering::Relaxed) {
             return false;
         }
-        let Some(key) = platform::key_message(msg).filter(|_| !platform::chromium_window(msg)) else {
+        let Some(key) = platform::key_message(msg).filter(|key| key.hwnd == self.window.load(Ordering::Relaxed)) else {
             return false;
         };
         if key.system_command {

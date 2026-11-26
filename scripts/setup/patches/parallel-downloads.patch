@@ -1,0 +1,34 @@
+--- a/cef/libcef/browser/net_service/proxy_url_loader_factory.cc
++++ b/cef/libcef/browser/net_service/proxy_url_loader_factory.cc
+@@ -23,6 +23,7 @@
+ #include "cef/libcef/common/net_service/net_service_util.h"
+ #include "components/safe_browsing/core/common/safebrowsing_constants.h"
+ #include "content/public/browser/browser_context.h"
++#include "content/public/browser/global_request_id.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/common/referrer.h"
+@@ -1579,6 +1580,12 @@
+         target_factory_clone.InitWithNewPipeAndPassReceiver());
+   }
+ 
++  // Chromium download slices can share a factory and pass an unspecified ID.
++  // The proxy and its trusted-header callbacks need a distinct live request.
++  if (request_id == 0 || requests_.contains(request_id)) {
++    request_id = content::GlobalRequestID::MakeBrowserInitiated().request_id;
++  }
++
+   InterceptedRequest* req = new InterceptedRequest(
+       this, request_id, options, request, traffic_annotation,
+       std::move(receiver), std::move(client), std::move(target_factory_clone));
+--- a/components/download/public/common/download_features.cc
++++ b/components/download/public/common/download_features.cc
+@@ -11,7 +11,7 @@
+ namespace features {
+ 
+ BASE_FEATURE(kParallelDownloading,
+-#if BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_WIN)
+              base::FEATURE_ENABLED_BY_DEFAULT
+ #else
+              base::FEATURE_DISABLED_BY_DEFAULT
