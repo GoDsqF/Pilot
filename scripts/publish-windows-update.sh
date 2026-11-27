@@ -14,6 +14,17 @@ printf '%s  %s\n' "$sha" "$installer" | sha256sum -c -
 commit=$(git rev-parse HEAD)
 tag="v$version"
 
+release_branch=${CI_DEFAULT_BRANCH:-main}
+fetch_options=(--no-tags)
+if [[ $(git rev-parse --is-shallow-repository) == true ]]; then
+    fetch_options+=(--unshallow)
+fi
+git fetch "${fetch_options[@]}" origin "refs/heads/$release_branch"
+if ! git merge-base --is-ancestor "$commit" FETCH_HEAD; then
+    echo "Merge $tag's commit into $release_branch before publishing the release." >&2
+    exit 1
+fi
+
 if [[ -n ${CI_JOB_TOKEN:-} ]]; then
     [[ "$tag" == "$CI_COMMIT_TAG" && "$commit" == "$CI_COMMIT_SHA" ]]
     api="$CI_API_V4_URL/projects/$CI_PROJECT_ID"

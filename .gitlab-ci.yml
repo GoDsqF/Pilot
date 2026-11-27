@@ -85,6 +85,8 @@ windows-release:
     - if: *windows-release
   environment: windows-release
   resource_group: windows-release
+  variables:
+    GIT_DEPTH: "0"
   script:
     - apt-get update -qq
     - apt-get install -y --no-install-recommends ca-certificates curl jq

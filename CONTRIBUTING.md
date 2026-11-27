@@ -151,14 +151,18 @@ Environment variables that help during development (full list: `git grep PILOT_`
 
 ## Releasing (maintainers)
 
-1. Update the workspace version and `Cargo.lock`. Commit and push to GitLab.
+1. Update the workspace version and `Cargo.lock`. Commit and merge the release changes into
+   GitLab's `main`, including for beta releases. The tag may point to a commit on the release
+   branch, as long as that exact commit is included in `main` (use a regular merge or fast-forward).
 2. Push an annotated, protected `v<version>` tag. The tag message is the release notes.
+   If the tag was pushed before the merge, retry `windows-release` after merging.
 3. GitLab CI builds the Windows bundle and installer, signs `update.json`, and publishes
    both files in `pilot-windows/<version>`. It creates the release last so installed Pilots
    only discover it after both files are available. Beta releases stay out of GitLab's
    stable latest link; newer Pilots check for them only when **Receive beta versions** is enabled.
-4. The GitLab mirror pushes the tag to GitHub, and `.github/workflows/gitlab-release.yml`
-   copies the release there.
+4. The GitLab mirror pushes the tag to GitHub. `.github/workflows/gitlab-release.yml`
+   copies the release with both files, and periodically catches up if GitLab finished
+   publishing after the tag arrived. Beta releases are marked as prereleases on GitHub.
 5. Replace the pinned manifest in the `published_release_verifies` test (`update.rs`) with the
    new one and run it: `scripts\cargo.cmd test -p pilot published_release`.
 

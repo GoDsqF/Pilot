@@ -1,31 +1,75 @@
 # Copies a release from GitLab (the main repository) to this GitHub mirror: title, notes,
-# installer and update.json. The GitLab push mirror brings the tag here, which starts this job;
-# for an older tag run it by hand (Actions → Copy release from GitLab → Run workflow).
+# installer and update.json. The push mirror brings the tags; the schedule catches releases
+# published after the tag push and tags that arrived without a workflow run.
 # Installed Pilots keep updating from GitLab; this copy is only for downloads.
 name: Copy release from GitLab
 
 on:
   push:
     tags: ['v*']
+  schedule:
+    - cron: '17,47 * * * *'
   workflow_dispatch:
     inputs:
       tag:
-        description: Tag to copy, e.g. v1.0.1
-        required: true
+        description: Tag to copy, e.g. v1.0.1. Leave blank to catch up all releases.
+        required: false
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  API: https://gitlab.godsq.ru/api/v4/projects/6
+  WEB: https://gitlab.godsq.ru/oss/pilot
+  GH_TOKEN: ${{ github.token }}
 
 jobs:
-  copy:
-    # GitLab only pushes here; on the GitLab side this file does nothing.
+  find-releases:
     if: github.repository == 'GoDsqF/Pilot'
     runs-on: ubuntu-latest
+    outputs:
+      tags: ${{ steps.tags.outputs.tags }}
+    steps:
+      - id: tags
+        name: Find GitLab releases to copy
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$TAG" ]]; then
+            [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+            echo "tags=$(jq -cn --arg tag "$TAG" '[$tag]')" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          gh api --paginate "repos/$GITHUB_REPOSITORY/tags?per_page=100" --jq '.[].name' > mirrored
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name' > existing
+          page=1
+          while :; do
+            curl -fsS --retry 2 --max-time 30 "$API/releases?per_page=100&page=$page" -o releases.json
+            jq -r '.[].tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+(-beta(\\.[0-9]+)?)?$"))' releases.json
+            [[ $(jq length releases.json) == 100 ]] || break
+            page=$((page + 1))
+          done > gitlab
+          # Only copy releases that already have a GitHub tag.
+          tags=$(comm -12 <(sort -u mirrored) <(sort -u gitlab) |
+            comm -23 - <(sort -u existing) | jq -Rsc 'split("\n") | map(select(length > 0))')
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+
+  copy:
+    needs: find-releases
+    if: needs.find-releases.outputs.tags != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: ${{ fromJSON(needs.find-releases.outputs.tags) }}
+    concurrency:
+      group: copy-release-${{ matrix.tag }}
     env:
-      TAG: ${{ inputs.tag || github.ref_name }}
-      API: https://gitlab.godsq.ru/api/v4/projects/6
-      WEB: https://gitlab.godsq.ru/oss/pilot
-      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ matrix.tag }}
     steps:
       - name: Copy the release
         run: |
@@ -33,25 +77,24 @@ jobs:
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "$TAG is already here"; exit 0
           fi
-          # GitLab builds the installer and signs the update after the tag arrives.
-          for i in $(seq 90); do
-            curl -sSf "$API/releases/$TAG" -o release.json && break || sleep 20
-          done
-          [ -s release.json ] || { echo "no GitLab release $TAG"; exit 1; }
+          curl -fsS --retry 2 --max-time 30 "$API/releases/$TAG" -o release.json
 
-          name=$(jq -r .name release.json)
+          name=$(jq -er .name release.json)
           { jq -r .description release.json; printf '\n\n---\nCopied from GitLab: %s/-/releases/%s\n' "$WEB" "$TAG"; } > notes.md
 
-          # Release files are links into the generic package pilot-windows/<version>,
-          # update.json (the signed manifest) sits next to the installer.
+          # The signed update.json sits next to the installer in the GitLab package.
+          version=${TAG#v}
+          installer="Pilot-$version-setup.exe"
+          url=$(jq -er --arg suffix "/packages/generic/pilot-windows/$version/$installer" \
+            '[.assets.links[].url | select(endswith($suffix))] | first' release.json)
           mkdir files
-          jq -r '.assets.links[].url | select(contains("/packages/generic/"))' release.json > urls
-          head -n1 urls | sed 's|/[^/]*$|/update.json|' >> urls
-          while read -r url; do
-            curl -sSfL -o "files/$(basename "$url")" "$url" || echo "skipped $url"
-          done < urls
+          curl -fsSL --retry 2 --max-time 300 -o "files/$installer" "$url"
+          curl -fsSL --retry 2 --max-time 30 -o files/update.json "${url%/*}/update.json"
+          sha=$(jq -er --arg version "$version" --arg installer "$installer" \
+            'select(.version == $version and .file == $installer) | .sha256 | select(test("^[a-fA-F0-9]{64}$"))' files/update.json)
+          printf '%s  %s\n' "$sha" "files/$installer" | sha256sum -c -
 
           flags=()
           case "$TAG" in *-*) flags+=(--prerelease) ;; esac
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "$name" --notes-file notes.md "${flags[@]}" files/*
+            --title "$name" --notes-file notes.md "${flags[@]}" "files/$installer" files/update.json
