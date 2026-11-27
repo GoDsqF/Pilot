@@ -151,18 +151,23 @@ Environment variables that help during development (full list: `git grep PILOT_`
 
 ## Releasing (maintainers)
 
-1. Bump `version` in the root `Cargo.toml`.
-2. `scripts\build-installer.cmd final` builds `target\installer\Pilot-<version>-setup.exe`.
-3. Commit and push to GitLab.
-4. `scripts/release.sh <notes.md>` (from WSL) signs the release with `pilot-sign`, uploads the
-   installer and `update.json` to the package `pilot-windows/<version>` and creates the
-   release `v<version>`. It needs the signing key
-   (`%USERPROFILE%\.pilot-release\update-signing.key`) and a GitLab token in a file
-   (`GITLAB_TOKEN_FILE`). Installed Pilots ignore a release without `update.json`.
-5. The GitLab mirror pushes the tag to GitHub, and the workflow
-   `.github/workflows/gitlab-release.yml` copies the release there.
-6. Replace the pinned manifest in the `published_release_verifies` test (`update.rs`) with the
+1. Update the workspace version and `Cargo.lock`. Commit and push to GitLab.
+2. Push an annotated, protected `v<version>` tag. The tag message is the release notes.
+3. GitLab CI builds the Windows bundle and installer, signs `update.json`, and publishes
+   both files in `pilot-windows/<version>`. It creates the release last so installed Pilots
+   only discover it after both files are available. Beta releases stay out of GitLab's
+   stable latest link; newer Pilots check for them only when **Receive beta versions** is enabled.
+4. The GitLab mirror pushes the tag to GitHub, and `.github/workflows/gitlab-release.yml`
+   copies the release there.
+5. Replace the pinned manifest in the `published_release_verifies` test (`update.rs`) with the
    new one and run it: `scripts\cargo.cmd test -p pilot published_release`.
 
-For manual beta releases, use a version such as `1.0.4-beta`. The release script uploads the
-installer without an update manifest and keeps GitLab's latest-release link on the stable release.
+For CI, protect the `v*` tags so only maintainers can create them. Configure
+`PILOT_CEF_PACKAGE_VERSION` and `PILOT_CEF_SHA256` for protected refs, and provide the existing
+signing key as a masked, protected GitLab File variable `PILOT_UPDATE_SIGNING_KEY` scoped to
+`windows-release`. The signer rejects keys that do not match the updater's public key.
+
+To test packaging without publishing, run a branch pipeline with `PILOT_BUILD_INSTALLER=1`
+and the two CEF variables. For a local fallback, build with `scripts\build-installer.cmd final`
+and use `scripts/release.sh <notes.md>` (from WSL) with the local signing key and
+`GITLAB_TOKEN_FILE`.

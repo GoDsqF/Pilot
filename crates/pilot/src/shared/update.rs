@@ -16,7 +16,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use winit::event_loop::EventLoopProxy;
@@ -24,7 +24,7 @@ use winit::event_loop::EventLoopProxy;
 const API: &str = "https://gitlab.godsq.ru/api/v4/projects/6";
 const PACKAGE: &str = "pilot-windows";
 /// Открытый ключ выпусков (`pilot-sign keygen`); закрытый — только у того, кто выпускает.
-const PUBLIC_KEY: &str = "2e9eeeeced5e4914acb353b1a9ea6132db78422c336396264e5e910b97c8e33c";
+const PUBLIC_KEY: &str = include_str!("../../resources/update-public-key.txt").trim_ascii();
 const FIRST_CHECK: Duration = Duration::from_secs(60);
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
 const RETRY: Duration = Duration::from_secs(3600);
@@ -74,11 +74,13 @@ struct State {
     status: Mutex<Status>,
     next_check: Mutex<Instant>,
     activity: Mutex<Instant>,
+    beta_updates: AtomicBool,
     install_on_exit: AtomicBool,
     proxy: EventLoopProxy<AppEvent>,
 }
 
 static STATE: OnceLock<State> = OnceLock::new();
+static REQUEST_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Запущен установщиком (`--pilot-after-setup`): вкладки прошлого раза вернуть в любом случае.
 static AFTER_SETUP: AtomicBool = AtomicBool::new(false);
 
@@ -121,8 +123,9 @@ pub fn start(profile: &Path, proxy: EventLoopProxy<AppEvent>) {
     }
     let dir = profile.join("Update");
     let current = version();
+    let beta_updates = saved_beta_updates(profile);
     let status = match read_ready(&dir) {
-        Some(ready) if newer(&ready.version, &current) && dir.join(&ready.file).is_file() => Status::Ready(ready.version),
+        Some(ready) if allowed_version(&ready.version, beta_updates) && newer(&ready.version, &current) && dir.join(&ready.file).is_file() => Status::Ready(ready.version),
         _ => {
             let _ = fs::remove_dir_all(&dir);
             Status::Idle
@@ -135,9 +138,29 @@ pub fn start(profile: &Path, proxy: EventLoopProxy<AppEvent>) {
         status: Mutex::new(status),
         next_check: Mutex::new(now + if test_override("PILOT_UPDATE_URL").is_some() { Duration::ZERO } else { FIRST_CHECK }),
         activity: Mutex::new(now),
+        beta_updates: AtomicBool::new(beta_updates),
         install_on_exit: AtomicBool::new(false),
         proxy,
     });
+}
+
+fn saved_beta_updates(profile: &Path) -> bool {
+    super::session::Store::<super::settings::Settings>::new(profile.join("settings.json")).load().beta_updates
+}
+
+pub fn set_beta_updates(enabled: bool) {
+    let Some(state) = STATE.get() else { return; };
+    if state.beta_updates.swap(enabled, Ordering::Relaxed) == enabled {
+        return;
+    }
+    match status() {
+        Status::Ready(version) if allowed_version(&version, enabled) => return,
+        Status::Ready(_) => { let _ = fs::remove_dir_all(&state.dir); }
+        status if status.busy() => cancel_request(),
+        _ => {}
+    }
+    *state.next_check.lock().unwrap() = Instant::now();
+    set_status(Status::Idle);
 }
 
 pub fn status() -> Status {
@@ -191,15 +214,20 @@ fn check() {
         *next = Instant::now() + CHECK_EVERY;
     }
     set_status(Status::Checking);
-    fetch(format!("{}/releases/permalink/latest", api()), Step::Release, None);
+    let beta = state.beta_updates.load(Ordering::Relaxed);
+    let path = if beta { "releases?order_by=created_at&sort=desc&per_page=30" } else { "releases/permalink/latest" };
+    fetch(format!("{}/{path}", api()), Step::Release(beta), None);
+}
+
+fn cancel_request() {
+    REQUEST_GENERATION.fetch_add(1, Ordering::Relaxed);
+    if let Some(request) = REQUEST.with(|request| request.borrow_mut().take()) {
+        request.cancel();
+    }
 }
 
 fn fail(text: &str) {
-    REQUEST.with(|request| {
-        if let Some(request) = request.borrow_mut().take() {
-            request.cancel();
-        }
-    });
+    cancel_request();
     if let Some(state) = STATE.get() {
         if let Ok(mut next) = state.next_check.lock() {
             *next = Instant::now() + RETRY;
@@ -218,22 +246,24 @@ pub fn install_on_exit() {
 /// После выхода из цикла событий и остановки Chromium.
 pub fn finish() {
     if let Some(state) = STATE.get().filter(|state| state.install_on_exit.load(Ordering::Acquire)) {
-        install(&state.dir, &state.current);
+        install(&state.dir, &state.current, state.beta_updates.load(Ordering::Relaxed));
     }
 }
 
 /// При запуске: готовое обновление — поставить сейчас (Pilot не запускается, его запустит
 /// установщик). `true` — установщик запущен.
 pub fn install_pending(profile: &Path) -> bool {
-    enabled() && install(&profile.join("Update"), &version())
+    let dir = profile.join("Update");
+    enabled() && dir.join(READY_FILE).is_file() && install(&dir, &version(), saved_beta_updates(profile))
 }
 
-fn install(dir: &Path, current: &str) -> bool {
+fn install(dir: &Path, current: &str, beta_updates: bool) -> bool {
     let Some(mut ready) = read_ready(dir) else {
         return false;
     };
     let file = dir.join(&ready.file);
-    let usable = newer(&ready.version, current) && ready.tries < MAX_TRIES && verify(&ready) && file_matches(&file, &ready);
+    let usable = allowed_version(&ready.version, beta_updates) && newer(&ready.version, current)
+        && ready.tries < MAX_TRIES && verify(&ready) && file_matches(&file, &ready);
     if !usable {
         crate::log!("update: dropping {} (tries {})", ready.version, ready.tries);
         let _ = fs::remove_dir_all(dir);
@@ -308,6 +338,14 @@ fn valid_version(version: &str) -> bool {
     !version.is_empty() && version.len() <= 64 && version.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
+fn allowed_version(version: &str, beta_updates: bool) -> bool {
+    valid_version(version) && match version.split_once('-') {
+        None => true,
+        Some((_, suffix)) => beta_updates && (suffix == "beta"
+            || suffix.strip_prefix("beta.").is_some_and(|number| number.parse::<u64>().is_ok())),
+    }
+}
+
 fn valid_file_name(name: &str) -> bool {
     name.strip_prefix("Pilot-").and_then(|rest| rest.strip_suffix("-setup.exe")).is_some_and(valid_version)
 }
@@ -324,7 +362,7 @@ pub fn newer(a: &str, b: &str) -> bool {
 
 #[derive(Clone)]
 enum Step {
-    Release,
+    Release(bool),
     Manifest(String),
     Installer(Box<Manifest>),
 }
@@ -347,7 +385,8 @@ fn fetch(url: String, step: Step, file: Option<(PathBuf, fs::File)>) {
     // Мимо кэша Chromium: установщик — 150 МБ, а ответы о выпусках должны быть свежими.
     request.set_flags((sys::cef_urlrequest_flags_t::UR_FLAG_SKIP_CACHE.0 | sys::cef_urlrequest_flags_t::UR_FLAG_DISABLE_CACHE.0) as _);
     let sink = Sink { data: Vec::new(), file, hasher: Sha256::new(), size: 0, broken: false };
-    let mut client = Fetch::new(step, Arc::new(Mutex::new(sink)));
+    let generation = REQUEST_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut client = Fetch::new(step, Arc::new(Mutex::new(sink)), generation);
     if let Some(state) = STATE.get() {
         if let Ok(mut at) = state.activity.lock() {
             *at = Instant::now();
@@ -363,11 +402,12 @@ wrap_urlrequest_client! {
     struct Fetch {
         step: Step,
         sink: Arc<Mutex<Sink>>,
+        generation: u64,
     }
 
     impl UrlrequestClient {
         fn on_download_data(&self, _request: Option<&mut Urlrequest>, data: *const u8, data_length: usize) {
-            if data.is_null() {
+            if data.is_null() || self.generation != REQUEST_GENERATION.load(Ordering::Relaxed) {
                 return;
             }
             // SAFETY: CEF отдаёт `data_length` байт по `data` на время вызова.
@@ -390,6 +430,7 @@ wrap_urlrequest_client! {
         }
 
         fn on_download_progress(&self, _request: Option<&mut Urlrequest>, current: i64, total: i64) {
+            if self.generation != REQUEST_GENERATION.load(Ordering::Relaxed) { return; }
             if let Some(state) = STATE.get() {
                 if let Ok(mut at) = state.activity.lock() {
                     *at = Instant::now();
@@ -403,6 +444,7 @@ wrap_urlrequest_client! {
         }
 
         fn on_request_complete(&self, request: Option<&mut Urlrequest>) {
+            if self.generation != REQUEST_GENERATION.load(Ordering::Relaxed) { return; }
             let (ok, code) = request.map_or((false, 0), |request| {
                 let success = sys::cef_urlrequest_status_t::from(request.request_status()) == sys::cef_urlrequest_status_t::UR_SUCCESS;
                 (success, request.response().map_or(0, |response| response.status()))
@@ -419,7 +461,7 @@ wrap_urlrequest_client! {
                 return fail(tr!("Нет связи с сервером обновлений", "No connection to the update server"));
             }
             match &self.step {
-                Step::Release => release_received(code, &sink.data),
+                Step::Release(beta) => release_received(code, &sink.data, *beta),
                 Step::Manifest(version) => manifest_received(code, &sink.data, version),
                 Step::Installer(manifest) => installer_received(code, sink, manifest),
             }
@@ -427,7 +469,22 @@ wrap_urlrequest_client! {
     }
 }
 
-fn release_received(code: i32, data: &[u8]) {
+#[derive(Deserialize)]
+struct Release {
+    tag_name: String,
+    #[serde(default)]
+    upcoming_release: bool,
+}
+
+fn select_release(releases: Vec<Release>, beta_updates: bool) -> Option<String> {
+    releases.into_iter()
+        .filter(|release| !release.upcoming_release)
+        .filter_map(|release| release.tag_name.strip_prefix('v').map(str::to_owned))
+        .filter(|version| allowed_version(version, beta_updates))
+        .reduce(|best, version| if newer(&version, &best) { version } else { best })
+}
+
+fn release_received(code: i32, data: &[u8], beta_updates: bool) {
     // Релизов ещё нет.
     if code == 404 {
         return set_status(Status::Latest);
@@ -435,19 +492,18 @@ fn release_received(code: i32, data: &[u8]) {
     let Some(state) = STATE.get() else {
         return;
     };
-    #[derive(Deserialize)]
-    struct Release {
-        tag_name: String,
-    }
-    let release = (code == 200).then(|| serde_json::from_slice::<Release>(data).ok()).flatten();
-    let Some(version) = release.map(|release| release.tag_name.trim_start_matches('v').to_owned()).filter(|v| valid_version(v)) else {
+    let releases = (code == 200).then(|| {
+        if beta_updates { serde_json::from_slice::<Vec<Release>>(data) }
+        else { serde_json::from_slice::<Release>(data).map(|release| vec![release]) }
+    }).and_then(Result::ok);
+    let Some(releases) = releases else {
         crate::log!("update: unexpected answer about releases ({code})");
         return fail(tr!("Сервер обновлений ответил не так", "Unexpected answer from the update server"));
     };
-    if !newer(&version, &state.current) {
+    let Some(version) = select_release(releases, beta_updates).filter(|version| newer(version, &state.current)) else {
         crate::log!("update: {} is the latest", state.current);
         return set_status(Status::Latest);
-    }
+    };
     crate::log!("update: {version} is out, have {}", state.current);
     fetch(format!("{}/packages/generic/{PACKAGE}/{version}/update.json", api()), Step::Manifest(version), None);
 }
@@ -526,6 +582,22 @@ mod tests {
         assert!(newer("0.1.0", "0.0.9"));
         assert!(!newer("0.0.1-dev.20261113.0103", "0.0.1-dev.20261113.0103"));
         assert!(!newer("0.0.1-dev.20261113.0103", "0.0.1-dev.20261114.0000"));
+    }
+
+    #[test]
+    fn beta_updates_select_only_published_releases_in_the_enabled_channel() {
+        let releases = || serde_json::from_str(r#"[
+            {"tag_name":"v1.0.4-beta.2"},
+            {"tag_name":"v1.0.3"},
+            {"tag_name":"v1.0.4-beta"},
+            {"tag_name":"v1.0.5-dev.1"},
+            {"tag_name":"v2.0.0","upcoming_release":true}
+        ]"#).unwrap();
+        assert_eq!(select_release(releases(), false).as_deref(), Some("1.0.3"));
+        assert_eq!(select_release(releases(), true).as_deref(), Some("1.0.4-beta.2"));
+        assert!(!allowed_version("1.0.4-beta", false), "a cached beta must not be installed after opt-out");
+        assert!(allowed_version("1.0.4", false));
+        assert!(newer("1.0.4", "1.0.4-beta.2"));
     }
 
     #[test]

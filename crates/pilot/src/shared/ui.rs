@@ -3506,6 +3506,7 @@ fn update_section(ui: &mut egui::Ui, next: &mut Settings, commands: &mut Vec<Com
         return;
     }
     ui.checkbox(&mut next.auto_update, tr!("Скачивать новые версии автоматически", "Download new versions automatically"));
+    ui.checkbox(&mut next.beta_updates, tr!("Получать бета-версии", "Receive beta versions"));
     note(ui, tr!("Проверка раз в несколько часов. Новая версия ставится при перезапуске Pilot.", "Checked every few hours. A new version is installed when Pilot restarts."));
     let line = match &status {
         Status::Off | Status::Idle => String::new(),

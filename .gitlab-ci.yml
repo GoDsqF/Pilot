@@ -2,6 +2,10 @@ windows-bundle:
   image: rust:1.100-trixie
   stage: build
   rules:
+    - if: &windows-release '$CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+(-beta(\.[0-9]+)?)?$/'
+      allow_failure: false
+    - if: &windows-installer-test '($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api") && $PILOT_BUILD_INSTALLER == "1" && $PILOT_CEF_PACKAGE_VERSION && $PILOT_CEF_SHA256'
+      allow_failure: false
     - if: '$CI_COMMIT_REF_PROTECTED == "true" && $PILOT_CEF_PACKAGE_VERSION && $PILOT_CEF_SHA256'
       when: manual
     - if: '($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api") && $PILOT_CEF_PACKAGE_VERSION && $PILOT_CEF_SHA256'
@@ -22,6 +26,8 @@ windows-bundle:
     - cargo install cargo-xwin --version 0.24.1 --locked
     - |
       set -eu
+      : "${PILOT_CEF_PACKAGE_VERSION:?set the pinned CEF package version}"
+      : "${PILOT_CEF_SHA256:?set the pinned CEF package checksum}"
       case "$PILOT_CEF_PACKAGE_VERSION" in
         ""|*[!a-zA-Z0-9.+-]*) echo "Invalid CEF package version" >&2; exit 1 ;;
       esac
@@ -49,3 +55,36 @@ windows-bundle:
       - target/windows-bundle-url.txt
       - target/windows-bundle-sha256.txt
     expire_in: 3 days
+
+windows-installer:
+  image: debian:trixie-slim
+  stage: test
+  needs: [windows-bundle]
+  rules:
+    - if: *windows-release
+    - if: *windows-installer-test
+  timeout: 30m
+  variables:
+    DEBIAN_FRONTEND: noninteractive
+  script:
+    - apt-get update -qq
+    - apt-get install -y --no-install-recommends ca-certificates curl fonts-wine unzip wine wine64 xauth xvfb
+    - xvfb-run -a bash scripts/build-windows-installer-ci.sh
+  artifacts:
+    paths:
+      - target/windows-installer-url.txt
+      - target/windows-installer-sha256.txt
+    expire_in: 3 days
+
+windows-release:
+  image: rust:1.100-trixie
+  stage: deploy
+  needs: [windows-installer]
+  rules:
+    - if: *windows-release
+  environment: windows-release
+  resource_group: windows-release
+  script:
+    - apt-get update -qq
+    - apt-get install -y --no-install-recommends ca-certificates curl jq
+    - bash scripts/publish-windows-release-ci.sh

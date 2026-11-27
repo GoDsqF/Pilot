@@ -1363,6 +1363,7 @@ impl Shell {
 
     fn update_settings(&mut self, new: Settings) {
         let old = std::mem::replace(&mut self.settings, new);
+        update::set_beta_updates(self.settings.beta_updates);
         self.apply_browser_settings(Some(&old));
         downloads::set_folder(std::path::Path::new(&self.settings.download_folder));
         if old.adblock != self.settings.adblock || old.adblock_off != self.settings.adblock_off {

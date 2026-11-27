@@ -6,6 +6,7 @@
 #   2. correct signature -> downloaded, "Обновить Pilot" in the sidebar; a click closes Pilot and
 #      starts the installer with /PILOTUPDATE;
 #   3. next launch with the update still waiting -> the installer starts at once, Pilot exits.
+#   4. beta opt-in downloads a signed beta; opting out before restart discards it.
 # Server (WSL, before the run):
 #   python3 -m http.server 8766 --bind 127.0.0.1 --directory target/test-out/update/server
 param(
@@ -97,6 +98,27 @@ Check ($ready.tries -eq 2) "attempts counted ($($ready.tries))"
 Remove-Item -Force "$root\api\releases\permalink\latest"
 Start-Pilot @("--pilot-profile=$Profile") $Out 6 "$Out\run4.log"
 Check (-not (Test-Path "$Profile\Update\ready.json") -and (Log-Has "dropping $version")) "after two attempts: update dropped, Pilot runs"
+Stop-Pilot
+
+# 5. The beta is visible in the releases list, outside the stable latest link.
+$beta = "99.0.1-beta"
+$betaPackage = "$root\api\packages\generic\pilot-windows\$beta"
+$betaFile = "$betaPackage\Pilot-$beta-setup.exe"
+New-Item -ItemType Directory -Force $betaPackage | Out-Null
+Copy-Item "$package\$file" $betaFile
+& $sign sign "$Out\keys\good.key" $betaFile $beta | Out-Null
+'[{"tag_name":"v' + $beta + '"}]' | Set-Content -NoNewline -Encoding ASCII "$root\api\releases\index.html"
+'{"beta_updates":true}' | Set-Content -NoNewline -Encoding ASCII "$Profile\settings.json"
+Start-Pilot @("--pilot-profile=$Profile") $Out 8 "$Out\run5.log"
+$ready = Get-Content -Raw "$Profile\Update\ready.json" -ErrorAction SilentlyContinue | ConvertFrom-Json
+Check ($ready.version -eq $beta) "beta opt-in: signed beta downloaded"
+Stop-Pilot
+
+# 6. Opting out prevents installation even if the beta is already on disk.
+Remove-Item -Force $argsFile -ErrorAction SilentlyContinue
+'{"beta_updates":false}' | Set-Content -NoNewline -Encoding ASCII "$Profile\settings.json"
+Start-Pilot @("--pilot-profile=$Profile") $Out 6 "$Out\run6.log"
+Check (-not (Test-Path "$Profile\Update\ready.json") -and -not (Test-Path $argsFile)) "beta opt-out: cached beta was not installed"
 Stop-Pilot
 
 Remove-Item Env:PILOT_UPDATE_URL, Env:PILOT_UPDATE_KEY, Env:PILOT_TEST_OFFSCREEN, Env:PILOT_TEST_INPUT -ErrorAction SilentlyContinue

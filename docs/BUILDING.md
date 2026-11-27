@@ -135,7 +135,10 @@ existing `target\bundle-release`.
 The manual `windows-bundle` job needs a Linux x86-64 Docker runner that allows the
 `rust:1.100-trixie` image.
 It cross-compiles Pilot with `cargo-xwin` and LLVM 19 using a prebuilt Windows CEF with the
-Pilot extension bridge. It does not build Chromium, produce an installer, or publish an update.
+Pilot extension bridge. It does not build Chromium. A branch pipeline with
+`PILOT_BUILD_INSTALLER=1` also runs `windows-installer` to package the bundle under Wine.
+Protected release tags run both jobs and then publish the signed update (see
+[Releasing](../CONTRIBUTING.md#releasing-maintainers)).
 
 Prepare the flat CEF folder with `scripts/setup/install-cef.ps1` from the experimental distribution.
 On Linux, archive the contents directly at the archive root:

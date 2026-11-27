@@ -48,6 +48,8 @@ pub struct Settings {
     /// Скачивать новые версии Pilot сами (`update`).
     #[serde(default = "yes")]
     pub auto_update: bool,
+    #[serde(default)]
+    pub beta_updates: bool,
     /// Язык интерфейса (`i18n`). В файле прежних версий его нет: там интерфейс был русским.
     #[serde(default = "russian")]
     pub language: Language,
@@ -73,6 +75,7 @@ impl Default for Settings {
             site_permissions: Decisions::new(),
             save_passwords: true,
             auto_update: true,
+            beta_updates: false,
             language: Language::System,
             shortcuts: keys::Overrides::new(),
         }

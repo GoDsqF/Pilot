@@ -16,8 +16,9 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["keygen", key] => keygen(Path::new(key)),
-        ["sign", key, file, version] => sign(Path::new(key), Path::new(file), version),
-        _ => Err("usage: pilot-sign keygen <key> | sign <key> <installer> <version>".into()),
+        ["sign", key, file, version] => sign(Path::new(key), Path::new(file), version, None),
+        ["sign", key, file, version, public] => sign(Path::new(key), Path::new(file), version, Some(public)),
+        _ => Err("usage: pilot-sign keygen <key> | sign <key> <installer> <version> [public-key]".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -43,10 +44,13 @@ fn keygen(key: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn sign(key: &Path, file: &Path, version: &str) -> Result<(), String> {
+fn sign(key: &Path, file: &Path, version: &str, public: Option<&str>) -> Result<(), String> {
     let seed = std::fs::read_to_string(key).map_err(|error| format!("{}: {error}", key.display()))?;
     let seed: [u8; 32] = unhex(seed.trim()).and_then(|bytes| bytes.try_into().ok()).ok_or("bad key file")?;
     let key = SigningKey::from_bytes(&seed);
+    if public.is_some_and(|public| hex(&key.verifying_key().to_bytes()) != public) {
+        return Err("signing key does not match the updater's public key".into());
+    }
     let name = file.file_name().and_then(|name| name.to_str()).ok_or("bad file name")?;
     let mut input = std::fs::File::open(file).map_err(|error| format!("{}: {error}", file.display()))?;
     let mut hasher = Sha256::new();
