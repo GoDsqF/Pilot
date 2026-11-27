@@ -57,7 +57,7 @@ windows-bundle:
     expire_in: 3 days
 
 windows-installer:
-  image: debian:trixie-slim
+  image: rust:1.100-trixie
   stage: test
   needs: [windows-bundle]
   rules:
