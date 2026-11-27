@@ -33,7 +33,8 @@ The interface is in English and Russian (Settings → Language).
   slides out when the mouse reaches the window edge.
 - Favorites as tiles at the top, arranged in rows any way you like. Pinned tabs remember their
   address across restarts.
-- Spaces, as in Arc: each has its own tabs and window tint; favorites are shared.
+- Spaces, as in Arc: each has its own tabs, window tint, cookies, and site storage.
+  Shared favorites open with the accounts of the current space.
 - Split view: up to four tabs side by side in one window.
 - Smart cleanup: tabs you haven't opened for a while move to an archive. You choose the term,
   from 12 hours to 7 days. Time only counts while Pilot is open.

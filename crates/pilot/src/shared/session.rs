@@ -53,6 +53,9 @@ fn is_zero_share(value: &f32) -> bool {
 /// Пространство, как в Arc: свои закреплённые и обычные вкладки, избранное — общее.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedSpace {
+    /// Stable Chromium profile ID; older sessions only stored the list position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u32>,
     pub name: String,
     /// Номер цвета (`ui::SPACE_COLORS`), 0 — без цвета.
     #[serde(default)]
@@ -86,6 +89,9 @@ pub struct Session {
     /// Текущее пространство, номер в `spaces`; `active` — вкладка в нём.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub space: usize,
+    /// IDs of deleted profiles must not be reused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_space: Option<u32>,
 }
 
 impl Session {
@@ -100,6 +106,7 @@ impl Session {
             sites: HashMap::new(),
             spaces: Vec::new(),
             space: 0,
+            next_space: None,
         }
     }
 }
@@ -188,10 +195,11 @@ mod tests {
         );
         let session = Session {
             spaces: vec![
-                SavedSpace { name: "Работа".into(), color: 0, active: Some(0) },
-                SavedSpace { name: "Дом".into(), color: 3, active: Some(1) },
+                SavedSpace { id: Some(0), name: "Работа".into(), color: 0, active: Some(0) },
+                SavedSpace { id: Some(4), name: "Дом".into(), color: 3, active: Some(1) },
             ],
             space: 1,
+            next_space: Some(5),
             ..session
         };
         let mut store = temp_store("round");

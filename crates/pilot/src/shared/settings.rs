@@ -33,7 +33,7 @@ pub struct Settings {
     pub block_third_party_cookies: bool,
     #[serde(default)]
     pub do_not_track: bool,
-    /// Не отдавать сайтам адрес компьютера через WebRTC (`engine::set_hide_ip`).
+    /// Не отдавать сайтам адрес компьютера через WebRTC.
     #[serde(default = "yes")]
     pub hide_ip: bool,
     /// Папка загрузок; пусто — системная «Загрузки».

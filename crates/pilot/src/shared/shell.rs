@@ -23,8 +23,8 @@ use super::tidy::{self, Archive, Clock};
 use super::ui::{self, SIDEBAR_WIDTH, FlipBlock, FlipLayers, PageFit, PageGeometry, PageLayers, PaneLayer, ShieldView, Sidebar, Tuning, VideoZoom, WindowFrame, ZoomLayers, resolve_input};
 use super::video::{self, Layout, VideoRect};
 use cef::{
-    BrowserHost, CefString, CompositionUnderline, ImplBrowser as _, ImplBrowserHost as _, ImplCookieManager as _, ImplDictionaryValue as _,
-    ImplRequestContext as _, ImplValue as _, MouseButtonType, MouseEvent,
+    BrowserHost, CefString, CompositionUnderline, ImplBrowser as _, ImplBrowserHost as _, ImplCookieManager as _,
+    ImplRequestContext as _, MouseButtonType, MouseEvent,
     PaintElementType, Range, do_message_loop_work,
 };
 use std::collections::{HashMap, HashSet};
@@ -744,7 +744,6 @@ pub struct Shell {
     settings: Settings,
     settings_store: Store<Settings>,
     /// Настройки профиля Chromium ещё не записаны: ждём первую страницу (`apply_prefs`).
-    prefs_pending: bool,
     downloads: downloads::List,
     downloads_store: Store<downloads::List>,
     /// Вопросы страниц о разрешениях, по порядку; показывается первый у активной вкладки.
@@ -823,7 +822,6 @@ impl Shell {
             archive_store,
             settings: Settings::default(),
             settings_store,
-            prefs_pending: true,
             asks: Vec::new(),
             once_sites: HashMap::new(),
             passwords,
@@ -1345,65 +1343,18 @@ impl Shell {
 
     /// Настройки для страниц. Поисковик — сразу; тема сайтов — каждой вкладке через DevTools
     /// (`ColorVariant` CEF до страниц без окна не доходит); сторонние cookies, «не отслеживать»,
-    /// масштаб — в настройки профиля Chromium, когда он готов (`prefs_pending`, первая страница).
+    /// масштаб — в каждый профиль Chromium, когда он готов.
     /// `old` — прежние: меняем только изменившееся; `None` — всё.
     fn apply_browser_settings(&mut self, old: Option<&Settings>) {
         i18n::apply(self.settings.language);
         super::keys::apply(&self.settings.shortcuts);
         settings::set_search(self.settings.search);
-        if old.is_none_or(|old| old.hide_ip != self.settings.hide_ip) {
-            self.engine.set_hide_ip(self.settings.hide_ip);
-        }
+        self.engine.set_profile_prefs(&self.settings);
         if old.is_some_and(|old| old.site_theme != self.settings.site_theme) {
             for (tab, _) in self.engine.browsers() {
                 self.send_dev_tools_all(tab, [video::color_scheme_message(self.settings.site_theme)]);
             }
         }
-        if !self.prefs_pending {
-            self.prefs_pending = !self.apply_prefs(old);
-        }
-    }
-
-    /// `false` — профиль Chromium ещё не готов (нет ни одной страницы), повторить позже.
-    fn apply_prefs(&self, old: Option<&Settings>) -> bool {
-        let new = &self.settings;
-        // Контекст живой страницы: у общего (`request_context_get_global_context`) до первой
-        // страницы профиль не поднят, запись молча не проходит.
-        let Some(context) = self
-            .engine
-            .browsers()
-            .into_iter()
-            .filter(|(id, _)| !self.engine.is_private_tab(*id))
-            .find_map(|(_, browser)| browser.host()?.request_context())
-        else {
-            return false;
-        };
-        let changed = |field: fn(&Settings) -> u32| old.is_none_or(|old| field(old) != field(new));
-        let pref = |name: &str, set: &dyn Fn(&cef::Value)| {
-            engine::set_pref(&context, name, set);
-        };
-        if changed(|s| u32::from(s.block_third_party_cookies)) {
-            // 1 — kBlockThirdParty, 0 — kOff (`content_settings::CookieControlsMode`).
-            pref("profile.cookie_controls_mode", &|value| {
-                value.set_int(i32::from(new.block_third_party_cookies));
-            });
-        }
-        if changed(|s| u32::from(s.do_not_track)) {
-            pref("enable_do_not_track", &|value| {
-                value.set_bool(i32::from(new.do_not_track));
-            });
-        }
-        if changed(|s| s.zoom) {
-            // Масштаб по умолчанию основного хранилища (ключ "x" — `ChromeZoomLevelPrefs::GetPartitionKey`
-            // для пустого пути). Chromium читает его при запуске: на ходу не применить без своего патча.
-            if let Some(levels) = cef::dictionary_value_create() {
-                levels.set_double(Some(&CefString::from("x")), settings::zoom_level(new.zoom));
-                pref("partition.default_zoom_level", &|value| {
-                    value.set_dictionary(Some(&mut levels.clone()));
-                });
-            }
-        }
-        true
     }
 
     fn sounds(&self, tab: TabId) -> bool {
@@ -1887,13 +1838,13 @@ impl Shell {
                 self.window.sidebar.toast(tr!("История очищена", "History cleared"));
             }
             ClearData::Cache => {
-                if let Some(context) = cef::request_context_get_global_context() {
+                if let Some(context) = self.engine.current_context() {
                     context.clear_http_cache(None);
                 }
                 self.window.sidebar.toast(tr!("Кэш очищен", "Cache cleared"));
             }
             ClearData::Cookies => {
-                if let Some(cookies) = cef::cookie_manager_get_global_manager(None) {
+                if let Some(cookies) = self.engine.current_context().and_then(|context| context.cookie_manager(None)) {
                     cookies.delete_cookies(None, None, None);
                 }
                 // Хранилища сайтов (localStorage, IndexedDB, Service Worker…) Chromium стирает по
@@ -1912,7 +1863,7 @@ impl Shell {
                     })
                 });
                 let messages: Vec<String> = messages.collect();
-                if let Some(tab) = view.active.or_else(|| view.tabs.iter().find(|tab| !tab.sleeping).map(|tab| tab.id)) {
+                if let Some(tab) = self.engine.current_space_browser() {
                     self.send_dev_tools_all(tab, messages);
                 }
                 self.window.sidebar.toast(tr!("Cookies и данные сайтов удалены", "Cookies and site data deleted"));
@@ -2339,9 +2290,9 @@ impl Shell {
                 let site = url.map(|url| super::tidy::site(&url).to_owned());
                 let proxy = self.proxy.clone();
                 let only = site.clone();
-                if !cookies::collect(site.clone(), move |entries| {
+                if !self.engine.current_context().is_some_and(|context| cookies::collect(&context, site, move |entries| {
                     let _ = proxy.send_event(AppEvent::CookiesCollected(only, entries));
-                }) {
+                })) {
                     self.window.sidebar.toast(tr!("Хранилище cookies недоступно", "Cookie storage is unavailable"));
                 }
             }
@@ -2668,6 +2619,7 @@ impl Shell {
     }
 
     fn refresh_tabs(&mut self) {
+        self.engine.sync_space_browsers();
         let active = self.engine.active();
         if self.window.active != active {
             #[cfg(target_os = "windows")]
@@ -3670,9 +3622,6 @@ impl Shell {
                     messages.push(video::color_scheme_message(self.settings.site_theme));
                 }
                 self.send_dev_tools_all(tab, messages);
-                if self.prefs_pending {
-                    self.prefs_pending = !self.apply_prefs(None);
-                }
             }
             AppEvent::Renavigate(tab, url) => {
                 let expression = format!("location.replace({})", serde_json::Value::String(url));

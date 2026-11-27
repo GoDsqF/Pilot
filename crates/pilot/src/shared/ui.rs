@@ -3159,7 +3159,9 @@ fn tab_menu(response: &egui::Response, tab: &TabInfo, spaces: &[Space], split: S
         let web = url.starts_with("http://") || url.starts_with("https://");
         item(ui, tr!("Копировать адрес", "Copy address"), !url.is_empty(), Command::CopyText(url.clone()));
         item(ui, tr!("Обновить", "Reload"), !tab.sleeping, Command::ReloadTab(tab.id));
-        item(ui, tr!("Дублировать", "Duplicate"), web, Command::Open { url: url.clone(), background: false, opener: Some(tab.id) });
+        item(ui, tr!("Дублировать", "Duplicate"), web, Command::Open {
+            url: url.clone(), background: false, opener: (!tab.favorite).then_some(tab.id),
+        });
         item(ui, tr!("Экспорт cookies сайта…", "Export site cookies…"), web, Command::ExportCookies(Some(url)));
         ui.separator();
         // Разделение: избранное в него не входит (оно общее для пространств).

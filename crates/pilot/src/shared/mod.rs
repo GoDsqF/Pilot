@@ -120,10 +120,10 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
     }
     let event_loop = builder.build().expect("failed to create event loop");
     let proxy = event_loop.create_proxy();
-    let engine = engine::Engine::new(proxy.clone());
+    let cef_root = profile.join("cef");
+    let engine = engine::Engine::new(proxy.clone(), cef_root.clone());
     keyboard.attach(engine.clone());
 
-    let cef_root = profile.join("cef");
     // Pilot с этим профилем уже открыт (ссылка из другой программы): этот запуск только отдаст
     // ему командную строку. Видеокарта для этого не нужна, а её выбор — две трети времени запуска.
     let second = platform::instance_running(&cef_root);
@@ -205,10 +205,11 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
         let history = history::History::load(profile.join("history.json"));
         let passwords = passwords::Vault::load(profile.join("passwords.dat"));
         memstat::mark("stores loaded");
-        let mut shell = shell::Shell::new(engine, proxy, store, archive, settings, downloads, favicons, history, passwords, gpu, dev, keyboard);
+        let mut shell = shell::Shell::new(engine.clone(), proxy, store, archive, settings, downloads, favicons, history, passwords, gpu, dev, keyboard);
         event_loop.run_app(&mut shell).expect("event loop failed");
     }
 
+    engine.release_contexts();
     shutdown();
     update::finish();
 }

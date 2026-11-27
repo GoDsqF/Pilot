@@ -163,3 +163,6 @@ Environment variables that help during development (full list: `git grep PILOT_`
    `.github/workflows/gitlab-release.yml` copies the release there.
 6. Replace the pinned manifest in the `published_release_verifies` test (`update.rs`) with the
    new one and run it: `scripts\cargo.cmd test -p pilot published_release`.
+
+For manual beta releases, use a version such as `1.0.4-beta`. The release script uploads the
+installer without an update manifest and keeps GitLab's latest-release link on the stable release.

@@ -9,8 +9,9 @@ use super::permissions;
 use super::settings::Settings;
 use super::shield::Verdict;
 use cef::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_int;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
@@ -475,8 +476,10 @@ struct Tab {
     /// Инкогнито: своё хранилище Chromium в памяти (`Engine::private_context`).
     private: bool,
     owner: u64,
-    /// У избранной не важно: избранное видно во всех пространствах.
+    /// Хранилище страницы, в том числе у общего избранного.
     space: SpaceId,
+    /// Старую страницу закрываем прежде, чем открыть адрес в новом хранилище.
+    changing_space: bool,
 }
 
 impl Tab {
@@ -501,11 +504,36 @@ impl Tab {
             private: false,
             owner: 0,
             space: 0,
+            changing_space: false,
         }
     }
 
     fn sleeping(&self) -> bool {
         self.browser.is_none() && !self.creating
+    }
+
+    fn live_browser(&self) -> Option<Browser> {
+        if self.changing_space { None } else { self.browser.clone() }
+    }
+
+    fn change_space(&mut self, space: SpaceId) {
+        if self.space == space || self.private {
+            return;
+        }
+        self.space = space;
+        let (url, title) = match self.pin.as_ref().filter(|pin| pin.favorite) {
+            Some(pin) => (pin.url.clone(), pin.title.clone()),
+            None => (self.page.url.clone(), self.page.title.clone()),
+        };
+        self.page = PageState { url, title, ..Default::default() };
+        self.opener = None;
+        self.fresh_popup = false;
+        self.popup_redo = None;
+        if !self.changing_space && !self.sleeping() {
+            self.changing_space = true;
+            self.close_requested = false;
+        }
+        self.restarting |= self.changing_space;
     }
 
     fn section(&self) -> Section {
@@ -753,6 +781,18 @@ impl Tabs {
         }
     }
 
+    /// Старую страницу нельзя показывать или будить, пока она закрывается при переносе.
+    fn ready_panes(&self) -> Vec<(TabId, f32)> {
+        let panes = self.panes();
+        if panes.iter().any(|(id, _)| self.list.iter().any(|tab| {
+            tab.id == *id && (tab.changing_space || (!tab.private && tab.space != self.space))
+        })) {
+            // Сохраняем геометрию разделения до закрытия старых страниц общим циклом CEF.
+            return Vec::new();
+        }
+        panes
+    }
+
     /// Соседняя панель разделения: справа, иначе слева.
     fn beside(&self, id: TabId) -> Option<TabId> {
         let split = &self.splits[self.split_index(id)?];
@@ -811,7 +851,7 @@ impl Tabs {
             return false;
         };
         let mut tab = self.list.remove(from);
-        tab.space = space;
+        tab.change_space(space);
         tab.pin = match (pinned, tab.pin.take()) {
             (false, _) => None,
             (true, Some(pin)) => Some(pin),
@@ -897,7 +937,7 @@ impl Tabs {
         for mut tab in moved {
             // Из избранного (общего) — в текущее пространство.
             if section != Section::Favorite {
-                tab.space = self.space;
+                tab.change_space(self.space);
             }
             // Адрес, на который вернётся выгруженная, сохраняем и при переходе избранное ↔ закреплённые.
             let pin = tab.pin.take().unwrap_or_else(|| Pin {
@@ -929,7 +969,7 @@ impl Tabs {
         }
         let group = self.group(id);
         for tab in self.list.iter_mut().filter(|tab| group.contains(&tab.id)) {
-            tab.space = space;
+            tab.change_space(space);
         }
         if self.active.is_some_and(|active| group.contains(&active)) {
             self.select_neighbor(from);
@@ -959,7 +999,9 @@ impl Tabs {
 
     fn active_browser(&self) -> Option<Browser> {
         let active = self.active?;
-        self.list.iter().find(|tab| tab.id == active)?.browser.clone()
+        let tab = self.list.iter().find(|tab| tab.id == active)?;
+        if !tab.private && tab.space != self.space { return None; }
+        tab.live_browser()
     }
 
     fn insert(&mut self, tab: Tab, opener: Option<TabId>) -> TabId {
@@ -980,16 +1022,29 @@ impl Tabs {
     /// Вкладки сессии, спящими.
     fn restore(&mut self, session: Session, allowed: impl Fn(&str) -> bool) {
         if !session.spaces.is_empty() {
+            let mut used = HashSet::new();
+            let ids: Vec<_> = session.spaces.iter().enumerate().map(|(index, saved)| {
+                let id = saved.id.unwrap_or(index as SpaceId);
+                used.insert(id).then_some(id)
+            }).collect();
+            let mut next = session.next_space.unwrap_or(1).max(used.iter().max().copied().unwrap_or(0) + 1);
             self.spaces = session
                 .spaces
                 .iter()
-                .enumerate()
-                .map(|(index, saved)| Space { id: index as SpaceId, name: saved.name.clone(), color: saved.color })
+                .zip(ids)
+                .map(|(saved, id)| {
+                    let id = id.unwrap_or_else(|| {
+                        let id = next;
+                        next += 1;
+                        id
+                    });
+                    Space { id, name: saved.name.clone(), color: saved.color }
+                })
                 .collect();
-            self.next_space = self.spaces.len() as SpaceId;
+            self.next_space = next;
         }
-        let count = self.spaces.len();
-        let space_of = |index: usize| index.min(count - 1) as SpaceId;
+        let ids: Vec<_> = self.spaces.iter().map(|space| space.id).collect();
+        let space_of = |index: usize| ids[index.min(ids.len() - 1)];
         self.space = space_of(session.space);
         let mut active = None;
         let mut space_active = std::collections::HashMap::new();
@@ -1021,7 +1076,7 @@ impl Tabs {
             }
             for (space, saved_space) in session.spaces.iter().enumerate() {
                 if saved_space.active == Some(index) {
-                    space_active.insert(space as SpaceId, id);
+                    space_active.insert(space_of(space), id);
                 }
             }
         }
@@ -1106,27 +1161,34 @@ impl Tabs {
 pub struct Engine {
     proxy: EventLoopProxy<AppEvent>,
     tabs: Mutex<Tabs>,
+    cef_root: PathBuf,
+    space_contexts: Mutex<HashMap<SpaceId, RequestContext>>,
+    profile_prefs: Arc<Mutex<ProfilePrefs>>,
+    download_ids: Mutex<HashMap<(SpaceId, u32), u32>>,
     /// Отдельное хранилище Chromium в памяти для каждого окна в режиме инкогнито.
     private_context: Mutex<HashMap<u64, RequestContext>>,
     /// Настройки, которые нужны и приватному хранилищу (`PrivatePrefs`).
     private_prefs: Mutex<PrivatePrefs>,
     /// Адрес компьютера сайтам через WebRTC не отдавать (`set_hide_ip`).
     hide_ip: AtomicBool,
-    /// Обычный профиль это уже знает: до первой страницы записать некуда.
-    hide_ip_applied: AtomicBool,
+    global_prefs_ready: AtomicBool,
     /// Кадры страниц; появляется вместе с окном, до первой вкладки.
     osr: OnceLock<Arc<Osr>>,
 }
 
 impl Engine {
-    pub fn new(proxy: EventLoopProxy<AppEvent>) -> Arc<Self> {
+    pub fn new(proxy: EventLoopProxy<AppEvent>, cef_root: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             proxy,
             tabs: Mutex::default(),
+            cef_root,
+            space_contexts: Mutex::default(),
+            profile_prefs: Arc::default(),
+            download_ids: Mutex::default(),
             private_context: Mutex::default(),
             private_prefs: Mutex::default(),
             hide_ip: AtomicBool::new(true),
-            hide_ip_applied: AtomicBool::new(false),
+            global_prefs_ready: AtomicBool::new(false),
             osr: OnceLock::new(),
         })
     }
@@ -1147,6 +1209,28 @@ impl Engine {
         self.tabs().claim_panes();
     }
 
+    pub fn sync_space_browsers(&self) {
+        let closing = {
+            let mut tabs = self.tabs();
+            let (space, window) = (tabs.space, tabs.window);
+            if let Some(tab) = tabs.active.and_then(|id| tabs.get_mut(id))
+                .filter(|tab| tab.owner == window && tab.section() == Section::Favorite)
+            {
+                tab.change_space(space);
+            }
+            tabs.list.iter_mut().filter_map(|tab| {
+                if !tab.changing_space || tab.close_requested { return None; }
+                let browser = tab.browser.clone()?;
+                tab.close_requested = true;
+                Some((tab.id, browser))
+            }).collect::<Vec<_>>()
+        };
+        for (id, browser) in closing {
+            if let Some(osr) = self.osr() { osr.remove(id); }
+            if let Some(host) = browser.host() { host.close_browser(1); }
+        }
+    }
+
     pub fn owner(&self, id: TabId) -> Option<u64> {
         self.tabs().get_mut(id).map(|tab| tab.owner)
     }
@@ -1160,14 +1244,15 @@ impl Engine {
     }
 
     pub fn pages(&self) -> Vec<(TabId, String, Option<u64>)> {
-        self.tabs().list.iter().map(|tab| (tab.id, tab.page.url.clone(), tab.private.then_some(tab.owner))).collect()
+        self.tabs().list.iter().filter(|tab| !tab.changing_space)
+            .map(|tab| (tab.id, tab.page.url.clone(), tab.private.then_some(tab.owner))).collect()
     }
 
     pub fn extension_tabs(&self) -> Vec<(i32, bool, bool)> {
         let tabs = self.tabs();
         if tabs.private { return Vec::new(); }
-        tabs.list.iter().filter(|tab| !tab.private && tab.owner == tabs.window)
-            .filter_map(|tab| Some((tab.browser.as_ref()?.identifier(), tabs.active == Some(tab.id), tab.pin.is_some())))
+        tabs.list.iter().filter(|tab| !tab.private && tab.owner == tabs.window && tab.space == tabs.space)
+            .filter_map(|tab| Some((tab.live_browser()?.identifier(), tabs.active == Some(tab.id), tab.pin.is_some())))
             .collect()
     }
 
@@ -1233,12 +1318,19 @@ impl Engine {
     }
 
     /// Вкладка пустая: страница в ней не грузилась (`PageState::loaded`).
-    fn blank(&self, id: TabId) -> bool {
-        self.tabs().get_mut(id).is_some_and(|tab| !tab.page.loaded)
+    fn blank(&self, id: TabId, space: SpaceId) -> bool {
+        self.tabs().get_mut(id).is_some_and(|tab| !tab.changing_space && tab.space == space && !tab.page.loaded)
+    }
+
+    fn download_id(&self, space: SpaceId, chromium_id: u32) -> u32 {
+        // Chromium assigns download IDs per profile; Pilot has one shared download list.
+        let mut ids = self.download_ids.lock().unwrap();
+        let next = ids.len() as u32 + 1;
+        *ids.entry((space, chromium_id)).or_insert(next)
     }
 
     fn update(&self, id: TabId, change: impl FnOnce(&mut PageState)) {
-        if let Some(tab) = self.tabs().get_mut(id) {
+        if let Some(tab) = self.tabs().get_mut(id).filter(|tab| !tab.changing_space) {
             change(&mut tab.page);
         }
         self.notify(AppEvent::TabsChanged);
@@ -1251,18 +1343,23 @@ impl Engine {
         TabsView {
             tabs: tabs
                 .visible()
-                .map(|tab| TabInfo {
-                    id: tab.id,
-                    page: tab.page.clone(),
-                    pinned: tab.pin.is_some(),
-                    favorite: tab.section() == Section::Favorite,
-                    row_start: tab.section() == Section::Favorite && rows.next().unwrap_or(false),
-                    away: tab.away(),
-                    sound: false,
-                    sleeping: tab.sleeping(),
-                    used: tab.used,
-                    private: tab.private,
-                    space: tab.space,
+                .map(|tab| {
+                    let shortcut = tab.pin.as_ref().filter(|pin| pin.favorite && tab.space != tabs.space);
+                    TabInfo {
+                        id: tab.id,
+                        page: shortcut.map_or_else(|| tab.page.clone(), |pin| PageState {
+                            url: pin.url.clone(), title: pin.title.clone(), ..Default::default()
+                        }),
+                        pinned: tab.pin.is_some(),
+                        favorite: tab.section() == Section::Favorite,
+                        row_start: tab.section() == Section::Favorite && rows.next().unwrap_or(false),
+                        away: shortcut.is_none() && tab.away(),
+                        sound: false,
+                        sleeping: shortcut.is_some() || tab.changing_space || tab.sleeping(),
+                        used: tab.used,
+                        private: tab.private,
+                        space: tab.space,
+                    }
                 })
                 .collect(),
             active: tabs.active,
@@ -1274,7 +1371,7 @@ impl Engine {
                 .filter(|split| tabs.visible().any(|tab| split.tabs.contains(&tab.id)))
                 .map(|split| split.tabs.clone())
                 .collect(),
-            panes: tabs.panes(),
+            panes: tabs.ready_panes(),
             hidden: tabs.hidden().map(|tab| tab.id).collect(),
         }
     }
@@ -1291,7 +1388,7 @@ impl Engine {
         let tabs = self.tabs();
         tabs.list
             .iter()
-            .filter_map(|tab| Some((tab.id, tab.browser.clone()?)))
+            .filter_map(|tab| Some((tab.id, tab.live_browser()?)))
             .collect()
     }
 
@@ -1340,12 +1437,14 @@ impl Engine {
         let mut session = Session::new(saved, active);
         session.space = space_index(tabs.space);
         // Одно пространство без имени и цвета — как сессия до пространств.
-        let default = tabs.spaces.len() == 1 && FIRST_SPACE.is(&tabs.spaces[0].name) && tabs.spaces[0].color == 0;
+        let default = tabs.next_space == 1 && tabs.spaces.len() == 1 && FIRST_SPACE.is(&tabs.spaces[0].name) && tabs.spaces[0].color == 0;
         if !default {
+            session.next_space = Some(tabs.next_space);
             session.spaces = tabs
                 .spaces
                 .iter()
                 .map(|space| SavedSpace {
+                    id: Some(space.id),
                     name: space.name.clone(),
                     color: space.color,
                     active: if space.id == tabs.space { active } else { position(tabs.space_active.get(&space.id).copied()) },
@@ -1372,7 +1471,7 @@ impl Engine {
         let opener_tab = opener.and_then(|opener| tabs.list.iter().find(|tab| tab.id == opener));
         tab.owner = opener_tab.map_or(tabs.window, |opener| opener.owner);
         tab.private = opener_tab.map_or(tabs.private, |opener| opener.private);
-        tab.space = opener_tab.filter(|opener| opener.section() != Section::Favorite).map_or(tabs.space, |opener| opener.space);
+        tab.space = opener_tab.map_or(tabs.space, |opener| opener.space);
         let shown = tabs.shows(&tab);
         tabs.insert(tab, opener);
         if shown && (!background || tabs.active.is_none()) {
@@ -1384,7 +1483,7 @@ impl Engine {
     /// Спящие вкладки, которым пора в окно: активная и её соседи по разделению.
     pub fn sleeping_panes(&self) -> Vec<TabId> {
         let tabs = self.tabs();
-        let panes = tabs.panes();
+        let panes = tabs.ready_panes();
         tabs.list
             .iter()
             .filter(|tab| tab.sleeping() && panes.iter().any(|(pane, _)| *pane == tab.id))
@@ -1397,32 +1496,31 @@ impl Engine {
         let Some(osr) = self.osr() else {
             return;
         };
-        let (url, private) = {
+        let (url, private, space) = {
             let mut tabs = self.tabs();
             let Some(tab) = tabs.get_mut(id).filter(|tab| tab.sleeping()) else {
                 return;
             };
             tab.creating = true;
             tab.page.loading = true;
-            (tab.page.url.clone(), tab.private)
+            (tab.page.url.clone(), tab.private, tab.space)
         };
 
         let (window_info, settings) = page_setup(osr, parent);
-        let mut client = PilotClient::new(self.clone(), id, private);
-        let mut context = private.then(|| self.private_context(id)).flatten();
-        let created = if private && context.is_none() {
-            // Без своего хранилища приватная страница писала бы в обычный профиль.
-            crate::log!("tab {id}: private storage unavailable");
-            0
-        } else {
+        let mut client = PilotClient::new(self.clone(), id, private, space);
+        let context = if private { self.private_context(id) } else { self.space_context(space) };
+        let created = if let Some(mut context) = context {
             browser_host_create_browser(
                 Some(&window_info),
                 Some(&mut client),
                 Some(&CefString::from(url.as_str())),
                 Some(&settings),
                 None,
-                context.as_mut(),
+                Some(&mut context),
             )
+        } else {
+            crate::log!("tab {id}: request context unavailable");
+            0
         };
         if created == 0 {
             if let Some(tab) = self.tabs().get_mut(id) {
@@ -1538,7 +1636,7 @@ impl Engine {
         let target = {
             let tabs = self.tabs();
             let tab = tabs.list.iter().find(|tab| tab.id == id);
-            tab.and_then(|tab| Some((tab.browser.clone()?, tab.pin.as_ref()?.url.clone())))
+            tab.filter(|tab| tab.space == tabs.space).and_then(|tab| Some((tab.live_browser()?, tab.pin.as_ref()?.url.clone())))
         };
         if let Some((browser, url)) = target {
             if let Some(frame) = browser.main_frame() {
@@ -1571,6 +1669,7 @@ impl Engine {
             }
             return;
         }
+        tab.restarting = false;
         tab.close_requested = true;
         let browser = tab.browser.clone();
         drop(tabs);
@@ -1600,6 +1699,7 @@ impl Engine {
             drop(tabs);
             return self.on_closed(id);
         }
+        tab.restarting = false;
         tab.close_requested = true;
         let browser = tab.browser.clone();
         drop(tabs);
@@ -1723,6 +1823,10 @@ impl Engine {
     /// Новое пространство — следующим цветом, и сразу в него.
     pub fn new_space(&self, name: String, color: u8) -> SpaceId {
         let mut tabs = self.tabs();
+        // Сбой до записи session.json мог оставить папку профиля без пространства.
+        while self.space_path(tabs.next_space).exists() {
+            tabs.next_space += 1;
+        }
         let id = tabs.next_space;
         tabs.next_space += 1;
         tabs.spaces.push(Space { id, name, color });
@@ -1760,6 +1864,10 @@ impl Engine {
         }
         tabs.spaces.remove(index);
         tabs.space_active.remove(&id);
+        let remaining = tabs.space;
+        for tab in tabs.list.iter_mut().filter(|tab| tab.space == id && tab.section() == Section::Favorite) {
+            tab.change_space(remaining);
+        }
         let mut gone = Vec::new();
         let ids: Vec<TabId> = tabs
             .list
@@ -1780,6 +1888,7 @@ impl Engine {
         for id in ids {
             self.discard(id);
         }
+        self.space_contexts.lock().unwrap().remove(&id);
         self.notify(AppEvent::TabsChanged);
         gone
     }
@@ -1824,11 +1933,11 @@ impl Engine {
 
     /// Что в окне: разделение активной вкладки с долями ширины, иначе она одна.
     pub fn panes(&self) -> Vec<(TabId, f32)> {
-        self.tabs().panes()
+        self.tabs().ready_panes()
     }
 
     pub fn browser(&self, id: TabId) -> Option<Browser> {
-        self.tabs().list.iter().find(|tab| tab.id == id)?.browser.clone()
+        self.tabs().list.iter().find(|tab| tab.id == id)?.live_browser()
     }
 
     /// Клавиатура — странице активной панели; у остальных панелей её забираем: иначе в каждой
@@ -1837,7 +1946,7 @@ impl Engine {
         let (active, browsers) = {
             let tabs = self.tabs();
             let browsers: Vec<(TabId, Browser)> = tabs
-                .panes()
+                .ready_panes()
                 .iter()
                 .filter_map(|(id, _)| tabs.list.iter().find(|tab| tab.id == *id))
                 .filter_map(|tab| Some((tab.id, tab.browser.clone()?)))
@@ -1873,15 +1982,27 @@ impl Engine {
         self.tabs().list.iter().any(|tab| tab.id == id && tab.private)
     }
 
-    /// Настройка «скрывать IP-адрес»: обоим хранилищам сразу; обычного ещё нет — получит с первой
-    /// страницей (`on_after_created`), приватное — при создании.
-    pub fn set_hide_ip(&self, hide: bool) {
-        self.hide_ip.store(hide, Ordering::Relaxed);
-        let normal = self.browsers().into_iter().filter(|(id, _)| !self.is_private_tab(*id)).find_map(|(_, browser)| browser.host()?.request_context());
-        let applied = normal.is_some_and(|context| set_ip_policy(&context, hide));
-        self.hide_ip_applied.store(applied, Ordering::Relaxed);
-        for context in self.private_context.lock().unwrap().values() {
-            set_ip_policy(context, hide);
+    pub fn set_profile_prefs(&self, settings: &Settings) {
+        let prefs = ProfilePrefs {
+            cookies: settings.block_third_party_cookies,
+            do_not_track: settings.do_not_track,
+            zoom: settings.zoom,
+            hide_ip: settings.hide_ip,
+        };
+        let old = std::mem::replace(&mut *self.profile_prefs.lock().unwrap(), prefs);
+        self.hide_ip.store(prefs.hide_ip, Ordering::Relaxed);
+        if self.global_prefs_ready.load(Ordering::Relaxed) {
+            if let Some(context) = request_context_get_global_context() {
+                prefs.apply(&context, Some(old));
+            }
+        }
+        for context in self.space_contexts.lock().unwrap().values() {
+            prefs.apply(context, Some(old));
+        }
+        if old.hide_ip != prefs.hide_ip {
+            for context in self.private_context.lock().unwrap().values() {
+                set_ip_policy(context, prefs.hide_ip);
+            }
         }
     }
 
@@ -1929,6 +2050,44 @@ impl Engine {
         Some(context)
     }
 
+    fn space_path(&self, space: SpaceId) -> PathBuf {
+        self.cef_root.join(format!("Space-{space}"))
+    }
+
+    fn space_context(&self, space: SpaceId) -> Option<RequestContext> {
+        // Только исходное пространство наследует профиль старых версий.
+        if space == 0 { return request_context_get_global_context(); }
+        let mut contexts = self.space_contexts.lock().unwrap();
+        if let Some(context) = contexts.get(&space) { return Some(context.clone()); }
+        let path = self.space_path(space);
+        let path = path.to_str().filter(|_| path.is_absolute())?;
+        let settings = RequestContextSettings { cache_path: CefString::from(path), ..Default::default() };
+        let mut handler = SpaceContextHandler::new(self.profile_prefs.clone());
+        let context = request_context_create_context(Some(&settings), Some(&mut handler))?;
+        contexts.insert(space, context.clone());
+        Some(context)
+    }
+
+    pub fn current_context(&self) -> Option<RequestContext> {
+        let (space, active, private) = {
+            let tabs = self.tabs();
+            (tabs.space, tabs.active, tabs.private)
+        };
+        if private { self.private_context(active?) } else { self.space_context(space) }
+    }
+
+    pub fn current_space_browser(&self) -> Option<TabId> {
+        let tabs = self.tabs();
+        tabs.active.filter(|_| tabs.active_browser().is_some()).or_else(|| {
+            tabs.shown().find(|tab| (tab.private || tab.space == tabs.space) && tab.live_browser().is_some()).map(|tab| tab.id)
+        })
+    }
+
+    pub fn release_contexts(&self) {
+        self.space_contexts.lock().unwrap().clear();
+        self.private_context.lock().unwrap().clear();
+    }
+
     /// Журнал: кто закрывает страницу — Pilot (`close`) или сама страница (`window.close()`, загрузка).
     fn on_closing(&self, id: TabId) {
         let tabs = self.tabs();
@@ -1954,6 +2113,7 @@ impl Engine {
         tab.video_probe = None;
         tab.creating = false;
         tab.close_requested = false;
+        tab.changing_space = false;
         if std::mem::take(&mut tab.restarting) && !exiting {
             tab.page.loading = false;
             drop(tabs);
@@ -2034,11 +2194,14 @@ impl Engine {
     fn on_after_created(&self, id: TabId, browser: &Browser) {
         // Здесь, а не событием: первый переход страницы начнётся только после этого вызова, и
         // ни один скрипт не застанет профиль без политики WebRTC.
-        if !self.hide_ip_applied.load(Ordering::Relaxed) && !self.is_private_tab(id) {
+        if !self.global_prefs_ready.load(Ordering::Relaxed) && !self.is_private_tab(id) {
             if let Some(context) = browser.host().and_then(|host| host.request_context()) {
-                let applied = set_ip_policy(&context, self.hide_ip.load(Ordering::Relaxed));
-                self.hide_ip_applied.store(applied, Ordering::Relaxed);
-                set_safe_browsing_off(&context);
+                if context.is_global() != 0 {
+                    let prefs = *self.profile_prefs.lock().unwrap();
+                    prefs.apply(&context, None);
+                    set_safe_browsing_off(&context);
+                    self.global_prefs_ready.store(true, Ordering::Relaxed);
+                }
             }
         }
         let (close, active) = {
@@ -2052,8 +2215,10 @@ impl Engine {
             tab.video_probe = super::video::attach(browser, id, self.proxy.clone());
             (tab.close_requested, active)
         };
-        self.notify(AppEvent::BrowserReady(id));
         let restarting = self.tabs().get_mut(id).is_some_and(|tab| tab.restarting);
+        if !restarting {
+            self.notify(AppEvent::BrowserReady(id));
+        }
         if restarting {
             if let Some(host) = browser.host() {
                 host.close_browser(1);
@@ -2080,7 +2245,7 @@ impl Engine {
         let osr = self.osr()?;
         let mut tabs = self.tabs();
         let previous = tabs.window;
-        let owner = tabs.get_mut(opener)?.owner;
+        let owner = tabs.get_mut(opener).filter(|tab| !tab.changing_space)?.owner;
         if owner != previous && !tabs.windows.contains_key(&owner) {
             return None;
         }
@@ -2096,7 +2261,7 @@ impl Engine {
         let opener_tab = tabs.list.iter().find(|tab| tab.id == opener);
         tab.owner = opener_tab.map_or(tabs.window, |opener| opener.owner);
         tab.private = opener_tab.is_some_and(|opener| opener.private);
-        tab.space = opener_tab.filter(|opener| opener.section() != Section::Favorite).map_or(tabs.space, |opener| opener.space);
+        tab.space = opener_tab.map_or(tabs.space, |opener| opener.space);
         let shown = tabs.shows(&tab);
         tabs.insert(tab, Some(opener));
         if shown && (!background || tabs.active.is_none()) {
@@ -2112,6 +2277,7 @@ impl Engine {
     }
 
     fn open_from_page(&self, opener: TabId, url: &str, background: bool) {
+        if !self.tabs().get_mut(opener).is_some_and(|tab| !tab.changing_space) { return; }
         self.notify(AppEvent::Command(Command::Open {
             url: url.to_owned(),
             background,
@@ -2337,6 +2503,7 @@ wrap_client! {
         engine: Arc<Engine>,
         tab: TabId,
         private: bool,
+        space: SpaceId,
     }
 
     impl Client {
@@ -2349,7 +2516,7 @@ wrap_client! {
         }
 
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
-            Some(PilotLifeSpanHandler::new(self.engine.clone(), self.tab))
+            Some(PilotLifeSpanHandler::new(self.engine.clone(), self.tab, self.space))
         }
 
         fn load_handler(&self) -> Option<LoadHandler> {
@@ -2365,7 +2532,7 @@ wrap_client! {
         }
 
         fn download_handler(&self) -> Option<DownloadHandler> {
-            Some(PilotDownloadHandler::new(self.engine.clone(), self.tab, self.private))
+            Some(PilotDownloadHandler::new(self.engine.clone(), self.tab, self.private, self.space))
         }
 
         fn audio_handler(&self) -> Option<AudioHandler> {
@@ -2393,8 +2560,58 @@ pub struct PrivatePrefs {
     pub do_not_track: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+struct ProfilePrefs {
+    cookies: bool,
+    do_not_track: bool,
+    zoom: u32,
+    hide_ip: bool,
+}
+
+impl ProfilePrefs {
+    fn apply(&self, context: &RequestContext, old: Option<Self>) {
+        if old.is_none_or(|old| old.cookies != self.cookies) {
+            set_pref(context, "profile.cookie_controls_mode", &|value| {
+                value.set_int(i32::from(self.cookies));
+            });
+        }
+        if old.is_none_or(|old| old.do_not_track != self.do_not_track) {
+            set_pref(context, "enable_do_not_track", &|value| {
+                value.set_bool(i32::from(self.do_not_track));
+            });
+        }
+        if old.is_none_or(|old| old.zoom != self.zoom) {
+            if let Some(levels) = dictionary_value_create() {
+                levels.set_double(Some(&CefString::from("x")), super::settings::zoom_level(self.zoom));
+                set_pref(context, "partition.default_zoom_level", &|value| {
+                    value.set_dictionary(Some(&mut levels.clone()));
+                });
+            }
+        }
+        if old.is_none_or(|old| old.hide_ip != self.hide_ip) {
+            set_ip_policy(context, self.hide_ip);
+        }
+    }
+}
+
+wrap_request_context_handler! {
+    struct SpaceContextHandler {
+        prefs: Arc<Mutex<ProfilePrefs>>,
+    }
+
+    impl RequestContextHandler {
+        fn on_request_context_initialized(&self, context: Option<&mut RequestContext>) {
+            if let Some(context) = context {
+                let prefs = *self.prefs.lock().unwrap();
+                prefs.apply(context, None);
+                set_safe_browsing_off(context);
+            }
+        }
+    }
+}
+
 /// Настройка профиля Chromium. `false` — не принята (причина в журнале).
-pub fn set_pref(context: &RequestContext, name: &str, fill: &dyn Fn(&Value)) -> bool {
+fn set_pref(context: &RequestContext, name: &str, fill: &dyn Fn(&Value)) -> bool {
     let Some(mut value) = value_create() else {
         return false;
     };
@@ -2501,6 +2718,7 @@ wrap_download_handler! {
         engine: Arc<Engine>,
         tab: TabId,
         private: bool,
+        space: SpaceId,
     }
 
     impl DownloadHandler {
@@ -2524,8 +2742,9 @@ wrap_download_handler! {
             callback.cont(Some(&CefString::from(path.to_string_lossy().as_ref())), 0);
             // Вкладка открыта только ради файла (ссылка в новой вкладке, адрес файла): пустую
             // закроем, как Chrome, — но когда файл загрузится: с вкладкой CEF отменяет и загрузку.
-            if let Some(item) = item.filter(|_| self.engine.blank(self.tab)) {
-                download_tabs().lock().unwrap().insert((self.engine.private_owner(self.tab), item.id()), self.tab);
+            if let Some(item) = item.filter(|_| self.engine.blank(self.tab, self.space)) {
+                let id = if self.private { item.id() } else { self.engine.download_id(self.space, item.id()) };
+                download_tabs().lock().unwrap().insert((self.engine.private_owner(self.tab), id), self.tab);
             }
             1
         }
@@ -2549,7 +2768,8 @@ wrap_download_handler! {
             if self.private && scope.is_none() {
                 return;
             }
-            let key = (scope, item.id());
+            let id = if self.private { item.id() } else { self.engine.download_id(self.space, item.id()) };
+            let key = (scope, id);
             let mut callbacks = download_callbacks().lock().unwrap();
             match (state, callback) {
                 (downloads::State::Active, Some(callback)) => {
@@ -2563,7 +2783,7 @@ wrap_download_handler! {
             if state != downloads::State::Active {
                 let tab = download_tabs().lock().unwrap().remove(&key);
                 // Пока файл грузился, во вкладке могли открыть страницу: тогда оставляем.
-                if let Some(tab) = tab.filter(|&tab| self.engine.blank(tab) && self.engine.tabs().list.len() > 1) {
+                if let Some(tab) = tab.filter(|&tab| self.engine.blank(tab, self.space) && self.engine.tabs().list.len() > 1) {
                     self.engine.notify(AppEvent::Command(Command::Close(Some(tab))));
                 }
             }
@@ -2572,7 +2792,7 @@ wrap_download_handler! {
                 return;
             }
             self.engine.notify(AppEvent::Download(self.tab, downloads::Download {
-                id: item.id(),
+                id,
                 private: self.private,
                 url: text(item.url()),
                 path: path.into(),
@@ -2809,6 +3029,7 @@ wrap_life_span_handler! {
     struct PilotLifeSpanHandler {
         engine: Arc<Engine>,
         tab: TabId,
+        space: SpaceId,
     }
 
     impl LifeSpanHandler {
@@ -2842,7 +3063,7 @@ wrap_life_span_handler! {
                 if let Some((id, info, page)) = self.engine.adopt_popup(self.tab, &url, background, parent) {
                     *window_info = info;
                     *settings = page;
-                    *client = Some(PilotClient::new(self.engine.clone(), id, self.engine.is_private_tab(id)));
+                    *client = Some(PilotClient::new(self.engine.clone(), id, self.engine.is_private_tab(id), self.space));
                     return 0;
                 }
             }
@@ -3184,8 +3405,8 @@ mod tests {
         // Сессия: пространства, их активные вкладки, вкладки по пространствам.
         let session = Session {
             spaces: vec![
-                SavedSpace { name: "Работа".into(), color: 0, active: Some(1) },
-                SavedSpace { name: "Дом".into(), color: 2, active: Some(2) },
+                SavedSpace { id: None, name: "Работа".into(), color: 0, active: Some(1) },
+                SavedSpace { id: None, name: "Дом".into(), color: 2, active: Some(2) },
             ],
             space: 1,
             ..Session::new(
@@ -3207,6 +3428,43 @@ mod tests {
         tabs.select_space(0);
         assert_eq!(tabs.list[tabs.position(tabs.active.unwrap()).unwrap()].page.url, "https://x.test/");
         assert!(tabs.list.iter().all(|tab| tab.section() == Section::Normal));
+    }
+
+    #[test]
+    fn restored_spaces_keep_profile_ids_after_deletion() {
+        let session = Session {
+            spaces: vec![
+                SavedSpace { id: Some(4), name: "Work".into(), color: 1, active: Some(0) },
+                SavedSpace { id: Some(7), name: "Home".into(), color: 2, active: Some(1) },
+            ],
+            next_space: Some(12),
+            space: 1,
+            ..Session::new(vec![
+                SavedTab { url: "https://example.test/work".into(), ..Default::default() },
+                SavedTab { url: "https://example.test/home".into(), space: 1, ..Default::default() },
+            ], Some(1))
+        };
+        let mut tabs = Tabs::default();
+        tabs.restore(session, |_| true);
+        assert_eq!(tabs.next_space, 12);
+        assert_eq!(tabs.space, 7);
+        assert_eq!(tabs.list[0].space, 4);
+        assert_eq!(tabs.list[1].space, 7);
+        tabs.select_space(4);
+        assert_eq!(tabs.active, Some(tabs.list[0].id));
+    }
+
+    #[test]
+    fn changing_a_favorites_space_resets_the_page_before_reopening() {
+        let pin = Pin { url: "https://example.test/".into(), title: "Home".into(), favorite: true, row: false };
+        let mut tab = Tab::new(1, "https://example.test/account", "Account", Some(pin), 0);
+        tab.creating = true;
+        tab.page.loaded = true;
+        tab.change_space(4);
+        assert_eq!(tab.space, 4);
+        assert_eq!(tab.page.url, "https://example.test/");
+        assert!(!tab.page.loaded);
+        assert!(tab.changing_space && tab.restarting);
     }
 
     #[test]

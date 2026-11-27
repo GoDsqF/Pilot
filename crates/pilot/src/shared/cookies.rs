@@ -100,8 +100,8 @@ wrap_cookie_visitor! {
 }
 
 /// Собрать cookies профиля (`site` — только этого сайта). `false` — хранилище недоступно.
-pub fn collect(site: Option<String>, done: impl FnOnce(Vec<Entry>) + Send + 'static) -> bool {
-    let Some(manager) = cef::cookie_manager_get_global_manager(None) else {
+pub fn collect(context: &cef::RequestContext, site: Option<String>, done: impl FnOnce(Vec<Entry>) + Send + 'static) -> bool {
+    let Some(manager) = context.cookie_manager(None) else {
         return false;
     };
     let collected = Arc::new(Collected { site, entries: Mutex::default(), done: Mutex::new(Some(Box::new(done))) });
