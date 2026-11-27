@@ -67,8 +67,9 @@ windows-installer:
   variables:
     DEBIAN_FRONTEND: noninteractive
   script:
+    - dpkg --add-architecture i386
     - apt-get update -qq
-    - apt-get install -y --no-install-recommends ca-certificates curl fonts-wine unzip wine wine64 xauth xvfb
+    - apt-get install -y --no-install-recommends ca-certificates curl fonts-wine unzip wine wine32:i386 wine64 xauth xvfb
     - xvfb-run -a bash scripts/build-windows-installer-ci.sh
   artifacts:
     paths:
