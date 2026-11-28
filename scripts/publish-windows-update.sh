@@ -74,7 +74,7 @@ body=$(jq -n --arg version "$version" --arg tag "$tag" --arg commit "$commit" \
     --arg released_at "$released_at" '
     {
         name: ("Pilot " + $version), tag_name: $tag, ref: $commit,
-        description: ("Pilot для Windows 10/11 (x64).\n\n" + $notes + "\n\nSHA-256 установщика: `" + $sha + "`"),
+        description: ("Pilot for Windows 10/11 (x64).\n\n" + $notes + "\n\nInstaller SHA-256: `" + $sha + "`"),
         assets: {links: [{name: $file, url: $url, link_type: "package"}]}
     } + (if $released_at == "" then {} else {released_at: $released_at} end)')
 request --fail --header 'Content-Type: application/json' --data-binary "$body" "$api/releases" |

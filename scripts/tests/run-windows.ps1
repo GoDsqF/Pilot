@@ -74,6 +74,7 @@ function Open-Fixture([IntPtr]$H, [int]$Digit) {
 function Wait-For([string]$What, [scriptblock]$Condition) {
     $deadline = (Get-Date).AddSeconds(12)
     do {
+        if ($process.HasExited) { throw "$What (Pilot exited with code $($process.ExitCode); see $out.log)" }
         if (& $Condition) { Write-Host "PASS $What"; return }
         Start-Sleep -Milliseconds 100
     } while ((Get-Date) -lt $deadline)
@@ -125,7 +126,16 @@ $digits = @(2..9 | Where-Object { !$Pages.Contains([string]$_) })
 if ($digits.Count -lt 2) { throw "The test needs two digits that do not occur in -Pages" }
 $null = Invoke-WebRequest -UseBasicParsing "$Pages/close-test.html?Shared" -TimeoutSec 4
 New-Item -ItemType Directory $profile | Out-Null
-$session = @{ version = 1; active = 0; tabs = @(@{url = "$Pages/close-test.html?Shared"; title = "Shared"}) }
+$tabs = @(@{url = "$Pages/close-test.html?Shared"; title = "Shared"})
+$tabs += @(1..900 | ForEach-Object { @{url = "$Pages/close-test.html?cached=$_"; title = "Cached tab $_"} })
+$session = @{ version = 1; active = 0; tabs = $tabs }
+$faviconDir = New-Item -ItemType Directory "$profile\Favicons"
+$faviconKey = ([uri]$Pages).Authority.ToLowerInvariant() -replace '[^a-z0-9.-]', '_'
+$bitmap = New-Object Drawing.Bitmap 64, 64
+try {
+    $bitmap.SetPixel(32, 32, [Drawing.Color]::Red)
+    $bitmap.Save("$faviconDir\$faviconKey.png", [Drawing.Imaging.ImageFormat]::Png)
+} finally { $bitmap.Dispose() }
 $settings = @{ language = "english"; shortcuts = @{new_window = @("F7"); toggle_private = @("F8"); close_tab = @("F9")} }
 $history = @{ entries = @(
     @{url = "$Pages/private-test.html?set=first"; title = "Fixture $($digits[0])"},
@@ -198,6 +208,17 @@ try {
     Wait-For "closing the last private tab only returns its own window to normal" { [PilotWindows]::Title($second) -eq "Shared" -and [PilotWindows]::Title($first) -like "cookie none*ls none" }
     Post $first 0x0010 # WM_CLOSE
     Wait-For "closing the first window leaves the second and its tab alive" { [PilotWindows]::Of($pilotPid).Length -eq 1 -and [PilotWindows]::Title($second) -eq "Shared" }
+    $latest = $second
+    foreach ($count in 2..10) {
+        $existing = [PilotWindows]::Of($pilotPid)
+        Key $latest 0x76
+        Wait-For "window $count opens with a large restored tab list" { [PilotWindows]::Of($pilotPid).Length -eq $count }
+        $latest = [PilotWindows]::Of($pilotPid) | Where-Object { $_ -notin $existing }
+    }
+    foreach ($window in [PilotWindows]::Of($pilotPid) | Where-Object { $_ -ne $second }) {
+        Post $window 0x0010
+    }
+    Wait-For "closing the extra windows leaves the shared tab alive" { [PilotWindows]::Of($pilotPid).Length -eq 1 -and [PilotWindows]::Title($second) -eq "Shared" }
     Post $second 0x0010
     if (!$process.WaitForExit(10000)) { throw "Pilot did not exit in 10 seconds" }
     if ($process.ExitCode -ne 0) { throw "Pilot exit code: $($process.ExitCode)" }

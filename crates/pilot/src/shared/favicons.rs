@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 const KEEP_UNUSED: Duration = Duration::from_secs(60 * 60 * 24 * 60);
 const MAX_PNG: u64 = 256 * 1024;
 
+#[derive(Clone)]
 pub struct Favicons {
     dir: PathBuf,
 }

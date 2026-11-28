@@ -1,6 +1,7 @@
 //! Интерфейс на egui: сайдбар с адресной строкой и вкладками. С CEF говорит только через `Command`.
 
 use super::engine::{ClearData, Command, EditAction, FAVORITE_ROW, PageMenu, PageState, Section, Space, SpaceId, TabId, TabInfo, TabsView};
+use super::favicons::Favicons;
 use super::history::{self, History};
 use super::passwords::Key as PasswordKey;
 use super::tidy::{self, Archive, Archived};
@@ -10,6 +11,7 @@ use super::site::Security;
 use super::i18n::{Language, Text};
 use super::settings::{self, Search, Settings, Theme};
 use super::{default_browser, keys, platform, update};
+use egui::containers::menu::{MenuConfig, SubMenuButton};
 use egui::text::{CCursorRange, LayoutJob, TextWrapping};
 use egui::{
     Align2, Color32, Modifiers, Pos2, Popup, RectAlign, RichText, ColorImage, Event, FontData, FontId, FontInsert, Id, Key, Rect,
@@ -42,6 +44,35 @@ pub const SPACE_COLORS: [Color32; 9] = [
 
 fn space_color(color: u8) -> Color32 {
     SPACE_COLORS[color as usize % SPACE_COLORS.len()]
+}
+
+fn format_clock_offset(minutes: i32) -> String {
+    let sign = if minutes < 0 { '-' } else { '+' };
+    let minutes = minutes.unsigned_abs();
+    format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
+fn parse_clock_offset(text: &str) -> Option<i32> {
+    let (hours, minutes) = text.trim().split_once(':')?;
+    let (negative, hours) = if let Some(hours) = hours.strip_prefix(['-', '−']) {
+        (true, hours)
+    } else {
+        (false, hours.strip_prefix('+').unwrap_or(hours))
+    };
+    if !hours.bytes().all(|digit| digit.is_ascii_digit())
+        || minutes.len() != 2
+        || !minutes.bytes().all(|digit| digit.is_ascii_digit())
+    {
+        return None;
+    }
+    let hours: i32 = hours.parse().ok()?;
+    let minutes: i32 = minutes.parse().ok()?;
+    if minutes >= 60 {
+        return None;
+    }
+    let total = hours.checked_mul(60)?.checked_add(minutes)?;
+    let signed = if negative { -total } else { total };
+    (total <= super::site_clock::MAX_OFFSET_MINUTES).then_some(signed)
 }
 
 /// Обычный фон с долей цвета пространства: окно узнаётся, страница не спорит с ним.
@@ -180,7 +211,7 @@ pub struct Sidebar {
     page_menu: Option<(PageMenu, egui::Pos2)>,
     /// Короткая подсказка под верхней строкой («Адрес скопирован») и когда показана.
     toast: Option<(String, f64)>,
-    icons: HashMap<TabId, TextureHandle>,
+    icons: TabIcons,
     /// Значки сайтов архива с диска (`favicons`); `None` — значка нет.
     site_icons: HashMap<String, Option<TextureHandle>>,
     missing_icons: Vec<String>,
@@ -220,6 +251,52 @@ pub struct Sidebar {
     renaming: Option<(SpaceId, String, bool)>,
     /// «Удалить пространство» ждёт второго нажатия: какое и с какого времени.
     space_delete: Option<(SpaceId, f64)>,
+}
+
+#[derive(Default)]
+struct TabIcons {
+    disk: Option<Favicons>,
+    live: HashMap<TabId, Option<Arc<ColorImage>>>,
+    textures: HashMap<TabId, TabIcon>,
+}
+
+struct TabIcon {
+    url: String,
+    frame: u64,
+    texture: Option<TextureHandle>,
+}
+
+impl TabIcons {
+    fn paint(&mut self, ui: &egui::Ui, tab: &TabInfo, rect: Rect, tint: Color32) -> bool {
+        if !ui.is_rect_visible(rect) {
+            return false;
+        }
+        let frame = ui.ctx().cumulative_frame_nr();
+        let url = &tab.page.url;
+        let load = || {
+            let image = match self.live.get(&tab.id) {
+                Some(image) => image.clone(),
+                None if !tab.private => self.disk.as_ref()
+                    .and_then(|disk| disk.load(url))
+                    .and_then(|png| super::engine::decode_favicon(&png))
+                    .map(Arc::new),
+                None => None,
+            };
+            let texture = image.map(|image| {
+                ui.ctx().load_texture(format!("favicon-{}", tab.id), egui::ImageData::Color(image), TextureOptions::LINEAR)
+            });
+            TabIcon { url: url.clone(), frame, texture }
+        };
+        let icon = self.textures.entry(tab.id).or_insert_with(&load);
+        if icon.url != *url {
+            *icon = load();
+        }
+        icon.frame = frame;
+        let Some(texture) = &icon.texture else { return false };
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        ui.painter().image(texture.id(), rect, uv, tint);
+        true
+    }
 }
 
 /// Параметры анимации сайдбара; с `--pilot-dev` крутятся на лету.
@@ -827,13 +904,14 @@ impl Slide {
 }
 
 impl Sidebar {
-    pub fn with_dev(dev: bool) -> Self {
+    pub fn with_dev(dev: bool, favicons: Favicons) -> Self {
         let mut tuning = Tuning::default();
         // `PILOT_SLOW_MOTION=<раз>`: переходы медленнее — для проверки по снимкам.
         if let Some(slow) = std::env::var("PILOT_SLOW_MOTION").ok().and_then(|value| value.parse::<f32>().ok()) {
             tuning.slow_motion = slow.clamp(0.1, 20.0);
         }
-        Self { dev, tuning, width: SIDEBAR_WIDTH, ..Default::default() }
+        let icons = TabIcons { disk: Some(favicons), ..Default::default() };
+        Self { dev, tuning, icons, width: SIDEBAR_WIDTH, ..Default::default() }
     }
 
     pub fn width(&self) -> f32 {
@@ -1066,16 +1144,9 @@ impl Sidebar {
             || self.find.as_ref().is_some_and(|bar| bar.focused)
     }
 
-    pub fn set_icon(&mut self, ctx: &egui::Context, tab: TabId, image: Option<ColorImage>) {
-        match image {
-            Some(image) => {
-                let texture = ctx.load_texture(format!("favicon-{tab}"), image, TextureOptions::LINEAR);
-                self.icons.insert(tab, texture);
-            }
-            None => {
-                self.icons.remove(&tab);
-            }
-        }
+    pub fn set_icon(&mut self, tab: TabId, image: Option<Arc<ColorImage>>) {
+        self.icons.live.insert(tab, image);
+        self.icons.textures.remove(&tab);
     }
 
     /// Рисует сайдбар и возвращает область страницы в точках egui.
@@ -1122,8 +1193,10 @@ impl Sidebar {
         if recorded.is_some() {
             self.recorded = recorded;
         }
-        // Значки скрытых вкладок (обычных в инкогнито) хранятся: после выхода они на месте.
-        self.icons.retain(|id, _| view.tabs.iter().any(|tab| tab.id == *id) || view.hidden.contains(id));
+        self.icons.live.retain(|id, _| view.tabs.iter().any(|tab| tab.id == *id) || view.hidden.contains(id));
+        // Видеопамять занимают только значки недавних кадров — список вкладок общий для всех окон.
+        let previous_frame = ui.ctx().cumulative_frame_nr().saturating_sub(1);
+        self.icons.textures.retain(|_, icon| icon.frame >= previous_frame);
         if !self.spaces.is_empty() && self.space != view.space {
             let index = |id: SpaceId| view.spaces.iter().position(|space| space.id == id);
             let from_left = matches!((index(self.space), index(view.space)), (Some(old), Some(new)) if new < old);
@@ -1762,17 +1835,13 @@ impl Sidebar {
                     let strong = ui.visuals().strong_text_color();
                     match item.glyph {
                         Glyph::Icon(icon) => paint_icon(ui, glyph, icon, strong),
-                        Glyph::Tab(id) => match icons.get(&id) {
-                            Some(texture) => {
-                                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                                let at = Rect::from_center_size(glyph, Vec2::splat(ICON_SIZE));
-                                ui.painter().image(texture.id(), at, uv, Color32::WHITE);
-                            }
-                            None => {
+                        Glyph::Tab(id) => {
+                            let at = Rect::from_center_size(glyph, Vec2::splat(ICON_SIZE));
+                            if !view.tabs.iter().find(|tab| tab.id == id).is_some_and(|tab| icons.paint(ui, tab, at, Color32::WHITE)) {
                                 let at = Rect::from_center_size(glyph, Vec2::splat(12.0));
                                 ui.painter().rect_stroke(at, 3.0, Stroke::new(1.3, weak), egui::StrokeKind::Middle);
                             }
-                        },
+                        }
                     }
                     let detail = ui.painter().layout_no_wrap(item.detail.clone(), FontId::proportional(12.5), weak);
                     let detail_x = rect.right() - 12.0 - detail.size().x;
@@ -2299,8 +2368,7 @@ impl Sidebar {
         }
     }
 
-    /// Настройки по центру окна: разделы слева, содержимое справа. Каждая настройка меняет
-    /// что-то сразу (кроме масштаба по умолчанию).
+    /// Настройки по центру окна: разделы слева, содержимое справа.
     fn settings_panel(&mut self, ui: &mut egui::Ui, settings: &Settings, commands: &mut Vec<Command>) {
         let escape = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
         let now = ui.input(|input| input.time);
@@ -2662,7 +2730,7 @@ impl Sidebar {
         let (pinned, divider, rows) = ui
             .scope_builder(UiBuilder::new().max_rect(area).layout(*ui.layout()), |ui| {
                 ui.multiply_opacity(alpha);
-                if view.spaces.len() > 1 && !self.is_private() {
+                if (view.spaces.len() > 1 || self.renaming.is_some()) && !self.is_private() {
                     if let Some(space) = view.current_space().cloned() {
                         self.space_header(ui, &space, commands);
                         ui.add_space(2.0);
@@ -2760,10 +2828,7 @@ impl Sidebar {
         let tint = if tab.sleeping { Color32::WHITE.gamma_multiply(0.55) } else { Color32::WHITE };
         if tab.page.loading {
             loading_mark(ui, icon_rect);
-        } else if let Some(texture) = self.icons.get(&tab.id) {
-            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-            ui.painter().image(texture.id(), icon_rect, uv, tint);
-        } else {
+        } else if !self.icons.paint(ui, tab, icon_rect, tint) {
             let (site, _) = address_parts(&tab.page);
             let letter: String = site.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
             let color = ui.visuals().text_color().gamma_multiply(if tab.sleeping { 0.55 } else { 1.0 });
@@ -2860,10 +2925,7 @@ impl Sidebar {
             let icon_rect = Rect::from_center_size(pos2(part.left() + 8.0 + ICON_SIZE / 2.0, part.center().y), Vec2::splat(ICON_SIZE));
             if tab.page.loading {
                 loading_mark(ui, icon_rect);
-            } else if let Some(texture) = self.icons.get(&tab.id) {
-                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                ui.painter().image(texture.id(), icon_rect, uv, Color32::WHITE);
-            } else {
+            } else if !self.icons.paint(ui, tab, icon_rect, Color32::WHITE) {
                 ui.painter().circle_stroke(icon_rect.center(), ICON_SIZE / 2.0 - 1.5, Stroke::new(1.2, DISABLED));
             }
             // Узкой части хватает значка.
@@ -2927,10 +2989,7 @@ impl Sidebar {
         );
         if tab.page.loading {
             loading_mark(ui, icon_rect);
-        } else if let Some(texture) = self.icons.get(&tab.id) {
-            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-            ui.painter().image(texture.id(), icon_rect, uv, Color32::WHITE);
-        } else {
+        } else if !self.icons.paint(ui, tab, icon_rect, Color32::WHITE) {
             ui.painter()
                 .circle_stroke(icon_rect.center(), ICON_SIZE / 2.0 - 1.5, Stroke::new(1.2, DISABLED));
         }
@@ -3036,7 +3095,8 @@ impl Sidebar {
         if self.is_private() {
             return;
         }
-        let spaces = if self.spaces.len() > 1 { self.spaces.clone() } else { Vec::new() };
+        let spaces = self.spaces.clone();
+        let single_space = spaces.len() == 1;
         let plus = TAB_HEIGHT - 8.0;
         let step = SPACE_DOT_WIDTH.min((width - plus) / spaces.len().max(1) as f32);
         let total = step * spaces.len() as f32 + plus;
@@ -3052,16 +3112,22 @@ impl Sidebar {
             if current {
                 ui.painter().circle_stroke(rect.center(), radius + 2.5, Stroke::new(1.0, color.gamma_multiply(0.6)));
             }
-            let key = match index {
-                0..8 => format!(" · Alt+{}", index + 1),
-                _ if index + 1 == spaces.len() => " · Alt+9".to_owned(),
-                _ => String::new(),
+            let popup = if single_space {
+                let response = response.on_hover_text(tr!("Настройки пространства", "Space settings"));
+                Popup::menu(&response)
+            } else {
+                let key = match index {
+                    0..8 => format!(" · Alt+{}", index + 1),
+                    _ if index + 1 == spaces.len() => " · Alt+9".to_owned(),
+                    _ => String::new(),
+                };
+                let response = response.on_hover_text(format!("{}{key}", space.name));
+                if response.clicked() {
+                    commands.push(Command::SelectSpace(space.id));
+                }
+                Popup::context_menu(&response)
             };
-            let response = response.on_hover_text(format!("{}{key}", space.name));
-            if response.clicked() {
-                commands.push(Command::SelectSpace(space.id));
-            }
-            Popup::context_menu(&response)
+            popup
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .width(MENU_WIDTH)
                 .show(|ui| self.space_menu(ui, space, commands));
@@ -3127,6 +3193,32 @@ impl Sidebar {
             commands.push(Command::NewWindow(Some(space.id)));
             ui.close();
         }
+        SubMenuButton::new(tr!("Время на сайтах", "Website time"))
+            .config(MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside))
+            .ui(ui, |ui| {
+                let mut minutes = space.site_time_offset_minutes;
+                let limit = super::site_clock::MAX_OFFSET_MINUTES;
+                ui.horizontal(|ui| {
+                    let label = ui.label(tr!("Сдвиг от системного времени", "Offset from system time"));
+                    ui.add(
+                        egui::DragValue::new(&mut minutes)
+                            .range(-limit..=limit)
+                            .custom_formatter(|value, _| format_clock_offset(value as i32))
+                            .custom_parser(|text| parse_clock_offset(text).map(f64::from))
+                            .update_while_editing(false),
+                    ).labelled_by(label.id);
+                    if ui.add_enabled(minutes != 0, egui::Button::new(tr!("Выключить", "Turn off"))).clicked() {
+                        minutes = 0;
+                    }
+                });
+                if minutes != space.site_time_offset_minutes {
+                    commands.push(Command::SetSpaceClock(space.id, minutes));
+                }
+                note(ui, tr!(
+                    "Введите сдвиг в формате +03:00 или -05:30. +00:00 — системное время.\nДля уже открытых вкладок перезапустите Pilot.",
+                    "Enter an offset like +03:00 or -05:30. +00:00 uses system time.\nRestart Pilot to apply to already open tabs."
+                ));
+            });
     }
 }
 
@@ -4554,6 +4646,24 @@ fn loading_mark(ui: &egui::Ui, rect: Rect) {
 mod tests {
     use super::{DropLine, History, Tuning, favorite_drop, resolve_input, suggestions};
     use crate::shared::engine::{Command, PageState, TabInfo, TabsView};
+
+    #[test]
+    fn clock_offset_uses_signed_hours_and_minutes() {
+        use super::{format_clock_offset, parse_clock_offset};
+        for (minutes, text) in [
+            (0, "+00:00"),
+            (345, "+05:45"),
+            (-30, "-00:30"),
+            (5_256_000, "+87600:00"),
+        ] {
+            assert_eq!(format_clock_offset(minutes), text);
+            assert_eq!(parse_clock_offset(text), Some(minutes));
+        }
+        assert_eq!(parse_clock_offset("−05:30"), Some(-330));
+        for invalid in ["60", "+05:60", "+05:3", "--05:30", "+87600:01"] {
+            assert_eq!(parse_clock_offset(invalid), None);
+        }
+    }
 
     #[test]
     fn favorite_drops() {

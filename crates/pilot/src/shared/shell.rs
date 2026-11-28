@@ -667,7 +667,7 @@ struct BrowserWindow {
 }
 
 impl BrowserWindow {
-    fn new(serial: u64, dev: bool) -> Self {
+    fn new(serial: u64, dev: bool, favicons: Favicons) -> Self {
         Self {
             serial,
             private_downloads: downloads::List::default(),
@@ -687,7 +687,7 @@ impl BrowserWindow {
             #[cfg(target_os = "windows")]
             extension_popup: None,
             gfx: None,
-            sidebar: Sidebar::with_dev(dev),
+            sidebar: Sidebar::with_dev(dev, favicons),
             title: String::new(),
             site_info: None,
             verified_until: None,
@@ -797,7 +797,7 @@ impl Shell {
             .and_then(|ms| ms.parse().ok())
             .map(|ms| Instant::now() + Duration::from_millis(ms));
         Self {
-            window: BrowserWindow::new(0, dev),
+            window: BrowserWindow::new(0, dev, favicons.clone()),
             windows: HashMap::new(),
             next_window: 1,
             focused: None,
@@ -1294,26 +1294,12 @@ impl Shell {
             self.window.sidebar.set_width(width);
         }
         self.engine.restore(session, |url| resolve_input(url).as_deref() == Some(url));
-        self.load_favicons();
+        self.favicons.prune(self.engine.pages().iter().map(|(_, url, _)| url.as_str()));
         match Engine::launch_url().and_then(|argument| default_browser::target(&argument)) {
             Some(url) => self.open_tab(&url, false, None),
             None if self.engine.is_empty() => self.open_tab(Engine::home_url(), false, None),
             None => self.on_tabs_changed(),
         }
-    }
-
-    /// Значки восстановленных вкладок с диска: видно, какая где, до загрузки страниц.
-    fn load_favicons(&mut self) {
-        let tabs = self.engine.view().tabs;
-        if let Some(gfx) = &self.window.gfx {
-            for tab in &tabs {
-                let image = self.favicons.load(&tab.page.url).and_then(|png| engine::decode_favicon(&png));
-                if image.is_some() {
-                    self.window.sidebar.set_icon(gfx.ctx(), tab.id, image);
-                }
-            }
-        }
-        self.favicons.prune(tabs.iter().map(|tab| tab.page.url.as_str()));
     }
 
     fn save_session(&mut self) {
@@ -2103,6 +2089,12 @@ impl Shell {
             }
             Command::SetSpaceColor(id, color) => {
                 self.engine.edit_space(id, |space| space.color = color);
+                self.on_tabs_changed();
+            }
+            Command::SetSpaceClock(id, minutes) => {
+                self.engine.edit_space(id, |space| {
+                    space.site_time_offset_minutes = super::site_clock::offset(minutes).unwrap_or(0);
+                });
                 self.on_tabs_changed();
             }
             Command::DeleteSpace(id) => {
@@ -3505,6 +3497,7 @@ impl Shell {
             }
             AppEvent::Favicon(tab, icon) => {
                 let (image, png) = icon.unzip();
+                let image = image.map(Arc::new);
                 let private = self.engine.private_owner(tab);
                 if let Some(png) = png.filter(|png| !png.is_empty() && private.is_none()) {
                     let view = self.engine.view();
@@ -3514,8 +3507,8 @@ impl Shell {
                 }
                 for window in std::iter::once(&mut self.window).chain(self.windows.values_mut()) {
                     if private.is_some_and(|owner| owner != window.serial) { continue; }
+                    window.sidebar.set_icon(tab, image.clone());
                     if let Some(gfx) = &window.gfx {
-                        window.sidebar.set_icon(gfx.ctx(), tab, image.clone());
                         gfx.window().request_redraw();
                     }
                 }
@@ -3759,12 +3752,11 @@ impl ApplicationHandler<AppEvent> for Shell {
                     self.publish_extension_window();
                     if id != current { self.use_window(current); }
                 }
-                let next = BrowserWindow::new(self.next_window, self.dev);
+                let next = BrowserWindow::new(self.next_window, self.dev, self.favicons.clone());
                 self.next_window += 1;
                 self.windows.insert(current, std::mem::replace(&mut self.window, next));
                 self.engine.open_window(self.window.serial, *space);
                 self.open_window(event_loop, gpu);
-                self.load_favicons();
                 self.focused = self.window.id();
                 self.publish_extension_window();
                 self.focus_address(true);

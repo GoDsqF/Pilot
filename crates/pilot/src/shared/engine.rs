@@ -34,6 +34,7 @@ pub struct Space {
     pub name: String,
     /// Номер цвета (`ui::SPACE_COLORS`), 0 — без цвета.
     pub color: u8,
+    pub site_time_offset_minutes: i32,
 }
 
 /// Имя первого пространства и пространства по умолчанию.
@@ -166,6 +167,7 @@ pub enum Command {
     NewSpace,
     RenameSpace(SpaceId, String),
     SetSpaceColor(SpaceId, u8),
+    SetSpaceClock(SpaceId, i32),
     DeleteSpace(SpaceId),
     MoveToSpace(TabId, SpaceId),
     /// Разделение (вкладки рядом в окне): вкладку — рядом с активной; адрес — новой вкладкой рядом;
@@ -629,7 +631,7 @@ impl Default for Tabs {
             closed_private: Vec::new(),
             exiting: false,
             clock: 0,
-            spaces: vec![Space { id: 0, name: FIRST_SPACE.get().to_owned(), color: 0 }],
+            spaces: vec![Space { id: 0, name: FIRST_SPACE.get().to_owned(), color: 0, site_time_offset_minutes: 0 }],
             space: 0,
             space_active: std::collections::HashMap::new(),
             next_space: 1,
@@ -731,6 +733,13 @@ impl Tabs {
 
     fn space_index(&self, id: SpaceId) -> Option<usize> {
         self.spaces.iter().position(|space| space.id == id)
+    }
+
+    fn site_time_offset(&self, space: SpaceId, private: bool) -> i32 {
+        if private {
+            return 0;
+        }
+        self.spaces.iter().find(|item| item.id == space).map_or(0, |item| item.site_time_offset_minutes)
     }
 
     /// Обычные: их помнит сессия, на них вернёт выход из инкогнито.
@@ -1038,7 +1047,12 @@ impl Tabs {
                         next += 1;
                         id
                     });
-                    Space { id, name: saved.name.clone(), color: saved.color }
+                    Space {
+                        id,
+                        name: saved.name.clone(),
+                        color: saved.color,
+                        site_time_offset_minutes: super::site_clock::offset(saved.site_time_offset_minutes).unwrap_or(0),
+                    }
                 })
                 .collect();
             self.next_space = next;
@@ -1436,8 +1450,9 @@ impl Engine {
         let active = position(tabs.normal_active());
         let mut session = Session::new(saved, active);
         session.space = space_index(tabs.space);
-        // Одно пространство без имени и цвета — как сессия до пространств.
-        let default = tabs.next_space == 1 && tabs.spaces.len() == 1 && FIRST_SPACE.is(&tabs.spaces[0].name) && tabs.spaces[0].color == 0;
+        // Одно пространство с настройками по умолчанию — как сессия до пространств.
+        let default = tabs.next_space == 1 && tabs.spaces.len() == 1 && FIRST_SPACE.is(&tabs.spaces[0].name)
+            && tabs.spaces[0].color == 0 && tabs.spaces[0].site_time_offset_minutes == 0;
         if !default {
             session.next_space = Some(tabs.next_space);
             session.spaces = tabs
@@ -1447,6 +1462,7 @@ impl Engine {
                     id: Some(space.id),
                     name: space.name.clone(),
                     color: space.color,
+                    site_time_offset_minutes: space.site_time_offset_minutes,
                     active: if space.id == tabs.space { active } else { position(tabs.space_active.get(&space.id).copied()) },
                 })
                 .collect();
@@ -1496,26 +1512,28 @@ impl Engine {
         let Some(osr) = self.osr() else {
             return;
         };
-        let (url, private, space) = {
+        let (url, private, space, minutes) = {
             let mut tabs = self.tabs();
             let Some(tab) = tabs.get_mut(id).filter(|tab| tab.sleeping()) else {
                 return;
             };
             tab.creating = true;
             tab.page.loading = true;
-            (tab.page.url.clone(), tab.private, tab.space)
+            let (url, private, space) = (tab.page.url.clone(), tab.private, tab.space);
+            (url, private, space, tabs.site_time_offset(space, private))
         };
 
         let (window_info, settings) = page_setup(osr, parent);
         let mut client = PilotClient::new(self.clone(), id, private, space);
         let context = if private { self.private_context(id) } else { self.space_context(space) };
         let created = if let Some(mut context) = context {
+            let mut extra_info = super::site_clock::browser_info(minutes);
             browser_host_create_browser(
                 Some(&window_info),
                 Some(&mut client),
                 Some(&CefString::from(url.as_str())),
                 Some(&settings),
-                None,
+                extra_info.as_mut(),
                 Some(&mut context),
             )
         } else {
@@ -1829,7 +1847,7 @@ impl Engine {
         }
         let id = tabs.next_space;
         tabs.next_space += 1;
-        tabs.spaces.push(Space { id, name, color });
+        tabs.spaces.push(Space { id, name, color, site_time_offset_minutes: 0 });
         tabs.select_space(id);
         drop(tabs);
         self.notify(AppEvent::TabsChanged);
@@ -2410,9 +2428,12 @@ pub fn decode_favicon(png: &[u8]) -> Option<egui::ColorImage> {
     favicon_pixels(&image)
 }
 
-/// Возможности Chromium, выключенные в Pilot: каждая найдена замером, см. docs/SECURITY.md
-/// «Фоновые обращения и слежка».
+/// Возможности Chromium, выключенные в Pilot для совместимости и приватности.
+/// О фоновых обращениях и слежке — в docs/SECURITY.md.
 pub const OFF_FEATURES: &[&str] = &[
+    // В CEF OSR встроенный платёжный диалог не открывается. Без PaymentRequest
+    // Google Pay использует веб-попап: https://github.com/chromiumembedded/cef/issues/4165
+    "WebPayments",
     // «Режим ИИ» поиска Google: при запуске спрашивает www.google.com, положен ли он (страна, язык).
     "AimEnabled",
     // Сверка часов с clients2.google.com.
@@ -3048,7 +3069,7 @@ wrap_life_span_handler! {
             window_info: Option<&mut WindowInfo>,
             client: Option<&mut Option<Client>>,
             settings: Option<&mut BrowserSettings>,
-            _extra_info: Option<&mut Option<DictionaryValue>>,
+            extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut c_int>,
         ) -> c_int {
             let url = target_url.map(CefString::to_string).unwrap_or_default();
@@ -3063,7 +3084,12 @@ wrap_life_span_handler! {
                 if let Some((id, info, page)) = self.engine.adopt_popup(self.tab, &url, background, parent) {
                     *window_info = info;
                     *settings = page;
-                    *client = Some(PilotClient::new(self.engine.clone(), id, self.engine.is_private_tab(id), self.space));
+                    let private = self.engine.is_private_tab(id);
+                    *client = Some(PilotClient::new(self.engine.clone(), id, private, self.space));
+                    if let Some(extra_info) = extra_info {
+                        let minutes = self.engine.tabs().site_time_offset(self.space, private);
+                        *extra_info = super::site_clock::browser_info(minutes);
+                    }
                     return 0;
                 }
             }
@@ -3382,7 +3408,7 @@ mod tests {
     #[test]
     fn spaces_keep_their_tabs_and_share_favorites() {
         let mut tabs = Tabs::default();
-        tabs.spaces.push(Space { id: 1, name: "Дом".into(), color: 2 });
+        tabs.spaces.push(Space { id: 1, name: "Дом".into(), color: 2, site_time_offset_minutes: 0 });
         let favorite = Pin { url: "https://mail.test/".into(), title: "Mail".into(), favorite: true, row: false };
         tabs.list.push(Tab::new(0, "https://mail.test/", "", Some(favorite), 0));
         for (id, space) in [(1, 0), (2, 1), (3, 0), (4, 1)] {
@@ -3405,8 +3431,8 @@ mod tests {
         // Сессия: пространства, их активные вкладки, вкладки по пространствам.
         let session = Session {
             spaces: vec![
-                SavedSpace { id: None, name: "Работа".into(), color: 0, active: Some(1) },
-                SavedSpace { id: None, name: "Дом".into(), color: 2, active: Some(2) },
+                SavedSpace { id: None, name: "Работа".into(), color: 0, site_time_offset_minutes: 0, active: Some(1) },
+                SavedSpace { id: None, name: "Дом".into(), color: 2, site_time_offset_minutes: 0, active: Some(2) },
             ],
             space: 1,
             ..Session::new(
@@ -3434,8 +3460,8 @@ mod tests {
     fn restored_spaces_keep_profile_ids_after_deletion() {
         let session = Session {
             spaces: vec![
-                SavedSpace { id: Some(4), name: "Work".into(), color: 1, active: Some(0) },
-                SavedSpace { id: Some(7), name: "Home".into(), color: 2, active: Some(1) },
+                SavedSpace { id: Some(4), name: "Work".into(), color: 1, site_time_offset_minutes: 90, active: Some(0) },
+                SavedSpace { id: Some(7), name: "Home".into(), color: 2, site_time_offset_minutes: 0, active: Some(1) },
             ],
             next_space: Some(12),
             space: 1,
@@ -3450,6 +3476,9 @@ mod tests {
         assert_eq!(tabs.space, 7);
         assert_eq!(tabs.list[0].space, 4);
         assert_eq!(tabs.list[1].space, 7);
+        assert_eq!(tabs.site_time_offset(tabs.list[0].space, false), 90);
+        assert_eq!(tabs.site_time_offset(tabs.list[1].space, false), 0);
+        assert_eq!(tabs.site_time_offset(tabs.list[0].space, true), 0);
         tabs.select_space(4);
         assert_eq!(tabs.active, Some(tabs.list[0].id));
     }
@@ -3521,7 +3550,7 @@ mod tests {
     #[test]
     fn windows_share_tabs_without_stealing_the_active_split() {
         let mut tabs = Tabs::default();
-        tabs.spaces.push(Space { id: 1, name: "Work".into(), color: 1 });
+        tabs.spaces.push(Space { id: 1, name: "Work".into(), color: 1, site_time_offset_minutes: 0 });
         for id in 1..=3 {
             let mut tab = Tab::new(id, "https://a.test/", "", None, 0);
             tab.space = 1;
@@ -3668,7 +3697,7 @@ mod tests {
 
         // Вкладки другого пространства порядку разделов не мешают: [P0, P1 (другое), P2].
         let mut tabs = tabs_of(&[P, P, P]);
-        tabs.spaces.push(Space { id: 1, name: "Дом".into(), color: 0 });
+        tabs.spaces.push(Space { id: 1, name: "Дом".into(), color: 0, site_time_offset_minutes: 0 });
         tabs.list[1].space = 1;
         tabs.move_group(0, N, 0);
         tabs.move_group(2, N, 0);
@@ -3771,7 +3800,7 @@ mod tests {
         assert_eq!(order(&tabs), [0, 1, 2, 3, 9, 4]);
 
         // В другое пространство — вместе.
-        tabs.spaces.push(Space { id: 1, name: "Дом".into(), color: 0 });
+        tabs.spaces.push(Space { id: 1, name: "Дом".into(), color: 0, site_time_offset_minutes: 0 });
         tabs.move_to_space(3, 1);
         assert_eq!(tabs.active, Some(9), "the next row of this space");
         assert!(tabs.list.iter().filter(|tab| tab.space == 1).map(|tab| tab.id).eq([2, 3]));

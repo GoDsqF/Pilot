@@ -34,6 +34,7 @@ pub mod settings;
 pub mod shell;
 pub mod shield;
 pub mod site;
+pub mod site_clock;
 pub mod tidy;
 pub mod ui;
 pub mod update;
@@ -66,7 +67,8 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
     let switch = CefString::from("type");
     let is_browser_process = cmd_line.has_switch(Some(&switch)) != 1;
 
-    let ret = execute_process(Some(main_args), None, sandbox_info);
+    let mut renderer_app = site_clock::renderer_app(cmd_line);
+    let ret = execute_process(Some(main_args), renderer_app.as_mut(), sandbox_info);
     if !is_browser_process {
         assert!(ret >= 0, "cannot execute non-browser process");
         return;
@@ -160,6 +162,7 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
 
     let path = |path: &std::path::Path| CefString::from(path.to_string_lossy().as_ref());
 
+    let settings_store = session::Store::<settings::Settings>::new(profile.join("settings.json"));
     let mut app = engine::PilotApp::new(engine.clone(), switches);
     let settings = Settings {
         no_sandbox: !cfg!(feature = "sandbox") as _,
@@ -199,13 +202,12 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
         update::start(&profile, proxy.clone());
         let store = session::Store::new(profile.join("session.json"));
         let archive = session::Store::new(profile.join("archive.json"));
-        let settings = session::Store::new(profile.join("settings.json"));
         let downloads = session::Store::new(profile.join("downloads.json"));
         let favicons = favicons::Favicons::new(profile.join("Favicons"));
         let history = history::History::load(profile.join("history.json"));
         let passwords = passwords::Vault::load(profile.join("passwords.dat"));
         memstat::mark("stores loaded");
-        let mut shell = shell::Shell::new(engine.clone(), proxy, store, archive, settings, downloads, favicons, history, passwords, gpu, dev, keyboard);
+        let mut shell = shell::Shell::new(engine.clone(), proxy, store, archive, settings_store, downloads, favicons, history, passwords, gpu, dev, keyboard);
         event_loop.run_app(&mut shell).expect("event loop failed");
     }
 

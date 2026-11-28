@@ -60,9 +60,16 @@ pub struct SavedSpace {
     /// Номер цвета (`ui::SPACE_COLORS`), 0 — без цвета.
     #[serde(default)]
     pub color: u8,
+    /// Website clock offset in minutes; zero uses the system clock.
+    #[serde(default, skip_serializing_if = "is_zero_clock_offset")]
+    pub site_time_offset_minutes: i32,
     /// Активная вкладка пространства — номер в `Session::tabs`.
     #[serde(default)]
     pub active: Option<usize>,
+}
+
+fn is_zero_clock_offset(value: &i32) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -131,13 +138,25 @@ impl<T: Serialize + DeserializeOwned + Default> Store<T> {
         self.path.exists()
     }
 
+    /// Чтение до запуска Chromium: второй экземпляр не меняет файлы профиля.
+    pub fn read(&self) -> T {
+        fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|text| Self::decode(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn decode(text: &str) -> serde_json::Result<T> {
+        // BOM оставляют Блокнот и PowerShell 5: файл правили руками, он не битый.
+        serde_json::from_str(text.trim_start_matches('\u{feff}'))
+    }
+
     /// Битый файл не теряем молча: откладываем в `.bad` и начинаем с пустого.
     pub fn load(&mut self) -> T {
         let Ok(text) = fs::read_to_string(&self.path) else {
             return T::default();
         };
-        // BOM оставляют Блокнот и PowerShell 5: файл правили руками, он не битый.
-        match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+        match Self::decode(&text) {
             Ok(value) => {
                 self.saved = text;
                 value
@@ -195,8 +214,8 @@ mod tests {
         );
         let session = Session {
             spaces: vec![
-                SavedSpace { id: Some(0), name: "Работа".into(), color: 0, active: Some(0) },
-                SavedSpace { id: Some(4), name: "Дом".into(), color: 3, active: Some(1) },
+                SavedSpace { id: Some(0), name: "Работа".into(), color: 0, site_time_offset_minutes: 0, active: Some(0) },
+                SavedSpace { id: Some(4), name: "Дом".into(), color: 3, site_time_offset_minutes: -90, active: Some(1) },
             ],
             space: 1,
             next_space: Some(5),

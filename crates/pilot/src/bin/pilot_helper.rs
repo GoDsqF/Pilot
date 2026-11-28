@@ -1,5 +1,8 @@
 use cef::{args::Args, *};
 
+#[path = "../shared/site_clock.rs"]
+mod site_clock;
+
 fn main() {
     let args = Args::new();
 
@@ -20,9 +23,10 @@ fn main() {
     // Initialize the CEF API version.
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
 
+    let mut app = args.as_cmd_line().and_then(|line| site_clock::renderer_app(&line));
     execute_process(
         Some(args.as_main_args()),
-        None::<&mut App>,
+        app.as_mut(),
         std::ptr::null_mut(),
     );
 }

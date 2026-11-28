@@ -49,6 +49,12 @@ The interface is in English and Russian (Settings → Language).
   background requests to Google are turned off.
 - Privacy Sandbox ad APIs (Topics, Protected Audience, Attribution Reporting) are not available
   to pages. WebRTC does not reveal the computer's IP addresses to sites.
+- Space menu → Website time sets a clock offset for page scripts in that space. With one space,
+  click its dot at the bottom of the sidebar to open the menu. The default is off.
+  Enter the difference from your system time as `+HH:MM` or `-HH:MM`, for example `-05:30`.
+  The change applies to newly opened tabs; restart Pilot to apply it to already open tabs. The
+  system clock, time zone, and web worker clocks are unaffected. Sites can still obtain the
+  actual time from their servers.
 - Incognito mode (Ctrl+Shift+N): its data lives only in memory, nothing is written to disk.
 - Site permissions (camera, microphone, location, notifications): Pilot asks "Allow always",
   "Only this time" or "Block", and you can change the answer later in settings.

@@ -1,7 +1,7 @@
-# Подпись выпусков Pilot для автообновления (`crates/pilot/src/shared/update.rs`).
+# Signs Pilot releases for automatic updates (`crates/pilot/src/shared/update.rs`).
 [package]
 name = "pilot-sign"
-description = "Ключ и подпись выпусков Pilot (update.json)."
+description = "Generate keys and sign Pilot releases (update.json)."
 version.workspace = true
 edition = "2024"
 license.workspace = true

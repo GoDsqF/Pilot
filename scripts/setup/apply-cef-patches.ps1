@@ -20,6 +20,8 @@ if (!$ExperimentalExtensions) {
 # The CEF checkout is nested inside Chromium.
 Apply-Patch "$Source\cef" "$PSScriptRoot\cef\extension-browser.patch"
 Apply-Patch $Source $tabsPatch
+# Windowless WebContents have no Aura parent for Chromium's install prompt.
+Apply-Patch $Source "$PSScriptRoot\patches\extension-install-prompt.patch"
 
 $bridge = Join-Path $PSScriptRoot "cef\pilot_extensions.inc"
 $target = Join-Path $Source "cef\libcef\browser\chrome\extensions\pilot_extensions.inc"

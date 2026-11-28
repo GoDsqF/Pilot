@@ -100,6 +100,7 @@ The profile is `%LOCALAPPDATA%\Pilot`: Chromium's data in `cef\`, Pilot's files 
   where it is used: `tr!("Закрыть", "Close")`, or `trf!("Вкладок: {n}", "Tabs: {n}")` for
   formatted text (`i18n.rs`). Constant tables use `i18n::Text`. If Russian isn't your language,
   write the English text and leave a note in the merge request: someone will add the Russian.
+- **Documentation in English.** Write and maintain project documentation and release notes in English.
 - **Style.** Follow the surrounding code. Existing code comments and commit messages are in
   Russian; English is fine for new ones. Comments are short and explain why, not what.
 - **Cross-platform.** Platform code lives in `*_win.rs` and behind `cfg(target_os)`. Don't tie
@@ -154,7 +155,7 @@ Environment variables that help during development (full list: `git grep PILOT_`
 1. Update the workspace version and `Cargo.lock`. Commit and merge the release changes into
    GitLab's `main`, including for beta releases. The tag may point to a commit on the release
    branch, as long as that exact commit is included in `main` (use a regular merge or fast-forward).
-2. Push an annotated, protected `v<version>` tag. The tag message is the release notes.
+2. Push an annotated, protected `v<version>` tag with the English release notes as its message.
    If the tag was pushed before the merge, retry `windows-release` after merging.
 3. GitLab CI builds the Windows bundle and installer, signs `update.json`, and publishes
    both files in `pilot-windows/<version>`. It creates the release last so installed Pilots
@@ -172,6 +173,6 @@ signing key as a masked, protected GitLab File variable `PILOT_UPDATE_SIGNING_KE
 `windows-release`. The signer rejects keys that do not match the updater's public key.
 
 To test packaging without publishing, run a branch pipeline with `PILOT_BUILD_INSTALLER=1`
-and the two CEF variables. For a local fallback, build with `scripts\build-installer.cmd final`
-and use `scripts/release.sh <notes.md>` (from WSL) with the local signing key and
-`GITLAB_TOKEN_FILE`.
+and the two CEF variables. For a local fallback, build with `scripts\build-installer.cmd final`,
+then run `scripts/release.sh <notes.md>` from WSL with English release notes, the local signing
+key, and `GITLAB_TOKEN_FILE`.

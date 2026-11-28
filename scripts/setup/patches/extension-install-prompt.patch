@@ -1,0 +1,11 @@
+--- a/chrome/browser/extensions/extension_install_prompt_show_params.h
++++ b/chrome/browser/extensions/extension_install_prompt_show_params.h
+@@ -71,7 +71,7 @@ class ExtensionInstallPromptShowParams {
+ 
+   // Only one of these will be non-null.
+   base::WeakPtr<content::WebContents> parent_web_contents_;
+-  gfx::NativeWindow parent_window_;
++  gfx::NativeWindow parent_window_ = gfx::NativeWindow();
+ 
+   // Used to track the parent_window_'s lifetime. We need to explicitly track it
+   // because aura::Window does not expose a WeakPtr like WebContents.
