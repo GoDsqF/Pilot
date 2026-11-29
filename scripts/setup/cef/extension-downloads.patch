@@ -1,0 +1,53 @@
+--- a/libcef/browser/download_manager_delegate_impl.cc
++++ b/libcef/browser/download_manager_delegate_impl.cc
+@@ -30,5 +30,10 @@
+ using content::DownloadManager;
+ using content::WebContents;
+ using download::DownloadItem;
+-
++
++namespace cef {
++content::WebContents* GetPilotExtensionDownloadContents(
++    content::BrowserContext* context);
++}
++
+ namespace {
+@@ -379,7 +384,8 @@
+   // This callback may arrive after DetermineDownloadTarget, so we allow
+   // association from either method.
+   CefRefPtr<CefBrowserHostBase> browser = GetOrAssociateBrowser(item);
+-  if (!browser) {
++  if (!browser &&
++      item->GetDownloadSource() != download::DownloadSource::EXTENSION_API) {
+     // If the download is rejected (e.g. ALT+click on an invalid protocol link)
+     // then an "interrupted" download will be started via DownloadManagerImpl::
+     // StartDownloadWithId (originating from CreateInterruptedDownload) with no
+@@ -403,6 +409,13 @@
+ bool CefDownloadManagerDelegateImpl::DetermineDownloadTarget(
+     DownloadItem* item,
+     download::DownloadTargetCallback* callback) {
++  // Chromium implements the extension API's filename, conflict action and
++  // saveAs options in its target determiner. A worker does not need a browser
++  // to use it. OnDownloadCreated still associates a browser for progress.
++  if (item->GetDownloadSource() == download::DownloadSource::EXTENSION_API) {
++    return false;
++  }
++
+   // This callback may arrive before OnDownloadCreated, so we allow association
+   // from either method.
+   CefRefPtr<CefBrowserHostBase> browser = GetOrAssociateBrowser(item);
+@@ -491,6 +504,14 @@
+   CefRefPtr<CefBrowserHostBase> browser;
+   content::WebContents* contents =
+       content::DownloadItemUtils::GetWebContents(item);
++  if (item->GetDownloadSource() == download::DownloadSource::EXTENSION_API) {
++    // Prefer a regular tab in this profile: the popup can close immediately
++    // after the API call, and a service worker has no WebContents of its own.
++    if (auto* tab = cef::GetPilotExtensionDownloadContents(
++            content::DownloadItemUtils::GetBrowserContext(item))) {
++      contents = tab;
++    }
++  }
+   if (contents) {
+     browser = CefBrowserHostBase::GetBrowserForContents(contents);
+     LOG_IF(WARNING, !browser) << "No CefBrowser for download item";

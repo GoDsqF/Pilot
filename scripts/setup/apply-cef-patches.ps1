@@ -11,14 +11,18 @@ function Apply-Patch([string]$Checkout, [string]$Patch) {
 
 Apply-Patch $Source "$PSScriptRoot\patches\parallel-downloads.patch"
 $tabsPatch = "$PSScriptRoot\patches\extension-tabs.patch"
+$downloadsPatch = "$PSScriptRoot\cef\extension-downloads.patch"
 if (!$ExperimentalExtensions) {
     git -C $Source apply --ignore-space-change --reverse --check -- $tabsPatch 2>$null
     if ($LASTEXITCODE -eq 0) { throw "This checkout already has the experimental extensions patch; use -ExperimentalExtensions or a clean checkout." }
+    git -C "$Source\cef" apply --ignore-space-change --reverse --check -- $downloadsPatch 2>$null
+    if ($LASTEXITCODE -eq 0) { throw "This CEF checkout already has the experimental extensions download patch; use -ExperimentalExtensions or a clean checkout." }
     return
 }
 
 # The CEF checkout is nested inside Chromium.
 Apply-Patch "$Source\cef" "$PSScriptRoot\cef\extension-browser.patch"
+Apply-Patch "$Source\cef" $downloadsPatch
 Apply-Patch $Source $tabsPatch
 # Windowless WebContents have no Aura parent for Chromium's install prompt.
 Apply-Patch $Source "$PSScriptRoot\patches\extension-install-prompt.patch"

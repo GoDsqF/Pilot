@@ -8,12 +8,12 @@ pub struct Popup {
 }
 
 impl Popup {
-    pub fn open(source: &Browser, id: &str, url: &str, name: &str) -> Option<Self> {
+    pub fn open(source: &Browser, id: &str, url: &str, name: &str, downloads: DownloadHandler) -> Option<Self> {
         if !allows_url(id, url) {
             return None;
         }
         let mut context = source.host()?.request_context()?;
-        let mut client = PopupClient::new(id.to_owned());
+        let mut client = PopupClient::new(id.to_owned(), downloads);
         let mut view_delegate = PopupView::new();
         let view = browser_view_create(
             Some(&mut client),
@@ -55,13 +55,37 @@ fn allows_url(id: &str, address: &str) -> bool {
 }
 
 wrap_client! {
-    struct PopupClient { id: String }
+    struct PopupClient { id: String, downloads: DownloadHandler }
     impl Client {
         fn request_handler(&self) -> Option<RequestHandler> {
             Some(PopupNavigation::new(self.id.clone()))
         }
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
             Some(PopupLifeSpan::new())
+        }
+        fn download_handler(&self) -> Option<DownloadHandler> {
+            Some(self.downloads.clone())
+        }
+        fn display_handler(&self) -> Option<DisplayHandler> {
+            Some(PopupDisplay::new())
+        }
+    }
+}
+
+wrap_display_handler! {
+    struct PopupDisplay;
+    impl DisplayHandler {
+        fn on_auto_resize(&self, browser: Option<&mut Browser>, size: Option<&Size>) -> i32 {
+            if let Some((window, size)) = browser_view_get_for_browser(browser)
+                .and_then(|view| view.window()).zip(size)
+            {
+                let bounds = window.bounds();
+                let client = window.client_area_bounds_in_screen();
+                let width = size.width + (bounds.width - client.width).max(0);
+                let height = size.height + (bounds.height - client.height).max(0);
+                window.center_window(Some(&Size { width, height }));
+            }
+            1
         }
     }
 }
@@ -109,6 +133,16 @@ wrap_browser_view_delegate! {
     struct PopupView {}
     impl ViewDelegate {}
     impl BrowserViewDelegate {
+        fn on_browser_created(&self, _view: Option<&mut BrowserView>, browser: Option<&mut Browser>) {
+            if let Some(host) = browser.and_then(|browser| browser.host()) {
+                // Use Chromium's extension popup content limits, in device-independent pixels.
+                host.set_auto_resize_enabled(
+                    1,
+                    Some(&Size { width: 25, height: 25 }),
+                    Some(&Size { width: 800, height: 600 }),
+                );
+            }
+        }
         fn browser_runtime_style(&self) -> RuntimeStyle { RuntimeStyle::ALLOY }
     }
 }
@@ -123,7 +157,7 @@ wrap_window_delegate! {
             window.set_to_fill_layout();
             window.add_child_view(Some(&mut View::from(&self.view)));
             window.set_title(Some(&CefString::from(self.title.as_str())));
-            window.center_window(Some(&Size { width: 420, height: 560 }));
+            window.center_window(Some(&Size { width: 320, height: 180 }));
             if !std::env::var_os("PILOT_TEST_OFFSCREEN").is_some_and(|value| value == "1") {
                 window.show();
                 self.view.request_focus();
@@ -133,6 +167,8 @@ wrap_window_delegate! {
             self.view.browser().and_then(|browser| browser.host())
                 .map_or(1, |host| host.try_close_browser())
         }
+        fn can_maximize(&self, _window: Option<&mut Window>) -> i32 { 0 }
+        fn can_resize(&self, _window: Option<&mut Window>) -> i32 { 0 }
         fn window_runtime_style(&self) -> RuntimeStyle { RuntimeStyle::ALLOY }
     }
 }

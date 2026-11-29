@@ -142,7 +142,10 @@ pub fn set_folder(path: &Path) {
 }
 
 pub fn current_folder() -> PathBuf {
-    let chosen = folder().lock().unwrap().clone();
+    resolve_folder(folder().lock().unwrap().clone())
+}
+
+pub fn resolve_folder(chosen: PathBuf) -> PathBuf {
     if chosen.as_os_str().is_empty() { super::platform::downloads_dir() } else { chosen }
 }
 

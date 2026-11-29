@@ -1984,7 +1984,8 @@ impl Shell {
                 if !self.engine.is_private() && self.engine.active() == Some(tab) {
                     if let Some((api, browser)) = platform::ExtensionActions::get().zip(self.engine.browser(tab)) {
                         if let Some((url, name)) = api.click(&browser, &id) {
-                            self.window.extension_popup = super::extension_popup::Popup::open(&browser, &id, &url, &name);
+                            self.window.extension_popup = self.engine.extension_popup_download_handler(tab)
+                                .and_then(|downloads| super::extension_popup::Popup::open(&browser, &id, &url, &name, downloads));
                         }
                     }
                 }
@@ -3589,10 +3590,9 @@ impl Shell {
             AppEvent::CookiesCollected(site, entries) => self.save_cookies(site, entries),
             AppEvent::CookiesSaved(note) => self.window.sidebar.toast(&note),
             AppEvent::DownloadFolder(path) => {
-                self.settings.download_folder = path.to_string_lossy().into_owned();
-                downloads::set_folder(&path);
-                self.save_at.get_or_insert_with(|| Instant::now() + SESSION_SAVE_DELAY);
-                self.request_redraw();
+                let mut settings = self.settings.clone();
+                settings.download_folder = path.to_string_lossy().into_owned();
+                self.update_settings(settings);
             }
             AppEvent::Permission(ask) if !self.engine.contains(ask.tab) => self.engine.answer(ask.id, None),
             AppEvent::Permission(ask) => {

@@ -2006,22 +2006,31 @@ impl Engine {
             do_not_track: settings.do_not_track,
             zoom: settings.zoom,
             hide_ip: settings.hide_ip,
+            #[cfg(target_os = "windows")]
+            download_folder: super::platform::ExtensionActions::get()
+                .map(|_| PathBuf::from(&settings.download_folder)),
         };
-        let old = std::mem::replace(&mut *self.profile_prefs.lock().unwrap(), prefs);
+        let old = std::mem::replace(&mut *self.profile_prefs.lock().unwrap(), prefs.clone());
         self.hide_ip.store(prefs.hide_ip, Ordering::Relaxed);
         if self.global_prefs_ready.load(Ordering::Relaxed) {
             if let Some(context) = request_context_get_global_context() {
-                prefs.apply(&context, Some(old));
+                prefs.apply(&context, Some(&old));
             }
         }
         for context in self.space_contexts.lock().unwrap().values() {
-            prefs.apply(context, Some(old));
+            prefs.apply(context, Some(&old));
         }
         if old.hide_ip != prefs.hide_ip {
             for context in self.private_context.lock().unwrap().values() {
                 set_ip_policy(context, prefs.hide_ip);
             }
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn extension_popup_download_handler(self: &Arc<Self>, tab: TabId) -> Option<DownloadHandler> {
+        let space = self.tabs().get_mut(tab).filter(|tab| !tab.private)?.space;
+        Some(PilotDownloadHandler::new(self.clone(), tab, false, space, false))
     }
 
     /// Окно — в инкогнито. Первую приватную вкладку откроет человек (панель новой вкладки).
@@ -2215,7 +2224,7 @@ impl Engine {
         if !self.global_prefs_ready.load(Ordering::Relaxed) && !self.is_private_tab(id) {
             if let Some(context) = browser.host().and_then(|host| host.request_context()) {
                 if context.is_global() != 0 {
-                    let prefs = *self.profile_prefs.lock().unwrap();
+                    let prefs = self.profile_prefs.lock().unwrap().clone();
                     prefs.apply(&context, None);
                     set_safe_browsing_off(&context);
                     self.global_prefs_ready.store(true, Ordering::Relaxed);
@@ -2553,7 +2562,7 @@ wrap_client! {
         }
 
         fn download_handler(&self) -> Option<DownloadHandler> {
-            Some(PilotDownloadHandler::new(self.engine.clone(), self.tab, self.private, self.space))
+            Some(PilotDownloadHandler::new(self.engine.clone(), self.tab, self.private, self.space, true))
         }
 
         fn audio_handler(&self) -> Option<AudioHandler> {
@@ -2581,16 +2590,18 @@ pub struct PrivatePrefs {
     pub do_not_track: bool,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct ProfilePrefs {
     cookies: bool,
     do_not_track: bool,
     zoom: u32,
     hide_ip: bool,
+    #[cfg(target_os = "windows")]
+    download_folder: Option<PathBuf>,
 }
 
 impl ProfilePrefs {
-    fn apply(&self, context: &RequestContext, old: Option<Self>) {
+    fn apply(&self, context: &RequestContext, old: Option<&Self>) {
         if old.is_none_or(|old| old.cookies != self.cookies) {
             set_pref(context, "profile.cookie_controls_mode", &|value| {
                 value.set_int(i32::from(self.cookies));
@@ -2612,6 +2623,16 @@ impl ProfilePrefs {
         if old.is_none_or(|old| old.hide_ip != self.hide_ip) {
             set_ip_policy(context, self.hide_ip);
         }
+        #[cfg(target_os = "windows")]
+        if let Some(folder) = &self.download_folder {
+            if old.is_none_or(|old| old.download_folder.as_ref() != Some(folder)) {
+                // The extension API uses Chromium's own download target determiner.
+                let folder = downloads::resolve_folder(folder.clone());
+                set_pref(context, "download.default_directory", &|value| {
+                    value.set_string(Some(&CefString::from(folder.to_string_lossy().as_ref())));
+                });
+            }
+        }
     }
 }
 
@@ -2623,7 +2644,7 @@ wrap_request_context_handler! {
     impl RequestContextHandler {
         fn on_request_context_initialized(&self, context: Option<&mut RequestContext>) {
             if let Some(context) = context {
-                let prefs = *self.prefs.lock().unwrap();
+                let prefs = self.prefs.lock().unwrap().clone();
                 prefs.apply(context, None);
                 set_safe_browsing_off(context);
             }
@@ -2740,6 +2761,7 @@ wrap_download_handler! {
         tab: TabId,
         private: bool,
         space: SpaceId,
+        close_blank_tab: bool,
     }
 
     impl DownloadHandler {
@@ -2763,7 +2785,7 @@ wrap_download_handler! {
             callback.cont(Some(&CefString::from(path.to_string_lossy().as_ref())), 0);
             // Вкладка открыта только ради файла (ссылка в новой вкладке, адрес файла): пустую
             // закроем, как Chrome, — но когда файл загрузится: с вкладкой CEF отменяет и загрузку.
-            if let Some(item) = item.filter(|_| self.engine.blank(self.tab, self.space)) {
+            if let Some(item) = item.filter(|_| self.close_blank_tab && self.engine.blank(self.tab, self.space)) {
                 let id = if self.private { item.id() } else { self.engine.download_id(self.space, item.id()) };
                 download_tabs().lock().unwrap().insert((self.engine.private_owner(self.tab), id), self.tab);
             }

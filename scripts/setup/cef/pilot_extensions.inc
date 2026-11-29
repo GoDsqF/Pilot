@@ -224,3 +224,30 @@ base::ListValue WindowList(ExtensionFunction* function, int id, bool populate,
 }
 
 }  // namespace extensions::pilot
+
+namespace cef {
+
+// Used only for download progress callbacks. Keep the request's original
+// initiator and storage partition, including for extension service workers.
+content::WebContents* GetPilotExtensionDownloadContents(
+    content::BrowserContext* context) {
+  content::WebContents* fallback = nullptr;
+  for (const auto& [key, window] : extensions::pilot::Windows()) {
+    if (window.private_mode) {
+      continue;
+    }
+    for (const auto& [browser_id, tab] : window.tabs) {
+      auto* contents = tab.contents.get();
+      if (!contents || contents->GetBrowserContext() != context) {
+        continue;
+      }
+      if (window.focused && tab.active) {
+        return contents;
+      }
+      fallback = contents;
+    }
+  }
+  return fallback;
+}
+
+}  // namespace cef

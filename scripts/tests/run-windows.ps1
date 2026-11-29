@@ -88,14 +88,18 @@ function Extension-Snapshot {
         Where-Object { $_.type -eq "service_worker" -and $_.url -like "chrome-extension://*/probe.js" } |
         Select-Object -First 1
     if (!$target) { throw "The extension probe did not load" }
+    Extension-Evaluate $target '(async () => ({ active: await chrome.tabs.query({active: true, currentWindow: true}), tabs: await chrome.tabs.query({}), windows: await chrome.windows.getAll({populate: true}) }))()'
+}
+
+function Extension-Evaluate($Target, [string]$Expression, [switch]$UserGesture) {
     $ws = New-Object Net.WebSockets.ClientWebSocket
     $timeout = [Threading.CancellationTokenSource]::new(5000)
     try {
         $null = $ws.ConnectAsync([Uri]$target.webSocketDebuggerUrl, $timeout.Token).GetAwaiter().GetResult()
         $request = @{
             id = 1; method = "Runtime.evaluate"; params = @{
-                expression = '(async () => ({ active: await chrome.tabs.query({active: true, currentWindow: true}), tabs: await chrome.tabs.query({}), windows: await chrome.windows.getAll({populate: true}) }))()'
-                awaitPromise = $true; returnByValue = $true
+                expression = $Expression
+                awaitPromise = $true; returnByValue = $true; userGesture = [bool]$UserGesture
             }
         } | ConvertTo-Json -Depth 4 -Compress
         $bytes = [Text.Encoding]::UTF8.GetBytes($request)
@@ -112,7 +116,7 @@ function Extension-Snapshot {
                 $reply = [Text.Encoding]::UTF8.GetString($text.ToArray()) | ConvertFrom-Json
             } finally { $text.Dispose() }
         } until ($reply.id -eq 1)
-        if (!$reply.result.result.value -or $reply.result.exceptionDetails) { throw "Query failed: $($reply | ConvertTo-Json -Depth 8)" }
+        if ($reply.error -or $reply.result.exceptionDetails) { throw "Query failed: $($reply | ConvertTo-Json -Depth 8)" }
         $reply.result.result.value
     } finally {
         $ws.Dispose()
@@ -137,6 +141,10 @@ try {
     $bitmap.Save("$faviconDir\$faviconKey.png", [Drawing.Imaging.ImageFormat]::Png)
 } finally { $bitmap.Dispose() }
 $settings = @{ language = "english"; shortcuts = @{new_window = @("F7"); toggle_private = @("F8"); close_tab = @("F9")} }
+if ($ExtensionActions) {
+    $settings.download_folder = "$profile\downloads"
+    New-Item -ItemType Directory $settings.download_folder | Out-Null
+}
 $history = @{ entries = @(
     @{url = "$Pages/private-test.html?set=first"; title = "Fixture $($digits[0])"},
     @{url = "$Pages/private-test.html?set=second"; title = "Fixture $($digits[1])"}
@@ -175,6 +183,25 @@ try {
         Wait-For "the action popup sees the current Pilot tab" {
             $targets = Invoke-RestMethod "http://127.0.0.1:$ExtensionPort/json" -TimeoutSec 3
             @($targets | Where-Object { $_.url -like "chrome-extension://*/popup.html" -and $_.title -eq "Pilot probe: Shared" }).Count -eq 1
+        }
+        $targets = Invoke-RestMethod "http://127.0.0.1:$ExtensionPort/json" -TimeoutSec 3
+        $popup = $targets | Where-Object { $_.title -eq "Pilot probe: Shared" } | Select-Object -First 1
+        Wait-For "the popup fits its content" {
+            Extension-Evaluate $popup 'Math.abs(innerWidth - 360) <= 1 && Math.abs(innerHeight - 140) <= 1'
+        }
+        $null = Extension-Evaluate $popup 'document.body.style.height = "260px"'
+        Wait-For "the popup resizes when its content changes" {
+            Extension-Evaluate $popup 'Math.abs(innerWidth - 360) <= 1 && Math.abs(innerHeight - 260) <= 1'
+        }
+        $null = Extension-Evaluate $popup 'document.querySelector("#download").click()' -UserGesture
+        $folder = $settings.download_folder
+        $hash = (Get-FileHash "$PSScriptRoot\pages\image-test.png").Hash
+        Wait-For "the extension saves all three files to the configured folder" {
+            (Test-Path "$folder\probe\popup.png") -and (Test-Path "$folder\probe\worker.png") -and
+            (Test-Path "$folder\popup-blob.txt") -and
+            (Get-FileHash "$folder\probe\popup.png").Hash -eq $hash -and
+            (Get-FileHash "$folder\probe\worker.png").Hash -eq $hash -and
+            (Get-Content -Raw "$folder\popup-blob.txt") -eq "Pilot popup download"
         }
     }
     Key $first 0x76 # F7: new window
@@ -225,6 +252,15 @@ try {
     $saved = Get-Content -Raw -Encoding UTF8 "$profile\session.json"
     if ($saved -notmatch 'close-test.html\?Shared' -or $saved -match 'private-test.html') { throw "Unexpected persisted tabs" }
     Write-Host "PASS only the normal tab was saved"
+    if ($ExtensionActions) {
+        $savedDownloads = (Get-Content -Raw -Encoding UTF8 "$profile\downloads.json" | ConvertFrom-Json).items
+        foreach ($file in "probe\popup.png", "probe\worker.png", "popup-blob.txt") {
+            if (@($savedDownloads | Where-Object { $_.path -eq "$folder\$file" -and $_.state -eq "done" }).Count -ne 1) {
+                throw "Pilot did not record the completed extension download: $file"
+            }
+        }
+        Write-Host "PASS Pilot recorded all three extension downloads"
+    }
 } finally {
     if ($pilotPid -and !$process.HasExited) {
         foreach ($window in [PilotWindows]::Of($pilotPid)) {
