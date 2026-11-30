@@ -609,14 +609,14 @@ mod tests {
         assert!(!valid_version(""));
     }
 
-    /// Выпуск 1.0.0 с GitLab: `pilot-sign` и Pilot читают подпись одинаково, ключ — тот.
+    /// Verify a published manifest with the same public key used by Pilot.
     #[test]
     fn published_release_verifies() {
         let manifest: Manifest = serde_json::from_str(
-            r#"{"file": "Pilot-1.0.3-setup.exe",
-                "sha256": "93059d17f66312380579b38c75eee86c5b3f44d6d6ee737b5fe2ee119964b5dc",
-                "signature": "7b51f8deb97abee5b1160f4b3c868dd7218ac4a9b1fc9fee708e08ca80d86fd840f9e4e6329fa687f7ef0ba5d5d6da4680d7ab6bfee535bf3d0f14c2baf07403",
-                "size": 152283225, "version": "1.0.3"}"#,
+            r#"{"file": "Pilot-1.0.4-beta.3-setup.exe",
+                "sha256": "032d103084cb73d9e568e1503207a088228ea36f112d6e86ceb738ccbc6381ad",
+                "signature": "44649135a79cf59bb6313e1c241d60fbad4da4fb5f458200d680e954bd129325925bc9ab5406f922ee099c14a48853047014758300e4cd4d0b8fb1624afdf305",
+                "size": 152180999, "version": "1.0.4-beta.3"}"#,
         )
         .unwrap();
         assert!(verify_with(&manifest, PUBLIC_KEY));
