@@ -88,7 +88,31 @@ function Extension-Snapshot {
         Where-Object { $_.type -eq "service_worker" -and $_.url -like "chrome-extension://*/probe.js" } |
         Select-Object -First 1
     if (!$target) { throw "The extension probe did not load" }
-    Extension-Evaluate $target '(async () => ({ active: await chrome.tabs.query({active: true, currentWindow: true}), tabs: await chrome.tabs.query({}), windows: await chrome.windows.getAll({populate: true}) }))()'
+    Extension-Evaluate $target @'
+(async () => {
+    const active = await chrome.tabs.query({active: true, currentWindow: true});
+    const tabs = await chrome.tabs.query({});
+    const options = {populate: true};
+    const windows = await chrome.windows.getAll(options);
+    const focused = active.length === 1 ? [
+        await chrome.windows.get(active[0].windowId, options),
+        await chrome.windows.getCurrent(options),
+        await chrome.windows.getLastFocused(options)
+    ] : [];
+    return {active, tabs, windows, focused};
+})()
+'@
+}
+
+function Assert-ExtensionWindow($Snapshot) {
+    $tab = $Snapshot.active[0]
+    if ($Snapshot.focused.Count -ne 3) { throw "The extension did not resolve the focused window" }
+    foreach ($window in @($Snapshot.windows) + @($Snapshot.focused)) {
+        if ($window.id -ne $tab.windowId -or !$window.focused -or $window.incognito -or
+            $window.tabs.Count -ne 1 -or $window.tabs[0].id -ne $tab.id) {
+            throw "The window queries disagree with the active tab: $($Snapshot | ConvertTo-Json -Depth 8 -Compress)"
+        }
+    }
 }
 
 function Extension-Evaluate($Target, [string]$Expression, [switch]$UserGesture) {
@@ -169,7 +193,8 @@ try {
         if ($original.active.Count -ne 1 -or $original.active[0].title -ne "Shared" -or $original.windows.Count -ne 1) {
             throw "The extension did not see the active tab: $($original | ConvertTo-Json -Depth 8 -Compress)"
         }
-        Write-Host "PASS the extension sees the active tab in its Pilot window"
+        Assert-ExtensionWindow $original
+        Write-Host "PASS the extension sees the active tab through all four window queries"
     }
     $first = [PilotWindows]::Of($pilotPid) | Where-Object { [PilotWindows]::Title($_) -eq "Shared" }
     if ($ExtensionActions) {
@@ -214,7 +239,9 @@ try {
     if ($ExtensionPort) {
         $moved = Extension-Snapshot
         if ($moved.active.Count -ne 1 -or $moved.active[0].id -ne $original.active[0].id -or
-            $moved.active[0].windowId -eq $original.active[0].windowId -or $moved.tabs.Count -ne 1) { throw "The extension did not see the move" }
+            $moved.active[0].windowId -eq $original.active[0].windowId -or
+            $moved.tabs.Count -ne 1 -or $moved.windows.Count -ne 1) { throw "The extension did not see the move" }
+        Assert-ExtensionWindow $moved
         Write-Host "PASS the tab keeps its extension id and changes window id"
     }
 
