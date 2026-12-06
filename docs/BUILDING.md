@@ -31,7 +31,7 @@ Open a new terminal afterwards so that `PATH` and `LIBCLANG_PATH` are picked up.
 ## 2. The CEF engine
 
 The engine version must match the `cef` crate version in `crates/pilot/Cargo.toml`: for example,
-`cef = "156.4.0"` is CEF 156.0.26. The build takes the engine from
+`cef = "158.0.0"` is CEF 158.0.6 (Chromium 158.0.8127.89). The build takes the engine from
 `%USERPROFILE%\.local\share\cef` (set `PILOT_CEF_PATH` to use another folder).
 
 ### Option A: prebuilt engine (quick)
@@ -40,7 +40,7 @@ The official CEF builds are fine for development. They only lack the H.264 and A
 some video won't play (YouTube live streams, Twitch).
 
 ```bat
-scripts\cargo.cmd install export-cef-dir --version 156.4.0
+scripts\cargo.cmd install export-cef-dir --version 158.0.0
 export-cef-dir --force %USERPROFILE%\.local\share\cef
 ```
 
@@ -67,6 +67,14 @@ The CEF branch and commit are the `-Branch` and `-Commit` parameters of `build-c
 defaults match the current `cef` crate, and the top of the script explains how to find them for
 another version. The build connects directly, ignoring a proxy in `HTTPS_PROXY`.
 
+To try a new Windows CEF distribution alongside an existing one, flatten it into a separate
+folder and point the Pilot build at it:
+
+```powershell
+scripts\setup\install-cef.ps1 -Distrib C:\path\to\cef_binary_158.0.6+g23f1736+chromium-158.0.8127.89_windows64_minimal -Dest C:\cef-158
+$env:PILOT_CEF_PATH = "C:\cef-158"
+```
+
 Excluding the `-Root` folder from Windows Defender scanning speeds the build up noticeably.
 That is your call: the scripts never add exclusions themselves.
 
@@ -85,7 +93,7 @@ Pilot is more than one exe. The program folder holds `pilot.exe` (the CEF bootst
 from cef-rs assembles it. Install the same version as the `cef` crate:
 
 ```bat
-scripts\cargo.cmd install cef --version 156.4.0 --bin bundle-cef-app
+scripts\cargo.cmd install cef --version 158.0.0 --bin bundle-cef-app
 ```
 
 It lands in `%USERPROFILE%\.cargo\bin`. If you keep it elsewhere, set `BUNDLE_CEF_APP` to its

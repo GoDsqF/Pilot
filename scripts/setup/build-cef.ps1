@@ -4,16 +4,16 @@
 #
 # Version: CEF branch = Chromium branch (third part of Chromium version), commit = the "g..."
 # part of the CEF version. They must match the `cef` crate in crates/pilot/Cargo.toml
-# (e.g. cef 156.4.0+156.0.26 -> cef_binary_156.0.26+g8ea0c73+chromium-156.0.8078.88).
+# (e.g. cef 158.0.0+158.0.6 -> cef_binary_158.0.6+g23f1736+chromium-158.0.8127.89).
 #
 #   -NoBuild   only fetch/update sources      -NoUpdate   only build what is already fetched
 #   -ExperimentalExtensions   add the experimental Pilot window/extension API bridge
 # Runs at below-normal priority: the PC stays usable. Result: <Root>\chromium_git\chromium\src\
-# cef\binary_distrib\cef_binary_<version>_windows64_minimal (point CEF_PATH there).
+# cef\binary_distrib\cef_binary_<version>_windows64_minimal (flatten with install-cef.ps1).
 param(
     [string]$Root   = "C:\cef",
-    [string]$Branch = "8078",
-    [string]$Commit = "8ea0c73",
+    [string]$Branch = "8127",
+    [string]$Commit = "23f1736",
     [switch]$NoBuild,
     [switch]$NoUpdate,
     [switch]$ExperimentalExtensions

@@ -5,6 +5,8 @@
 #include "chrome/browser/extensions/webstore_install_with_prompt.h"
 #include "components/crx_file/id_util.h"
 #include "components/sessions/content/session_tab_helper.h"
+#include "content/public/browser/browser_context.h"
+#include "content/public/browser/web_contents.h"
 #include "extensions/browser/extension_action.h"
 #include "extensions/browser/extension_action_manager.h"
 #include "extensions/browser/extension_registry.h"
@@ -138,9 +140,11 @@ extern "C" __declspec(dllexport) void pilot_extension_install_v1(
 
 api::tabs::Tab Describe(ExtensionFunction* function, const Window& window,
                         const Tab& tab) {
-  auto result = tabs_internal::CreateTabObjectHelper(
-      tab.contents.get(), function->extension(), function->source_context_type(),
-      nullptr, tab.index);
+  auto* contents = tab.contents.get();
+  auto scrub = ExtensionTabUtil::GetScrubTabBehavior(
+      function->extension(), function->source_context_type(), contents);
+  auto result = ExtensionTabUtil::CreateTabObject(
+      contents, scrub, function->extension(), nullptr, tab.index);
   result.index = tab.index;
   result.window_id = window.id.id();
   result.highlighted = result.selected = result.active = tab.active;

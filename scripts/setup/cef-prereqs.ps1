@@ -3,7 +3,7 @@
 #   the build by Chromium). Log: <Root>\prereqs.log
 # Optional, your own call (this script does not do it): a Defender exclusion for <Root> speeds the
 # build up, every object file is scanned otherwise — Add-MpPreference -ExclusionPath <Root>
-# Chromium pins the SDK: SDK_VERSION in chromium\src\build\vs_toolchain.py (156: 10.0.28000).
+# Chromium pins the SDK: SDK_VERSION in chromium\src\build\vs_toolchain.py (158: 10.0.28000).
 param([string]$Root = "C:\cef", [string]$Sdk = "10.0.28000")
 New-Item -ItemType Directory -Force $Root | Out-Null
 Start-Transcript "$Root\prereqs.log" -Force
