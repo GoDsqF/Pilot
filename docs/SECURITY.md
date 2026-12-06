@@ -117,6 +117,10 @@ device discovery.
 
 - `AimEnabled`: a request to `www.google.com` on every start (whether search "AI mode" is
   available; country and language were sent);
+- `PreconnectToSearch`: speculative connections to Chromium's default search engine, even with
+  no site open;
+- `NetworkErrorLogging`: reports about network requests sent to endpoints designated by servers,
+  including during filter-list downloads;
 - `NetworkTimeServiceQuerying`: clock checks via `clients2.google.com`;
 - `OptimizationHints`: "page optimization" hints;
 - benchmarking the GPU for Chromium's built-in AI model

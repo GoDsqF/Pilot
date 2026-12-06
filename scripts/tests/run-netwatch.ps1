@@ -1,5 +1,5 @@
 # What a fresh Pilot sends to the network on its own: no site is open (about:blank), nobody touches
-# it. Chromium writes every request into a NetLog; the script lists the hosts it talked to.
+# it. The script lists HTTP requests, DNS lookups and speculative connections from the NetLog.
 # Hands-off, off screen. Fails when a host outside the allowed list shows up (telemetry and other
 # background services of Chromium). Addresses of this PC are never printed: only names of servers.
 param(
@@ -49,6 +49,7 @@ $first = $reader.ReadLine().TrimEnd(",")
 $types = ($first + "}" | ConvertFrom-Json).constants.logEventTypes
 $startJob = [string]$types.URL_REQUEST_START_JOB
 $resolve = [string]$types.HOST_RESOLVER_MANAGER_REQUEST
+$preconnect = [string]$types.HTTP_STREAM_JOB_CONTROLLER
 $hosts = @{}
 $paths = @{}
 function Seen([string]$name, [string]$how) {
@@ -66,6 +67,10 @@ while ($null -ne ($line = $reader.ReadLine())) {
         }
     } elseif ($line.EndsWith("`"type`":$resolve},") -or $line.EndsWith("`"type`":$resolve}")) {
         if ($line -match '"host":"(?:[a-z]+://)?([^/":]+)') { Seen $Matches[1] "dns" }
+    } elseif ($line.EndsWith("`"type`":$preconnect},") -or $line.EndsWith("`"type`":$preconnect}")) {
+        if ($line -match '"is_preconnect":true' -and $line -match '"url":"https?://([^/"?:]+)') {
+            Seen $Matches[1] "preconnect"
+        }
     }
 }
 $reader.Close()

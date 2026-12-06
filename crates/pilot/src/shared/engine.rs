@@ -2445,6 +2445,10 @@ pub const OFF_FEATURES: &[&str] = &[
     "WebPayments",
     // «Режим ИИ» поиска Google: при запуске спрашивает www.google.com, положен ли он (страна, язык).
     "AimEnabled",
+    // Предварительное соединение с поисковиком при старте и смене фокуса.
+    "PreconnectToSearch",
+    // Серверы (в том числе CDN списков фильтров) могут просить отчёты о сетевых запросах.
+    "NetworkErrorLogging",
     // Сверка часов с clients2.google.com.
     "NetworkTimeServiceQuerying",
     // Подсказки «оптимизации страниц» с серверов Google.
