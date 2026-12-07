@@ -662,7 +662,7 @@ struct BrowserWindow {
     /// Монитор окна: при переезде на другой меняется частота кадров страниц.
     monitor: Option<MonitorHandle>,
     next_repaint: Option<Instant>,
-    /// Начало прошлой перерисовки окна: перерисовки по просьбе egui — не чаще кадра монитора.
+    /// Начало прошлой перерисовки окна: запланированные кадры — не чаще кадра монитора.
     last_redraw: Instant,
 }
 
@@ -709,6 +709,14 @@ impl BrowserWindow {
 
     fn id(&self) -> Option<WindowId> {
         self.gfx.as_ref().map(|gfx| gfx.window().id())
+    }
+
+    fn schedule_repaint(&mut self, delay: Duration) {
+        let frame = Duration::from_secs(1) / monitor_frame_rate(self.monitor.as_ref()) as u32;
+        if let Some(at) = Instant::now().checked_add(delay) {
+            let at = at.max(self.last_redraw + frame);
+            self.next_repaint = Some(self.next_repaint.map_or(at, |next| next.min(at)));
+        }
     }
 }
 
@@ -1063,17 +1071,6 @@ impl Shell {
         }
     }
 
-    /// Окно сменило размер само (полноэкранный режим): кадр нового размера — сразу, не дожидаясь
-    /// `Resized`. Иначе система покажет старый кадр в окне нового размера, со сдвигом.
-    fn window_resized(&mut self) {
-        let Some(gfx) = &mut self.window.gfx else {
-            return;
-        };
-        let size = gfx.window().inner_size();
-        gfx.resize(size.width, size.height);
-        self.redraw();
-    }
-
     /// Окно меняет размер само: на это время поверх него шторка с последним кадром (`Gfx::cover`),
     /// под ней — новый размер и кадр под него. На экране всё время одна и та же картинка.
     fn swap_window(&mut self, change: impl FnOnce(&Window)) {
@@ -1089,7 +1086,8 @@ impl Shell {
             settle();
         }
         platform::change_window(&window, || change(&window));
-        self.window_resized();
+        // Кадр нового размера нужен под шторкой сразу, не дожидаясь Resized.
+        self.redraw();
         if covered {
             settle();
             if let Some(gfx) = &self.window.gfx {
@@ -1965,7 +1963,7 @@ impl Shell {
                     let _ = self.proxy.send_event(AppEvent::NewWindow(id, space));
                 }
             }
-            Command::OpenExtensions => {
+            Command::OpenExtensions(anchor) => {
                 #[cfg(target_os = "windows")]
                 if !self.engine.is_private() {
                     if let Some((api, (tab, browser))) = platform::ExtensionActions::get().zip(
@@ -1973,24 +1971,38 @@ impl Shell {
                     ) {
                         let store_item = api.can_install().then(|| web_store_item(&browser)).flatten();
                         self.window.extension_popup = None;
-                        self.window.sidebar.open_extensions(tab, api.list(&browser), store_item);
+                        self.window.sidebar.open_extensions(tab, anchor, api.list(&browser), store_item);
                         self.focus_shell();
                     }
                 }
+                #[cfg(not(target_os = "windows"))]
+                let _ = anchor;
             }
-            Command::RunExtension { tab, id } => {
+            Command::RunExtension { tab, id, anchor } => {
                 self.focus_page();
                 #[cfg(target_os = "windows")]
                 if !self.engine.is_private() && self.engine.active() == Some(tab) {
-                    if let Some((api, browser)) = platform::ExtensionActions::get().zip(self.engine.browser(tab)) {
+                    if let Some(((api, browser), gfx)) = platform::ExtensionActions::get()
+                        .zip(self.engine.browser(tab))
+                        .zip(self.window.gfx.as_ref())
+                    {
                         if let Some((url, name)) = api.click(&browser, &id) {
+                            let window = gfx.window();
+                            let scale = gfx.ctx().pixels_per_point();
+                            let origin = client_rect(window).min;
+                            let anchor = egui::Rect::from_min_max(
+                                origin + anchor.min.to_vec2() * scale,
+                                origin + anchor.max.to_vec2() * scale,
+                            );
                             self.window.extension_popup = self.engine.extension_popup_download_handler(tab)
-                                .and_then(|downloads| super::extension_popup::Popup::open(&browser, &id, &url, &name, downloads));
+                                .and_then(|downloads| super::extension_popup::Popup::open(
+                                    window, self.window.serial, anchor, &browser, &id, &url, &name, downloads,
+                                ));
                         }
                     }
                 }
                 #[cfg(not(target_os = "windows"))]
-                let _ = (tab, id);
+                let _ = (tab, id, anchor);
             }
             Command::InstallExtension(expected) => {
                 self.focus_page();
@@ -2983,7 +2995,6 @@ impl Shell {
                     return self.swap_window(|window| window.set_maximized(false));
                 }
             }
-            self.request_redraw();
         }
         // Летящая страница (полноэкранный режим) раскладывается под свою панель.
         let flying = self.window.zoom.as_ref().map(|zoom| zoom.tab);
@@ -2997,7 +3008,10 @@ impl Shell {
                     return self.restore_window();
                 }
             }
-            self.request_redraw();
+        }
+        // Пока ждём следующий кадр перехода, общий цикл обслуживает CEF и остальные окна.
+        if self.window.zoom.is_some() || self.window.resize.is_some() {
+            self.window.schedule_repaint(Duration::ZERO);
         }
         // Страницу двигаем до показа кадра: сайдбар и страница попадут в одну композицию.
         self.place_pages();
@@ -3044,12 +3058,6 @@ impl Shell {
                 zoom.unwrap_or_default()
             );
         }
-        if animating {
-            // В анимации ждём композитор (~1 кадр экрана): иначе кадры идут чаще экрана впустую.
-            // У wgpu на DX12 present не тормозит (замер: ~700 к/с).
-            platform::wait_for_compositor();
-        }
-
         if self.context_ready && !self.started {
             self.start();
         }
@@ -3398,9 +3406,6 @@ impl Shell {
             WindowEvent::RedrawRequested => return self.redraw(),
             WindowEvent::Resized(size) => {
                 self.note(&format!("resized {}x{}", size.width, size.height));
-                if let Some(gfx) = &mut self.window.gfx {
-                    gfx.resize(size.width, size.height);
-                }
             }
             WindowEvent::Moved(_) => {
                 self.refresh_monitor();
@@ -3455,23 +3460,25 @@ impl Shell {
                 self.next_pump = self.next_pump.min(at);
             }
             AppEvent::NewWindow(..) => unreachable!(),
-            AppEvent::Repaint(_, delay) => {
-                // egui просит «ещё кадр» сразу (анимация, значок загрузки): чаще кадра монитора
-                // рисовать незачем, а без этого окно перерисовывалось тысячи раз в секунду.
-                let frame = Duration::from_secs(1) / monitor_frame_rate(self.window.monitor.as_ref()) as u32;
-                if let Some(at) = Instant::now().checked_add(delay).map(|at| at.max(self.window.last_redraw + frame)) {
-                    self.window.next_repaint = Some(self.window.next_repaint.map_or(at, |next| next.min(at)));
-                }
-            }
+            AppEvent::Repaint(_, delay) => self.window.schedule_repaint(delay),
             AppEvent::ContextReady => {
                 self.context_ready = true;
                 self.request_redraw();
             }
-            AppEvent::TabsChanged => self.refresh_all_tabs(),
+            AppEvent::TabsChanged => {
+                self.engine.acknowledge_tabs_changed();
+                self.refresh_all_tabs();
+            }
             AppEvent::BrowserReady(tab) => {
                 if let Some(messages) = self.dev_tools_pending.remove(&tab) {
                     crate::log!("tab {tab}: {} DevTools messages sent after the page appeared", messages.len());
                     self.send_dev_tools_all(tab, messages);
+                }
+            }
+            #[cfg(target_os = "windows")]
+            AppEvent::ExtensionTabOpened(tab) => {
+                if self.engine.active() == Some(tab) {
+                    self.focus_page();
                 }
             }
             AppEvent::TabClosed(_) => {

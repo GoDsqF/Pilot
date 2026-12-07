@@ -165,7 +165,7 @@ pub struct Sidebar {
     /// Панель по центру окна: архив или настройки (кнопки внизу сайдбара).
     panel: Option<Panel>,
     extension_items: Vec<(String, String)>,
-    extension_tab: Option<TabId>,
+    extension_source: Option<(TabId, Rect)>,
     extension_store_item: Option<String>,
     /// Вопрос активной страницы о разрешении и где он на этом кадре.
     ask: Option<Ask>,
@@ -1066,10 +1066,10 @@ impl Sidebar {
         self.panel = Some(Panel::Settings);
     }
 
-    pub fn open_extensions(&mut self, tab: TabId, items: Vec<(String, String)>, store_item: Option<String>) {
+    pub fn open_extensions(&mut self, tab: TabId, anchor: Rect, items: Vec<(String, String)>, store_item: Option<String>) {
         self.launcher = None;
         self.extension_items = items;
-        self.extension_tab = Some(tab);
+        self.extension_source = Some((tab, anchor));
         self.extension_store_item = store_item;
         self.panel = Some(Panel::Extensions);
     }
@@ -1666,7 +1666,7 @@ impl Sidebar {
                 x = rect.left();
                 holes.push(rect);
                 if ui.put(rect, egui::Button::new(label)).clicked() {
-                    commands.push(Command::OpenExtensions);
+                    commands.push(Command::OpenExtensions(rect));
                 }
             }
         }
@@ -2113,10 +2113,10 @@ impl Sidebar {
             }
         });
         if install || chosen.is_some() || escape || outside || self.is_private() {
-            let tab = self.extension_tab.take();
+            let source = self.extension_source.take();
             let item = self.extension_store_item.take();
-            if let Some((tab, id)) = tab.zip(chosen).filter(|_| !self.is_private()) {
-                commands.push(Command::RunExtension { tab, id });
+            if let Some(((tab, anchor), id)) = source.zip(chosen).filter(|_| !self.is_private()) {
+                commands.push(Command::RunExtension { tab, id, anchor });
             } else if let Some(id) = item.filter(|_| install && !self.is_private()) {
                 commands.push(Command::InstallExtension(id));
             } else {
@@ -2974,41 +2974,44 @@ impl Sidebar {
             self.drag = Some(tab.id);
         }
         let hovered = ui.rect_contains_pointer(rect) || self.drag == Some(tab.id);
-        let fill = if active {
-            TAB_ACTIVE
-        } else if hovered {
-            TAB_HOVERED
-        } else {
-            Color32::TRANSPARENT
-        };
-        ui.painter().rect_filled(rect, 8.0, fill);
-
-        let icon_rect = Rect::from_center_size(
-            pos2(rect.left() + 10.0 + ICON_SIZE / 2.0, rect.center().y),
-            Vec2::splat(ICON_SIZE),
-        );
-        if tab.page.loading {
-            loading_mark(ui, icon_rect);
-        } else if !self.icons.paint(ui, tab, icon_rect, Color32::WHITE) {
-            ui.painter()
-                .circle_stroke(icon_rect.center(), ICON_SIZE / 2.0 - 1.5, Stroke::new(1.2, DISABLED));
-        }
-
         // Спящей закреплённой нечего закрывать: она и так выгружена.
         let show_close = (active || hovered) && !(tab.pinned && tab.sleeping) && self.drag.is_none();
         let close_rect = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), Vec2::splat(22.0));
-        let text_left = icon_rect.right() + 10.0;
-        let mut text_right = if show_close { close_rect.left() - 4.0 } else { rect.right() - 10.0 };
-        let visuals = ui.visuals();
-        let color = if active { visuals.strong_text_color() } else { visuals.text_color() };
-        if tab.sound {
-            // Звук — значком справа от названия, перед крестиком.
-            text_right -= 16.0;
-            paint_speaker(ui, pos2(text_right + 9.0, rect.center().y), 1.0, color);
+        // За краем списка строка нужна для прокрутки и перетаскивания, но не для отрисовки.
+        if ui.is_rect_visible(rect) {
+            let fill = if active {
+                TAB_ACTIVE
+            } else if hovered {
+                TAB_HOVERED
+            } else {
+                Color32::TRANSPARENT
+            };
+            ui.painter().rect_filled(rect, 8.0, fill);
+
+            let icon_rect = Rect::from_center_size(
+                pos2(rect.left() + 10.0 + ICON_SIZE / 2.0, rect.center().y),
+                Vec2::splat(ICON_SIZE),
+            );
+            if tab.page.loading {
+                loading_mark(ui, icon_rect);
+            } else if !self.icons.paint(ui, tab, icon_rect, Color32::WHITE) {
+                ui.painter()
+                    .circle_stroke(icon_rect.center(), ICON_SIZE / 2.0 - 1.5, Stroke::new(1.2, DISABLED));
+            }
+
+            let text_left = icon_rect.right() + 10.0;
+            let mut text_right = if show_close { close_rect.left() - 4.0 } else { rect.right() - 10.0 };
+            let visuals = ui.visuals();
+            let color = if active { visuals.strong_text_color() } else { visuals.text_color() };
+            if tab.sound {
+                // Звук — значком справа от названия, перед крестиком.
+                text_right -= 16.0;
+                paint_speaker(ui, pos2(text_right + 9.0, rect.center().y), 1.0, color);
+            }
+            let galley = ui.painter().layout_job(single_line(tab_title(&tab.page), text_right - text_left, color));
+            let text_pos = pos2(text_left, rect.center().y - galley.size().y / 2.0);
+            ui.painter().galley(text_pos, galley, color);
         }
-        let galley = ui.painter().layout_job(single_line(tab_title(&tab.page), text_right - text_left, color));
-        let text_pos = pos2(text_left, rect.center().y - galley.size().y / 2.0);
-        ui.painter().galley(text_pos, galley, color);
 
         // Колесо по обычной — закрыть; по открытой закреплённой — выгрузить на её адрес, по выгруженной — открепить.
         let middle = response.middle_clicked();
@@ -3018,7 +3021,7 @@ impl Sidebar {
             if button.hovered() {
                 ui.painter().rect_filled(close_rect, 6.0, Color32::from_gray(70));
             }
-            let stroke = Stroke::new(1.4, visuals.text_color());
+            let stroke = Stroke::new(1.4, ui.visuals().text_color());
             if tab.pinned {
                 // Минус: закреплённая выгружается, а не исчезает.
                 let c = close_rect.center();

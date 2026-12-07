@@ -40,6 +40,7 @@ pub fn parent_handle(window: &Window) -> sys::cef_window_handle_t {
 pub struct ExtensionWindows {
     window: unsafe extern "C" fn(u64, i32, i32),
     tab: unsafe extern "C" fn(i32, u64, i32, i32, i32),
+    popup: Option<unsafe extern "C" fn(u64, i32)>,
 }
 
 type ExtensionItem = unsafe extern "C" fn(*mut core::ffi::c_void, *const core::ffi::c_char, *const core::ffi::c_char);
@@ -48,9 +49,48 @@ type ClickExtensionAction = unsafe extern "C" fn(i32, *const core::ffi::c_char, 
 type ExtensionInstallDone = unsafe extern "C" fn(u64, i32, *const core::ffi::c_char);
 type InstallExtension = unsafe extern "C" fn(i32, *const core::ffi::c_char, u64, ExtensionInstallDone);
 type ExtensionInstallCallbacks = std::collections::HashMap<u64, Box<dyn FnOnce(bool)>>;
+type CreateExtensionTab = unsafe extern "C" fn(u64, i32, *const core::ffi::c_char, i32, i32, i32, i32) -> i32;
+type SetExtensionTabCreator = unsafe extern "C" fn(CreateExtensionTab);
 
 thread_local! {
     static EXTENSION_INSTALLS: std::cell::RefCell<ExtensionInstallCallbacks> = Default::default();
+    static EXTENSION_ENGINE: std::cell::RefCell<std::sync::Weak<super::engine::Engine>> = Default::default();
+}
+
+pub fn register_extension_tab_creator(engine: &std::sync::Arc<super::engine::Engine>) {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+    unsafe extern "C" fn create(
+        window: u64, source: i32, url: *const core::ffi::c_char, index: i32,
+        active: i32, pinned: i32, focused: i32,
+    ) -> i32 {
+        if url.is_null() {
+            return 0;
+        }
+        // SAFETY: the bridge passes a NUL-terminated URL valid during this call.
+        let Ok(url) = (unsafe { std::ffi::CStr::from_ptr(url) }).to_str() else {
+            return 0;
+        };
+        let engine = EXTENSION_ENGINE.with(|slot| slot.borrow().upgrade());
+        engine.and_then(|engine| {
+            engine.create_extension_tab(
+                window, source, url, usize::try_from(index).ok(), active != 0, pinned != 0, focused != 0,
+            )
+        }).unwrap_or(0)
+    }
+
+    let lib: Vec<u16> = "libcef.dll\0".encode_utf16().collect();
+    // SAFETY: CEF is initialized; the versioned export calls the callback on the UI thread.
+    unsafe {
+        let module = GetModuleHandleW(lib.as_ptr());
+        if module.is_null() {
+            return;
+        }
+        if let Some(set_creator) = GetProcAddress(module, c"pilot_extension_create_tab_v1".as_ptr().cast()) {
+            EXTENSION_ENGINE.with(|slot| *slot.borrow_mut() = std::sync::Arc::downgrade(engine));
+            std::mem::transmute::<_, SetExtensionTabCreator>(set_creator)(create);
+        }
+    }
 }
 
 /// Separate capability: older Pilot CEF builds may only support window snapshots.
@@ -162,7 +202,12 @@ impl ExtensionWindows {
                 if module.is_null() { return None; }
                 let window = GetProcAddress(module, c"pilot_extension_window_v1".as_ptr().cast())?;
                 let tab = GetProcAddress(module, c"pilot_extension_tab_v1".as_ptr().cast())?;
-                Some(Self { window: std::mem::transmute(window), tab: std::mem::transmute(tab) })
+                let popup = GetProcAddress(module, c"pilot_extension_popup_v1".as_ptr().cast());
+                Some(Self {
+                    window: std::mem::transmute(window),
+                    tab: std::mem::transmute(tab),
+                    popup: popup.map(|entry| std::mem::transmute(entry)),
+                })
             }
         }).as_ref()
     }
@@ -181,26 +226,53 @@ impl ExtensionWindows {
         // SAFETY: Shell calls this on CEF's UI thread as it closes the window.
         unsafe { (self.window)(serial, 0, -1) }
     }
+
+    pub fn link_popup(&self, serial: u64, browser: &Browser) {
+        if let Some(popup) = self.popup {
+            // SAFETY: called on CEF's UI thread with the popup's live browser ID.
+            unsafe { popup(serial, browser.identifier()) }
+        }
+    }
 }
 
 /// Значок окна для Alt+Tab и панели задач — из ресурсов pilot.exe (группа 1, её пишет
 /// `stamp-exe.ps1`). winit ищет ресурсы в своём модуле, а это pilot.dll, где значка нет; без
 /// WM_SETICON Windows рисует пустой значок программы. Значки живут, пока живёт процесс.
 pub fn set_app_icon(window: &Window) {
+    set_window_icon(hwnd(window));
+}
+
+fn set_window_icon(hwnd: HWND) {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    let hwnd = hwnd(window);
+    thread_local! {
+        static APP_ICONS: std::cell::RefCell<std::collections::HashMap<i32, HICON>> = Default::default();
+    }
     unsafe {
         let exe = GetModuleHandleW(std::ptr::null());
         let dpi = GetDpiForWindow(hwnd);
         for (kind, metric) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
             let side = GetSystemMetricsForDpi(metric, dpi);
-            let icon = LoadImageW(exe, 1 as _, IMAGE_ICON, side, side, LR_DEFAULTCOLOR);
+            let icon = APP_ICONS.with(|icons| {
+                *icons.borrow_mut().entry(side).or_insert_with(|| {
+                    LoadImageW(exe, 1 as _, IMAGE_ICON, side, side, LR_DEFAULTCOLOR)
+                })
+            });
             if icon.is_null() {
                 crate::log!("window icon: not in pilot.exe");
                 return;
             }
             SendMessageW(hwnd, WM_SETICON, kind as WPARAM, icon as LPARAM);
         }
+    }
+}
+
+/// A CEF Views window cannot take a winit window as its parent through CEF.
+/// Give the top-level HWND a Win32 owner before it becomes visible.
+pub fn set_popup_owner(popup: sys::cef_window_handle_t, owner: HWND) {
+    let hwnd: HWND = popup.0.cast();
+    if !hwnd.is_null() {
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner as isize); }
+        set_window_icon(hwnd);
     }
 }
 

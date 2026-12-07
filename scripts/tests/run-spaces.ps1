@@ -46,7 +46,7 @@ try {
     Step "1-work" 1500
     Expect "space 1, its remembered tab" "OSR test"
     Post-Click (& $dot 1) $y; Step "2-home" 1500
-    Expect "space 2 by its dot" "find test"
+    Expect "switching to space 2 keeps its remembered tab asleep" "Pilot"
     Post-Click (& $dot 0) $y; Step "3-work-again" 1000
     Expect "back to space 1, same tab" "OSR test"
     # "+" after the dots: a new space, empty, its name in an edit field over the tab list.

@@ -367,6 +367,14 @@ impl Gfx {
     }
 
     pub fn present(&mut self, clear: Color32) {
+        // WM_SIZE может прийти несколько раз до кадра. Настраиваем цепочку показа
+        // под фактический размер окна: configure ждёт общую очередь GPU.
+        let size = self.window.inner_size();
+        if size.width > 0 && size.height > 0 && (size.width != self.config.width || size.height != self.config.height) {
+            self.config.width = size.width;
+            self.config.height = size.height;
+            self.surface.configure(&self.gpu.device, &self.config);
+        }
         let surface_texture = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture) => texture,
             wgpu::CurrentSurfaceTexture::Suboptimal(texture) => {
@@ -399,13 +407,5 @@ impl Gfx {
         }
         // Всё применено: без `clear` egui считает изменения потерянными и паникует.
         textures.clear();
-    }
-
-    pub fn resize(&mut self, width: u32, height: u32) {
-        if width > 0 && height > 0 {
-            self.config.width = width;
-            self.config.height = height;
-            self.surface.configure(&self.gpu.device, &self.config);
-        }
     }
 }

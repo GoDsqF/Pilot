@@ -24,6 +24,7 @@ if (!$ExperimentalExtensions) {
 Apply-Patch "$Source\cef" "$PSScriptRoot\cef\extension-browser.patch"
 Apply-Patch "$Source\cef" $downloadsPatch
 Apply-Patch $Source $tabsPatch
+Apply-Patch $Source "$PSScriptRoot\patches\extension-create-tab.patch"
 # Windowless WebContents have no Aura parent for Chromium's install prompt.
 Apply-Patch $Source "$PSScriptRoot\patches\extension-install-prompt.patch"
 

@@ -186,6 +186,8 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
     }
     log::open();
     memstat::mark("engine started");
+    #[cfg(target_os = "windows")]
+    platform::register_extension_tab_creator(&engine);
     // В журнал: на что ушёл запуск до окна.
     crate::log!("startup: GPU picked in {gpu_time:.0?}, engine started in {:.0?}", gpu_started.elapsed() - gpu_time);
     // Первый экземпляр закрылся, пока мы запускались, и браузер теперь мы; видеокарту Chromium

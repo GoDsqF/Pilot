@@ -13,3 +13,9 @@ chrome.tabs.query({ active: true, currentWindow: true }).then(tabs => {
     await chrome.runtime.sendMessage({ url });
   });
 });
+
+document.querySelector("#settings").addEventListener("click", async event => {
+  event.preventDefault();
+  const [tab] = await chrome.tabs.query({ active: true });
+  await chrome.tabs.create({ url: chrome.runtime.getURL("options.html"), index: tab.index + 1 });
+});

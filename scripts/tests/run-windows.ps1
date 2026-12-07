@@ -4,7 +4,7 @@ param([string]$Pages = "http://127.0.0.1:8765", [int]$ExtensionPort = 0, [switch
 $ErrorActionPreference = "Stop"
 if ($ExtensionActions -and !$ExtensionPort) { throw "-ExtensionActions requires -ExtensionPort" }
 Import-Module "$PSScriptRoot\pilot-test.psm1" -Force -DisableNameChecking
-Add-Type @"
+Add-Type -ReferencedAssemblies System.Drawing @"
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -14,6 +14,23 @@ public static class PilotWindows {
     [DllImport("user32.dll")] private static extern bool EnumWindows(Visitor visit, IntPtr context);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hwnd, uint cmd);
+    [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+    public static bool IconsMatch(IntPtr first, IntPtr second, int kind) {
+        IntPtr a = SendMessage(first, 0x007f, (IntPtr)kind, IntPtr.Zero); // WM_GETICON
+        IntPtr b = SendMessage(second, 0x007f, (IntPtr)kind, IntPtr.Zero);
+        if (a == IntPtr.Zero || b == IntPtr.Zero) return false;
+        using (var aIcon = System.Drawing.Icon.FromHandle(a))
+        using (var bIcon = System.Drawing.Icon.FromHandle(b))
+        using (var aImage = aIcon.ToBitmap())
+        using (var bImage = bIcon.ToBitmap()) {
+            if (aImage.Size != bImage.Size) return false;
+            for (int y = 0; y < aImage.Height; y++)
+                for (int x = 0; x < aImage.Width; x++)
+                    if (aImage.GetPixel(x, y) != bImage.GetPixel(x, y)) return false;
+            return true;
+        }
+    }
     [StructLayout(LayoutKind.Sequential)] private struct Rect { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
     public static int[] ClientSize(IntPtr hwnd) {
@@ -23,12 +40,13 @@ public static class PilotWindows {
     }
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int capacity);
-    public static IntPtr[] Of(int pid) {
+    public static IntPtr[] Of(int pid) { return Of(pid, true); }
+    public static IntPtr[] Of(int pid, bool visibleOnly) {
         var windows = new List<IntPtr>();
         EnumWindows((hwnd, _) => {
             int owner;
             GetWindowThreadProcessId(hwnd, out owner);
-            if (owner == pid && IsWindowVisible(hwnd) && Title(hwnd) != "") windows.Add(hwnd);
+            if (owner == pid && (!visibleOnly || IsWindowVisible(hwnd)) && Title(hwnd) != "") windows.Add(hwnd);
             return true;
         }, IntPtr.Zero);
         return windows.ToArray();
@@ -211,13 +229,32 @@ try {
         }
         $targets = Invoke-RestMethod "http://127.0.0.1:$ExtensionPort/json" -TimeoutSec 3
         $popup = $targets | Where-Object { $_.title -eq "Pilot probe: Shared" } | Select-Object -First 1
+        $popupHwnd = [PilotWindows]::Of($pilotPid, $false) |
+            Where-Object { [PilotWindows]::Title($_) -eq "Pilot $([char]0x2014) Pilot window probe" } |
+            Select-Object -First 1
+        if (!$popupHwnd -or [PilotWindows]::GetWindow($popupHwnd, 4) -ne $first) {
+            throw "The action popup is not owned by the Pilot window that opened it"
+        }
+        foreach ($kind in 0, 1) {
+            if (![PilotWindows]::IconsMatch($first, $popupHwnd, $kind)) {
+                throw "The action popup does not have the Pilot window icon (kind $kind)"
+            }
+        }
+        Write-Host "PASS the popup belongs to its Pilot window and uses the Pilot icons"
         Wait-For "the popup fits its content" {
             Extension-Evaluate $popup 'Math.abs(innerWidth - 360) <= 1 && Math.abs(innerHeight - 140) <= 1'
         }
+        $before = New-Object W+RECT
+        $after = New-Object W+RECT
+        if (![W]::GetWindowRect($popupHwnd, [ref]$before)) { throw "Could not read the popup position" }
         $null = Extension-Evaluate $popup 'document.body.style.height = "260px"'
         Wait-For "the popup resizes when its content changes" {
             Extension-Evaluate $popup 'Math.abs(innerWidth - 360) <= 1 && Math.abs(innerHeight - 260) <= 1'
         }
+        if (![W]::GetWindowRect($popupHwnd, [ref]$after) -or $before.L -ne $after.L -or $before.T -ne $after.T) {
+            throw "The action popup moved while resizing its contents"
+        }
+        Write-Host "PASS the popup keeps its position while resizing"
         $null = Extension-Evaluate $popup 'document.querySelector("#download").click()' -UserGesture
         $folder = $settings.download_folder
         $hash = (Get-FileHash "$PSScriptRoot\pages\image-test.png").Hash
@@ -226,8 +263,24 @@ try {
             (Test-Path "$folder\popup-blob.txt") -and
             (Get-FileHash "$folder\probe\popup.png").Hash -eq $hash -and
             (Get-FileHash "$folder\probe\worker.png").Hash -eq $hash -and
-            (Get-Content -Raw "$folder\popup-blob.txt") -eq "Pilot popup download"
+                (Get-Content -Raw "$folder\popup-blob.txt") -eq "Pilot popup download"
         }
+        $rejected = Extension-Evaluate $popup '(async () => { try { await chrome.tabs.create({url: "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/options.html"}); return false; } catch (error) { return error.message.includes("cannot be opened in a Pilot tab"); } })()'
+        if (!$rejected) { throw "Pilot did not reject creation of a tab for another extension's internal URL" }
+        Write-Host "PASS the popup cannot create a tab for another extension's internal URL"
+
+        $null = Extension-Evaluate $popup 'document.querySelector("#settings").click()' -UserGesture
+        Wait-For "the popup settings link opens an active tab in the same Pilot window" {
+            $snapshot = Extension-Snapshot
+            $snapshot.tabs.Count -eq 2 -and $snapshot.active.Count -eq 1 -and
+                $snapshot.active[0].title -eq "Pilot probe settings" -and
+                $snapshot.active[0].url -like "chrome-extension://*/options.html" -and
+                $snapshot.active[0].index -eq ($original.active[0].index + 1) -and
+                $snapshot.active[0].windowId -eq $original.active[0].windowId -and
+                [PilotWindows]::Title($first) -eq "Pilot probe settings"
+        }
+        Key $first 0x78 # F9: close the settings tab
+        Wait-For "closing the settings tab returns to the original tab" { [PilotWindows]::Title($first) -eq "Shared" }
     }
     Key $first 0x76 # F7: new window
     Wait-For "a second window opens without taking the restored tab" { [PilotWindows]::Of($pilotPid).Length -eq 2 -and [PilotWindows]::Title($first) -eq "Shared" }

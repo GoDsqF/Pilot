@@ -67,6 +67,14 @@ The CEF branch and commit are the `-Branch` and `-Commit` parameters of `build-c
 defaults match the current `cef` crate, and the top of the script explains how to find them for
 another version. The build connects directly, ignoring a proxy in `HTTPS_PROXY`.
 
+Keep ThinLTO link optimization enabled when updating CEF or porting the build script.
+`Set-LinkOptimization` in `scripts/setup/build-cef.ps1` switches the `libcef` target in
+`cef/BUILD.gn` from `thinlto_optimize_default` to `thinlto_optimize_max`. Before compiling a
+Windows release, check that `gn desc <out-dir> //cef:libcef ldflags` contains `/opt:lldlto=2`
+and does not contain `/opt:lldlto=0`. Enabling an official build alone does not apply this
+optimization to `libcef.dll`; missing it previously required a second link and hurt Blink
+performance.
+
 To try a new Windows CEF distribution alongside an existing one, flatten it into a separate
 folder and point the Pilot build at it:
 
@@ -79,9 +87,10 @@ Excluding the `-Root` folder from Windows Defender scanning speeds the build up 
 That is your call: the scripts never add exclusions themselves.
 
 For extension API development, build with `-ExperimentalExtensions` in a separate CEF
-checkout. This adds basic `chrome.tabs.query` and read-only `chrome.windows` support for Pilot
-windows and enables the Extensions panel, where you can run toolbar actions or request installation
-from a Chrome Web Store item's details page. Chromium shows its own permission confirmation.
+checkout. This adds `chrome.tabs.query`, basic `chrome.tabs.create` for web and same-extension
+pages, and read-only `chrome.windows` support for Pilot windows. The Extensions panel runs
+toolbar actions and can request installation from a Chrome Web Store item's details page.
+Chromium shows its own permission confirmation.
 The regular build still works with stock CEF and does not show the panel. To verify the experimental
 build, run `scripts/tests/run-windows.ps1 -ExtensionPort 9347 -ExtensionActions` with `PILOT_EXE`
 pointing to the experimental bundle and a local HTTP server on port 8765 serving `scripts/tests/pages`.

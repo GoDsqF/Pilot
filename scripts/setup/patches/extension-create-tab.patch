@@ -1,0 +1,20 @@
+--- a/chrome/browser/extensions/api/tabs/tabs_api.cc
++++ b/chrome/browser/extensions/api/tabs/tabs_api.cc
+@@ -927,8 +927,17 @@ ExtensionFunction::ResponseAction TabsCreateFunction::Run() {
+   // We didn't find a browser. Bail.
+   // TODO(https://crbug.com/468223125): This isn't consistent, since sometimes
+   // we *will* create a new browser below.
+   if (!browser) {
++    auto pilot_tab = pilot::CreateTab(
++        this, create_properties,
++        original_url_ ? validated_url_ : GURL(url::kAboutBlankURL));
++    if (pilot_tab) {
++      if (!pilot_tab->has_value()) {
++        return RespondNow(Error(pilot_tab->error()));
++      }
++      return RespondNow(WithArguments(pilot_tab->value().ToValue()));
++    }
+     if (error.empty()) {
+       error = ExtensionTabUtil::kTabStripNotEditableError;
+     }
+     return RespondNow(Error(std::move(error)));

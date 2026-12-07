@@ -50,8 +50,8 @@ pub enum Command {
         opener: Option<TabId>,
     },
     NewWindow(Option<SpaceId>),
-    OpenExtensions,
-    RunExtension { tab: TabId, id: String },
+    OpenExtensions(egui::Rect),
+    RunExtension { tab: TabId, id: String, anchor: egui::Rect },
     InstallExtension(String),
     ExtensionInstallFinished(bool),
     /// Панель новой вкладки по центру окна: вкладка появится после ввода.
@@ -254,6 +254,8 @@ pub enum AppEvent {
     TabsChanged,
     /// У вкладки появилась страница CEF (`on_after_created`): DevTools ей уже можно писать.
     BrowserReady(TabId),
+    #[cfg(target_os = "windows")]
+    ExtensionTabOpened(TabId),
     TabClosed(u64),
     /// Новый кадр страницы.
     RefreshWindows,
@@ -331,6 +333,8 @@ pub enum AppEvent {
 impl AppEvent {
     pub fn source_tab(&self) -> Option<TabId> {
         match self {
+            #[cfg(target_os = "windows")]
+            Self::ExtensionTabOpened(tab) => Some(*tab),
             Self::PageFrame(tab) | Self::ImeCaret(tab) | Self::StartDrag(tab) | Self::BrowserReady(tab) | Self::Blocked(tab) | Self::World(tab)
             | Self::Favicon(tab, _) | Self::Cursor(tab, _) | Self::Tooltip(tab, _)
             | Self::Fullscreen(tab, _) | Self::Scriptlet(tab, _) | Self::Renavigate(tab, _)
@@ -714,7 +718,37 @@ impl Tabs {
         self.list.iter().filter(|tab| self.shows(tab))
     }
 
-    /// В пространство `id`; активной станет та, что была в нём активной, иначе первая его вкладка.
+    fn extension_browser(&self, tab: &Tab) -> Option<Browser> {
+        if self.private || tab.private || tab.owner != self.window || tab.space != self.space {
+            return None;
+        }
+        tab.live_browser()
+    }
+
+    fn extension_tabs(&self) -> impl Iterator<Item = (i32, bool, bool)> + '_ {
+        self.list.iter().filter_map(|tab| {
+            let browser = self.extension_browser(tab)?;
+            Some((browser.identifier(), self.active == Some(tab.id), tab.pin.is_some()))
+        })
+    }
+
+    #[cfg(target_os = "windows")]
+    fn extension_tab_position(&self, section: Section, index: Option<usize>) -> usize {
+        let end = self.section_end(section);
+        let Some(index) = index else { return end };
+        let mut live = self.list.iter().filter(|tab| self.extension_browser(tab).is_some());
+        let at = if let Some(next) = live.nth(index) {
+            self.position(self.group(next.id)[0]).unwrap_or(end)
+        } else {
+            self.list.iter().rposition(|tab| self.extension_browser(tab).is_some()).map_or(end, |at| {
+                let group = self.group(self.list[at].id);
+                group.last().and_then(|id| self.position(*id)).map_or(end, |at| at + 1)
+            })
+        };
+        at.clamp(self.list.partition_point(|tab| tab.section() < section), end)
+    }
+
+    /// В пространство `id`; возвращаемся к прежней вкладке, только если её страницы уже открыты.
     fn select_space(&mut self, id: SpaceId) {
         if self.private || id == self.space || !self.spaces.iter().any(|space| space.id == id) {
             return;
@@ -727,8 +761,14 @@ impl Tabs {
             self.space_active.insert(self.space, active);
         }
         self.space = id;
-        let remembered = self.space_active.remove(&id).filter(|&tab| self.available(tab) && self.shown().any(|shown| shown.id == tab));
-        self.active = remembered.or_else(|| self.shown().find(|tab| tab.section() != Section::Favorite && self.available(tab.id)).map(|tab| tab.id));
+        self.active = self.space_active.remove(&id).filter(|&active| {
+            self.available(active) && self.group(active).into_iter().all(|pane| {
+                self.shown().any(|tab| {
+                    tab.id == pane && tab.space == id && !tab.sleeping()
+                        && !tab.close_requested && !tab.restarting && !tab.changing_space
+                })
+            })
+        });
     }
 
     fn space_index(&self, id: SpaceId) -> Option<usize> {
@@ -1175,6 +1215,7 @@ impl Tabs {
 pub struct Engine {
     proxy: EventLoopProxy<AppEvent>,
     tabs: Mutex<Tabs>,
+    tabs_changed_pending: AtomicBool,
     cef_root: PathBuf,
     space_contexts: Mutex<HashMap<SpaceId, RequestContext>>,
     profile_prefs: Arc<Mutex<ProfilePrefs>>,
@@ -1195,6 +1236,7 @@ impl Engine {
         Arc::new(Self {
             proxy,
             tabs: Mutex::default(),
+            tabs_changed_pending: AtomicBool::new(false),
             cef_root,
             space_contexts: Mutex::default(),
             profile_prefs: Arc::default(),
@@ -1263,11 +1305,7 @@ impl Engine {
     }
 
     pub fn extension_tabs(&self) -> Vec<(i32, bool, bool)> {
-        let tabs = self.tabs();
-        if tabs.private { return Vec::new(); }
-        tabs.list.iter().filter(|tab| !tab.private && tab.owner == tabs.window && tab.space == tabs.space)
-            .filter_map(|tab| Some((tab.live_browser()?.identifier(), tabs.active == Some(tab.id), tab.pin.is_some())))
-            .collect()
+        self.tabs().extension_tabs().collect()
     }
 
     pub fn forget_window(&self, closed: u64) {
@@ -1292,8 +1330,18 @@ impl Engine {
     }
 
     fn notify(&self, event: AppEvent) {
+        // Заголовок, URL и загрузка меняются почти вместе. Пока обновление уже
+        // в очереди, оно прочитает последнее состояние вкладок сразу для всех окон.
+        if matches!(event, AppEvent::TabsChanged) && self.tabs_changed_pending.swap(true, Ordering::Relaxed) {
+            return;
+        }
         // Ошибка только одна: цикл событий уже завершён.
         let _ = self.proxy.send_event(event);
+    }
+
+    pub fn acknowledge_tabs_changed(&self) {
+        // Сбрасываем до чтения вкладок: изменения во время обновления поставят новое событие.
+        self.tabs_changed_pending.store(false, Ordering::Relaxed);
     }
 
     /// Вопрос странице — в интерфейс; ответ придёт `answer`.
@@ -1547,6 +1595,85 @@ impl Engine {
             }
         }
         self.notify(AppEvent::TabsChanged);
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn create_extension_tab(
+        self: &Arc<Self>, window: u64, source: i32, url: &str, index: Option<usize>,
+        active: bool, pinned: bool, focused: bool,
+    ) -> Option<i32> {
+        let osr = self.osr()?;
+        let bridge = super::platform::ExtensionWindows::get()?;
+        let (id, host, space, minutes) = {
+            let mut tabs = self.tabs();
+            let previous = tabs.window;
+            if tabs.exiting || (window != previous && !tabs.windows.contains_key(&window)) {
+                return None;
+            }
+            tabs.use_window(window);
+            let opener = tabs.list.iter().find_map(|tab| {
+                let browser = tabs.extension_browser(tab)?;
+                if browser.identifier() != source {
+                    return None;
+                }
+                Some((tab.id, browser.host()?))
+            });
+            let Some((opener, host)) = opener else {
+                tabs.use_window(previous);
+                return None;
+            };
+            let id = tabs.allocate_id();
+            let pin = pinned.then(|| Pin { url: url.to_owned(), title: String::new(), favorite: false, row: false });
+            let mut tab = Tab::new(id, url, "", pin, tabs.clock);
+            tab.owner = window;
+            tab.space = tabs.space;
+            tab.opener = Some(opener);
+            tab.creating = true;
+            tab.page.loading = true;
+            // Extension indices count live tabs; sections and split rows keep their order.
+            let position = tabs.extension_tab_position(tab.section(), index);
+            let space = tab.space;
+            let minutes = tabs.site_time_offset(space, false);
+            tabs.list.insert(position, tab);
+            tabs.use_window(previous);
+            (id, host, space, minutes)
+        };
+
+        let (window_info, settings) = page_setup(osr, host.window_handle());
+        let mut client = PilotClient::new(self.clone(), id, false, space);
+        let mut extra_info = super::site_clock::browser_info(minutes);
+        // tabs.create must return a real Chromium tab ID, also for background tabs.
+        let browser = host.request_context().and_then(|mut context| {
+            browser_host_create_browser_sync(
+                Some(&window_info), Some(&mut client), Some(&CefString::from(url)),
+                Some(&settings), extra_info.as_mut(), Some(&mut context),
+            )
+        });
+        let mut tabs = self.tabs();
+        let Some(browser) = browser else {
+            if let Some(position) = tabs.position(id) {
+                tabs.list.remove(position);
+            }
+            return None;
+        };
+        let previous = tabs.window;
+        tabs.use_window(window);
+        let selected = active || tabs.active.is_none();
+        if selected {
+            let (clock, previous_active) = (tabs.clock, tabs.active);
+            if let Some(tab) = previous_active.and_then(|tab| tabs.get_mut(tab)) {
+                tab.used = clock;
+            }
+            tabs.active = Some(id);
+        }
+        // Publish before Chromium builds its response or handles a follow-up query.
+        bridge.publish(window, focused, false, tabs.extension_tabs());
+        tabs.use_window(previous);
+        drop(tabs);
+        if selected {
+            self.notify(AppEvent::ExtensionTabOpened(id));
+        }
+        Some(browser.identifier())
     }
 
     pub fn select(&self, id: TabId) {
@@ -3437,9 +3564,11 @@ mod tests {
         tabs.spaces.push(Space { id: 1, name: "Дом".into(), color: 2, site_time_offset_minutes: 0 });
         let favorite = Pin { url: "https://mail.test/".into(), title: "Mail".into(), favorite: true, row: false };
         tabs.list.push(Tab::new(0, "https://mail.test/", "", Some(favorite), 0));
-        for (id, space) in [(1, 0), (2, 1), (3, 0), (4, 1)] {
-            let mut tab = Tab::new(id, "https://a.test/", "", None, 0);
+        for (id, space) in [(2, 1), (1, 0), (3, 0), (4, 1)] {
+            let pin = (id == 2).then(|| Pin { url: "https://a.test/".into(), title: "Pinned".into(), favorite: false, row: false });
+            let mut tab = Tab::new(id, "https://a.test/", "", pin, 0);
             tab.space = space;
+            tab.creating = id == 3;
             tabs.list.push(tab);
         }
         let shown = |tabs: &Tabs| tabs.shown().map(|tab| tab.id).collect::<Vec<_>>();
@@ -3447,10 +3576,9 @@ mod tests {
         assert_eq!(shown(&tabs), [0, 1, 3]);
         tabs.select_space(1);
         assert_eq!(shown(&tabs), [0, 2, 4], "favorites in every space");
-        assert_eq!(tabs.active, Some(2), "first tab of a space seen for the first time, not a favorite");
-        tabs.active = Some(4);
+        assert_eq!(tabs.active, None, "the first pinned tab isn't opened automatically");
         tabs.select_space(0);
-        assert_eq!(tabs.active, Some(3), "each space remembers its tab");
+        assert_eq!(tabs.active, Some(3), "return to the page that was already opening");
         tabs.remove(3);
         assert_eq!(tabs.active, Some(1), "neighbour in the same space");
 
@@ -3477,8 +3605,10 @@ mod tests {
         assert_eq!(tabs.space, 1);
         assert_eq!(tabs.list[tabs.position(tabs.active.unwrap()).unwrap()].page.url, "https://h.test/");
         assert_eq!(tabs.list.iter().find(|tab| tab.page.url == "https://lost.test/").unwrap().space, 1, "unknown space: the last one");
+        let remembered = tabs.space_active[&0];
+        assert_eq!(tabs.list[tabs.position(remembered).unwrap()].page.url, "https://x.test/");
         tabs.select_space(0);
-        assert_eq!(tabs.list[tabs.position(tabs.active.unwrap()).unwrap()].page.url, "https://x.test/");
+        assert_eq!(tabs.active, None, "a remembered sleeping tab stays asleep");
         assert!(tabs.list.iter().all(|tab| tab.section() == Section::Normal));
     }
 
@@ -3506,7 +3636,8 @@ mod tests {
         assert_eq!(tabs.site_time_offset(tabs.list[1].space, false), 0);
         assert_eq!(tabs.site_time_offset(tabs.list[0].space, true), 0);
         tabs.select_space(4);
-        assert_eq!(tabs.active, Some(tabs.list[0].id));
+        assert_eq!(tabs.space, 4);
+        assert!(tabs.shown().map(|tab| tab.id).eq([tabs.list[0].id]));
     }
 
     #[test]
@@ -3580,9 +3711,11 @@ mod tests {
         for id in 1..=3 {
             let mut tab = Tab::new(id, "https://a.test/", "", None, 0);
             tab.space = 1;
+            tab.creating = true;
             tabs.list.push(tab);
         }
         tabs.select_space(1);
+        tabs.active = Some(1);
         assert!(tabs.split_with(2));
         tabs.claim_panes();
 
@@ -3590,13 +3723,13 @@ mod tests {
         assert_eq!(tabs.shown().count(), 3);
         assert!(tabs.panes().is_empty(), "opening a window doesn't steal a page");
         tabs.select_space(0);
+        tabs.space_active.insert(1, 1);
         tabs.select_space(1);
-        assert_eq!(tabs.active, Some(3), "space chooses a tab not already on screen");
-        tabs.claim_panes();
+        assert_eq!(tabs.active, None, "switching spaces doesn't steal a remembered split");
         tabs.active = Some(1); // Explicit click on a panel of the split.
         tabs.claim_panes();
         assert_eq!(tabs.panes(), [(1, 0.5), (2, 0.5)]);
-        assert!(tabs.list.iter().all(|tab| tab.owner == 1));
+        assert!(tabs.list.iter().map(|tab| tab.owner).eq([1, 1, 0]));
         tabs.use_window(0);
         assert_eq!(tabs.space, 1);
         assert!(tabs.panes().is_empty(), "the split is no longer in the first window");
@@ -3831,7 +3964,13 @@ mod tests {
         assert_eq!(tabs.active, Some(9), "the next row of this space");
         assert!(tabs.list.iter().filter(|tab| tab.space == 1).map(|tab| tab.id).eq([2, 3]));
         tabs.select_space(1);
+        assert!(tabs.panes().is_empty(), "moving a split doesn't open it");
+        tabs.active = Some(3);
         assert_eq!(tabs.panes().len(), 2);
+        tabs.get_mut(3).unwrap().creating = true;
+        tabs.select_space(0);
+        tabs.select_space(1);
+        assert!(tabs.panes().is_empty(), "a remembered split doesn't wake a sleeping pane");
     }
 
     #[test]

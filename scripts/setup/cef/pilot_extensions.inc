@@ -10,6 +10,8 @@
 #include "extensions/browser/extension_action.h"
 #include "extensions/browser/extension_action_manager.h"
 #include "extensions/browser/extension_registry.h"
+#include "url/origin.h"
+#include "url/url_constants.h"
 
 namespace cef {
 content::WebContents* GetPilotAlloyContents(int browser_id);
@@ -29,6 +31,7 @@ struct Window {
   bool focused = false;
   bool private_mode = false;
   std::map<int, Tab> tabs;
+  base::WeakPtr<content::WebContents> action_popup;
 
   bool VisibleTo(ExtensionFunction* function) const {
     return !private_mode && std::ranges::any_of(tabs, [&](const auto& entry) {
@@ -81,6 +84,23 @@ extern "C" __declspec(dllexport) void pilot_extension_tab_v1(
     session->SetWindowID(state.id);
   }
   state.tabs[browser_id] = {contents->GetWeakPtr(), index, !!active, !!pinned};
+}
+
+extern "C" __declspec(dllexport) void pilot_extension_popup_v1(
+    uint64_t window, int browser_id) {
+  auto state = Windows().find(window);
+  auto* contents = NormalContents(browser_id);
+  if (state != Windows().end() && !state->second.private_mode && contents) {
+    state->second.action_popup = contents->GetWeakPtr();
+  }
+}
+
+using CreateTabCallback = int (*)(uint64_t, int, const char*, int, int, int, int);
+CreateTabCallback create_tab = nullptr;
+
+extern "C" __declspec(dllexport) void pilot_extension_create_tab_v1(
+    CreateTabCallback callback) {
+  create_tab = callback;
 }
 
 using ItemCallback = void (*)(void*, const char*, const char*);
@@ -150,6 +170,80 @@ api::tabs::Tab Describe(ExtensionFunction* function, const Window& window,
   result.highlighted = result.selected = result.active = tab.active;
   result.pinned = tab.pinned;
   return result;
+}
+
+std::optional<base::expected<api::tabs::Tab, std::string>> CreateTab(
+    ExtensionFunction* function,
+    const api::tabs::Create::Params::CreateProperties& properties,
+    const GURL& target_url) {
+  if (!create_tab || !function->extension() ||
+      function->browser_context()->IsOffTheRecord()) {
+    return std::nullopt;
+  }
+
+  const int window_id =
+      properties.window_id.value_or(extension_misc::kCurrentWindowId);
+  const bool current = window_id == extension_misc::kCurrentWindowId;
+  const auto* sender = function->GetSenderWebContents();
+  auto target = Windows().end();
+  int source_browser = 0;
+  int best_priority = -1;
+  for (auto it = Windows().begin(); it != Windows().end(); ++it) {
+    const auto& window = it->second;
+    if (!window.VisibleTo(function) ||
+        (!current && window.id.id() != window_id)) {
+      continue;
+    }
+    const bool from_popup = sender && sender == window.action_popup.get();
+    for (const auto& [browser_id, tab] : window.tabs) {
+      auto* contents = tab.contents.get();
+      if (!contents ||
+          contents->GetBrowserContext() != function->browser_context()) {
+        continue;
+      }
+      // Prefer the caller's window and tab, then the last focused window.
+      const int priority = contents == sender ? 6
+          : from_popup ? 4 + tab.active : 2 * window.focused + tab.active;
+      if (priority > best_priority) {
+        target = it;
+        source_browser = browser_id;
+        best_priority = priority;
+      }
+    }
+  }
+  if (target == Windows().end()) {
+    return std::nullopt;
+  }
+  if (properties.opener_tab_id || properties.split_with_tab_id) {
+    return base::unexpected(
+        "Pilot does not support openerTabId or splitWithTabId in tabs.create.");
+  }
+  // Pilot starts a browser-initiated navigation. Do not let it load another
+  // extension's pages or browser-internal and local URLs on the caller's behalf.
+  if (!target_url.SchemeIsHTTPOrHTTPS() &&
+      target_url != GURL(url::kAboutBlankURL) &&
+      !(target_url.SchemeIs(kExtensionScheme) &&
+        url::Origin::Create(target_url) == function->extension()->origin())) {
+    return base::unexpected("This URL cannot be opened in a Pilot tab.");
+  }
+
+  const uint64_t serial = target->first;
+  const bool active =
+      properties.active.value_or(properties.selected.value_or(true));
+  // The callback republishes the tab snapshot, so look up the result afresh.
+  const int browser_id =
+      create_tab(serial, source_browser, target_url.spec().c_str(),
+                 properties.index.value_or(-1), active,
+                 properties.pinned.value_or(false), target->second.focused);
+  const auto window = Windows().find(serial);
+  if (window != Windows().end()) {
+    const auto tab = window->second.tabs.find(browser_id);
+    if (tab != window->second.tabs.end() && tab->second.contents &&
+        tab->second.contents->GetBrowserContext() == function->browser_context()) {
+      return Describe(function, window->second, tab->second);
+    }
+  }
+  return base::unexpected("Pilot could not open the tab.");
 }
 
 void AppendTabs(ExtensionFunction* function, const api::tabs::Query::Params::QueryInfo& query,
