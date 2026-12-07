@@ -152,6 +152,9 @@ Environment variables that help during development (full list: `git grep PILOT_`
 
 ## Releasing (maintainers)
 
+Build all installers intended for installation or distribution in GitLab CI, including betas.
+Local builds and installers are for development and testing only.
+
 1. Update the workspace version and `Cargo.lock`. Commit and merge the release changes into
    GitLab's `main`, including for beta releases. The tag may point to a commit on the release
    branch, as long as that exact commit is included in `main` (use a regular merge or fast-forward).
@@ -172,7 +175,6 @@ For CI, protect the `v*` tags so only maintainers can create them. Configure
 signing key as a masked, protected GitLab File variable `PILOT_UPDATE_SIGNING_KEY` scoped to
 `windows-release`. The signer rejects keys that do not match the updater's public key.
 
-To test packaging without publishing, run a branch pipeline with `PILOT_BUILD_INSTALLER=1`
-and the two CEF variables. For a local fallback, build with `scripts\build-installer.cmd final`,
-then run `scripts/release.sh <notes.md>` from WSL with English release notes, the local signing
-key, and `GITLAB_TOKEN_FILE`.
+To build an installer without publishing an update, run a GitLab branch pipeline with
+`PILOT_BUILD_INSTALLER=1` and the two CEF variables. The `windows-installer` job provides
+the download URL and SHA-256.

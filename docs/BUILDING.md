@@ -123,7 +123,10 @@ scripts\cargo.cmd check -p pilot
 scripts\cargo.cmd test -p pilot
 ```
 
-## Installer
+## Local test installer
+
+Build installers for installation or distribution in GitLab CI. Use the local installer to
+test installation during development.
 
 You need [Inno Setup 6](https://jrsoftware.org/isinfo.php):
 `winget install -e --id JRSoftware.InnoSetup --scope user`.
@@ -134,9 +137,8 @@ scripts\build-installer.cmd
 
 The script makes a release build and puts the installer at
 `target\installer\Pilot-<version>-setup.exe`. Without arguments the version gets a
-`-dev.<date>.<time>` suffix, so test builds install over each other. With `final` the version
-is taken from `Cargo.toml` as is (for a release). With `nobuild` the installer is made from an
-existing `target\bundle-release`.
+`-dev.<date>.<time>` suffix, so test builds install over each other. Use `final` to test with
+the exact version from `Cargo.toml`, or `nobuild` to package an existing `target\bundle-release`.
 
 ## GitLab: build a Windows bundle on Linux
 
@@ -144,7 +146,8 @@ The manual `windows-bundle` job needs a Linux x86-64 Docker runner that allows t
 `rust:1.100-trixie` image.
 It cross-compiles Pilot with `cargo-xwin` and LLVM 19 using a prebuilt Windows CEF with the
 Pilot extension bridge. It does not build Chromium. A branch pipeline with
-`PILOT_BUILD_INSTALLER=1` also runs `windows-installer` to package the bundle under Wine.
+`PILOT_BUILD_INSTALLER=1` also runs `windows-installer` to package the bundle under Wine and
+puts the installer URL and SHA-256 in the job artifacts.
 Protected release tags run both jobs and then publish the signed update (see
 [Releasing](../CONTRIBUTING.md#releasing-maintainers)).
 
