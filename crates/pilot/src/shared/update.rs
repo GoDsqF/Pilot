@@ -613,14 +613,14 @@ mod tests {
     #[test]
     fn published_release_verifies() {
         let manifest: Manifest = serde_json::from_str(
-            r#"{"file": "Pilot-1.0.4-beta.3-setup.exe",
-                "sha256": "032d103084cb73d9e568e1503207a088228ea36f112d6e86ceb738ccbc6381ad",
-                "signature": "44649135a79cf59bb6313e1c241d60fbad4da4fb5f458200d680e954bd129325925bc9ab5406f922ee099c14a48853047014758300e4cd4d0b8fb1624afdf305",
-                "size": 152180999, "version": "1.0.4-beta.3"}"#,
+            r#"{"file": "Pilot-2.0.0-beta-setup.exe",
+                "sha256": "89b9ee6a90eb42efee2473aa48f276bd4e9910d7c746406db3add1e353417bd7",
+                "signature": "d8169f91aa02ae234af4f66e9b8a98d6a7e547a911d458709a482ee4c54b9e7c75075e892f4bc2fa8e4e55208c2bb99099d15e23d9d926f965e7cbcf2554fc08",
+                "size": 156294615, "version": "2.0.0-beta"}"#,
         )
         .unwrap();
         assert!(verify_with(&manifest, PUBLIC_KEY));
-        assert!(!verify_with(&Manifest { version: "1.0.4".into(), ..manifest }, PUBLIC_KEY));
+        assert!(!verify_with(&Manifest { version: "2.0.0".into(), ..manifest }, PUBLIC_KEY));
     }
 
     #[test]
