@@ -279,6 +279,19 @@ try {
                 $snapshot.active[0].windowId -eq $original.active[0].windowId -and
                 [PilotWindows]::Title($first) -eq "Pilot probe settings"
         }
+        $targets = Invoke-RestMethod "http://127.0.0.1:$ExtensionPort/json" -TimeoutSec 3
+        $options = $targets | Where-Object { $_.url -like "chrome-extension://*/options.html" } | Select-Object -First 1
+        $gestureRequired = Extension-Evaluate $options '(async () => { try { await chrome.permissions.request({permissions: ["storage"]}); return false; } catch (error) { return error.message.includes("user gesture"); } })()'
+        if (!$gestureRequired) { throw "The extension could request permissions without a user gesture" }
+        $hasStorage = 'chrome.permissions.contains({permissions: ["storage"]})'
+        if (Extension-Evaluate $options $hasStorage) { throw "The optional storage permission was granted before the request" }
+        $granted = Extension-Evaluate $options 'chrome.permissions.request({permissions: ["storage"]})' -UserGesture
+        if (!$granted -or !(Extension-Evaluate $options $hasStorage)) {
+            throw "The extension could not obtain its optional storage permission from the active settings tab"
+        }
+        $unlistedRejected = Extension-Evaluate $options '(async () => { try { await chrome.permissions.request({origins: ["https://example.test/*"]}); return false; } catch (error) { return error.message.includes("specified in the manifest"); } })()' -UserGesture
+        if (!$unlistedRejected) { throw "The extension could request an origin absent from its manifest" }
+        Write-Host "PASS the extension can request permissions in its settings tab, subject to Chromium's checks"
         Key $first 0x78 # F9: close the settings tab
         Wait-For "closing the settings tab returns to the original tab" { [PilotWindows]::Title($first) -eq "Shared" }
     }

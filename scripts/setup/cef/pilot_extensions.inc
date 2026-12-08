@@ -291,6 +291,26 @@ void AppendTabs(ExtensionFunction* function, const api::tabs::Query::Params::Que
   }
 }
 
+bool CanShowWindowlessPermissionPrompt(ExtensionFunction& function) {
+  auto* contents = function.GetSenderWebContents();
+  if (!contents || !function.extension() ||
+      contents->GetBrowserContext() != function.browser_context() ||
+      contents->GetBrowserContext()->IsOffTheRecord() ||
+      url::Origin::Create(contents->GetLastCommittedURL()) !=
+          function.extension()->origin()) {
+    return false;
+  }
+
+  return std::ranges::any_of(Windows(), [contents](const auto& entry) {
+    const auto& window = entry.second;
+    return window.focused && !window.private_mode &&
+           std::ranges::any_of(window.tabs, [contents](const auto& tab_entry) {
+             const auto& tab = tab_entry.second;
+             return tab.active && tab.contents.get() == contents;
+           });
+  });
+}
+
 base::ListValue WindowList(ExtensionFunction* function, int id, bool populate,
                            WindowController::TypeFilter types) {
   base::ListValue result;

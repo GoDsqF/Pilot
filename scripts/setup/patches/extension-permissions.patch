@@ -1,0 +1,23 @@
+--- a/extensions/browser/api/permissions/permissions_api.cc
++++ b/extensions/browser/api/permissions/permissions_api.cc
+@@ -37,5 +37,10 @@
+ namespace extensions {
+
++namespace pilot {
++// Implemented by Pilot's window bridge, compiled into the Windows CEF engine.
++bool CanShowWindowlessPermissionPrompt(ExtensionFunction& function);
++}  // namespace pilot
++
+ using api::permissions::Permissions;
+ using permissions_api_helpers::UnpackPermissionSetResult;
+
+@@ -323,5 +328,8 @@ ExtensionFunction::ResponseAction PermissionsRequestFunction::Run() {
+   gfx::NativeWindow native_window =
+       ExtensionsBrowserClient::Get()->GetNativeWindowForFunction(*this);
+-  if (!native_window && g_dialog_action == DialogAction::kDefault) {
++  // Pilot's visible tabs are windowless Chromium surfaces. The standard Views
++  // permissions prompt can open as a standalone dialog for the active tab.
++  if (!native_window && g_dialog_action == DialogAction::kDefault &&
++      !pilot::CanShowWindowlessPermissionPrompt(*this)) {
+     return RespondNow(Error("Could not find an active window."));
+   }

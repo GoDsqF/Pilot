@@ -90,7 +90,9 @@ For extension API development, build with `-ExperimentalExtensions` in a separat
 checkout. This adds `chrome.tabs.query`, basic `chrome.tabs.create` for web and same-extension
 pages, and read-only `chrome.windows` support for Pilot windows. The Extensions panel runs
 toolbar actions and can request installation from a Chrome Web Store item's details page.
-Chromium shows its own permission confirmation.
+Chromium handles the confirmation for installation and optional permission requests. An extension
+can request optional permissions from its own page when it is the active tab in the focused Pilot
+window.
 The regular build still works with stock CEF and does not show the panel. To verify the experimental
 build, run `scripts/tests/run-windows.ps1 -ExtensionPort 9347 -ExtensionActions` with `PILOT_EXE`
 pointing to the experimental bundle and a local HTTP server on port 8765 serving `scripts/tests/pages`.

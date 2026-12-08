@@ -3,6 +3,7 @@
   "name": "Pilot window probe",
   "version": "1.0",
   "permissions": ["tabs", "downloads"],
+  "optional_permissions": ["storage"],
   "action": { "default_popup": "popup.html" },
   "options_ui": { "page": "options.html", "open_in_tab": true },
   "background": { "service_worker": "probe.js" }
