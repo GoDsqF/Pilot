@@ -9,7 +9,7 @@ use super::permissions;
 use super::settings::Settings;
 use super::shield::Verdict;
 use cef::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::c_int;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -775,13 +775,6 @@ impl Tabs {
         self.spaces.iter().position(|space| space.id == id)
     }
 
-    fn site_time_offset(&self, space: SpaceId, private: bool) -> i32 {
-        if private {
-            return 0;
-        }
-        self.spaces.iter().find(|item| item.id == space).map_or(0, |item| item.site_time_offset_minutes)
-    }
-
     /// Обычные: их помнит сессия, на них вернёт выход из инкогнито.
     fn normal_active(&self) -> Option<TabId> {
         if self.private { self.other_active } else { self.active }
@@ -1071,28 +1064,16 @@ impl Tabs {
     /// Вкладки сессии, спящими.
     fn restore(&mut self, session: Session, allowed: impl Fn(&str) -> bool) {
         if !session.spaces.is_empty() {
-            let mut used = HashSet::new();
-            let ids: Vec<_> = session.spaces.iter().enumerate().map(|(index, saved)| {
-                let id = saved.id.unwrap_or(index as SpaceId);
-                used.insert(id).then_some(id)
-            }).collect();
-            let mut next = session.next_space.unwrap_or(1).max(used.iter().max().copied().unwrap_or(0) + 1);
+            let (ids, next) = session.space_ids();
             self.spaces = session
                 .spaces
                 .iter()
                 .zip(ids)
-                .map(|(saved, id)| {
-                    let id = id.unwrap_or_else(|| {
-                        let id = next;
-                        next += 1;
-                        id
-                    });
-                    Space {
-                        id,
-                        name: saved.name.clone(),
-                        color: saved.color,
-                        site_time_offset_minutes: super::site_clock::offset(saved.site_time_offset_minutes).unwrap_or(0),
-                    }
+                .map(|(saved, id)| Space {
+                    id,
+                    name: saved.name.clone(),
+                    color: saved.color,
+                    site_time_offset_minutes: super::site_clock::offset(saved.site_time_offset_minutes).unwrap_or(0),
                 })
                 .collect();
             self.next_space = next;
@@ -1217,6 +1198,8 @@ pub struct Engine {
     tabs: Mutex<Tabs>,
     tabs_changed_pending: AtomicBool,
     cef_root: PathBuf,
+    // Renderer time zones use a snapshot taken before Chromium starts.
+    site_time_offsets: HashMap<SpaceId, i32>,
     space_contexts: Mutex<HashMap<SpaceId, RequestContext>>,
     profile_prefs: Arc<Mutex<ProfilePrefs>>,
     download_ids: Mutex<HashMap<(SpaceId, u32), u32>>,
@@ -1232,12 +1215,13 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(proxy: EventLoopProxy<AppEvent>, cef_root: PathBuf) -> Arc<Self> {
+    pub fn new(proxy: EventLoopProxy<AppEvent>, cef_root: PathBuf, site_time_offsets: HashMap<SpaceId, i32>) -> Arc<Self> {
         Arc::new(Self {
             proxy,
             tabs: Mutex::default(),
             tabs_changed_pending: AtomicBool::new(false),
             cef_root,
+            site_time_offsets,
             space_contexts: Mutex::default(),
             profile_prefs: Arc::default(),
             download_ids: Mutex::default(),
@@ -1247,6 +1231,13 @@ impl Engine {
             global_prefs_ready: AtomicBool::new(false),
             osr: OnceLock::new(),
         })
+    }
+
+    fn site_time_offset(&self, space: SpaceId, private: bool) -> i32 {
+        if private {
+            return 0;
+        }
+        self.site_time_offsets.get(&space).copied().unwrap_or(0)
     }
 
     pub fn use_window(&self, window: u64) {
@@ -1568,7 +1559,7 @@ impl Engine {
             tab.creating = true;
             tab.page.loading = true;
             let (url, private, space) = (tab.page.url.clone(), tab.private, tab.space);
-            (url, private, space, tabs.site_time_offset(space, private))
+            (url, private, space, self.site_time_offset(space, private))
         };
 
         let (window_info, settings) = page_setup(osr, parent);
@@ -1633,7 +1624,7 @@ impl Engine {
             // Extension indices count live tabs; sections and split rows keep their order.
             let position = tabs.extension_tab_position(tab.section(), index);
             let space = tab.space;
-            let minutes = tabs.site_time_offset(space, false);
+            let minutes = self.site_time_offset(space, false);
             tabs.list.insert(position, tab);
             tabs.use_window(previous);
             (id, host, space, minutes)
@@ -2204,8 +2195,12 @@ impl Engine {
         Some(context)
     }
 
+    pub fn space_profile_name(space: SpaceId) -> String {
+        if space == 0 { "Default".to_owned() } else { format!("Space-{space}") }
+    }
+
     fn space_path(&self, space: SpaceId) -> PathBuf {
-        self.cef_root.join(format!("Space-{space}"))
+        self.cef_root.join(Self::space_profile_name(space))
     }
 
     fn space_context(&self, space: SpaceId) -> Option<RequestContext> {
@@ -3240,7 +3235,7 @@ wrap_life_span_handler! {
                     let private = self.engine.is_private_tab(id);
                     *client = Some(PilotClient::new(self.engine.clone(), id, private, self.space));
                     if let Some(extra_info) = extra_info {
-                        let minutes = self.engine.tabs().site_time_offset(self.space, private);
+                        let minutes = self.engine.site_time_offset(self.space, private);
                         *extra_info = super::site_clock::browser_info(minutes);
                     }
                     return 0;
@@ -3632,9 +3627,8 @@ mod tests {
         assert_eq!(tabs.space, 7);
         assert_eq!(tabs.list[0].space, 4);
         assert_eq!(tabs.list[1].space, 7);
-        assert_eq!(tabs.site_time_offset(tabs.list[0].space, false), 90);
-        assert_eq!(tabs.site_time_offset(tabs.list[1].space, false), 0);
-        assert_eq!(tabs.site_time_offset(tabs.list[0].space, true), 0);
+        assert_eq!(tabs.spaces[0].site_time_offset_minutes, 90);
+        assert_eq!(tabs.spaces[1].site_time_offset_minutes, 0);
         tabs.select_space(4);
         assert_eq!(tabs.space, 4);
         assert!(tabs.shown().map(|tab| tab.id).eq([tabs.list[0].id]));

@@ -1,0 +1,108 @@
+diff --git a/libcef/browser/chrome/chrome_content_browser_client_cef.cc b/libcef/browser/chrome/chrome_content_browser_client_cef.cc
+--- a/libcef/browser/chrome/chrome_content_browser_client_cef.cc
++++ b/libcef/browser/chrome/chrome_content_browser_client_cef.cc
+@@ -8,5 +8,8 @@
+ #include <tuple>
+
+ #include "base/command_line.h"
++#include "base/json/json_reader.h"
+ #include "base/path_service.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/time/time.h"
+ #include "cef/include/wrapper/cef_library_loader.h"
+@@ -37,3 +40,4 @@
+ #include "components/performance_manager/embedder/performance_manager_registry.h"
++#include "content/public/browser/browser_context.h"
+ #include "content/public/browser/client_certificate_delegate.h"
+ #include "content/public/browser/navigation_throttle.h"
+@@ -48,3 +52,4 @@
+ #include "third_party/blink/public/common/web_preferences/web_preferences.h"
+ #include "third_party/blink/public/mojom/loader/resource_load_info.mojom-shared.h"
++#include "third_party/icu/source/i18n/unicode/timezone.h"
+
+@@ -66,4 +71,58 @@
+ namespace {
+
++// An offset does not identify a city. Use stable IANA zones, and choose
++// Singapore for UTC+08:00. Unrepresentable offsets keep Pilot's page clock.
++std::string PilotTimeZoneForOffset(int minutes) {
++  if (minutes == 0 || minutes < -26 * 60 || minutes > 26 * 60) {
++    return {};
++  }
++  // Keep the same system offset for every renderer in this browser session.
++  static const std::optional<int> system_minutes = []() -> std::optional<int> {
++    std::unique_ptr<icu::TimeZone> zone(icu::TimeZone::createDefault());
++    int32_t raw_offset = 0;
++    int32_t dst_offset = 0;
++    UErrorCode status = U_ZERO_ERROR;
++    zone->getOffset(
++        base::Time::Now().InMillisecondsFSinceUnixEpochIgnoringNull(), false,
++        raw_offset, dst_offset, status);
++    if (U_FAILURE(status)) {
++      return std::nullopt;
++    }
++    return (raw_offset + dst_offset) / base::Minutes(1).InMilliseconds();
++  }();
++  if (!system_minutes) {
++    return {};
++  }
++  const int target = *system_minutes + minutes;
++  switch (target) {
++    case -570:
++      return "Pacific/Marquesas";
++    case 0:
++      return "UTC";
++    case 210:
++      return "Asia/Tehran";
++    case 270:
++      return "Asia/Kabul";
++    case 330:
++      return "Asia/Kolkata";
++    case 345:
++      return "Asia/Kathmandu";
++    case 390:
++      return "Asia/Yangon";
++    case 480:
++      return "Asia/Singapore";
++    case 525:
++      return "Australia/Eucla";
++    case 570:
++      return "Australia/Darwin";
++  }
++  if (target % 60 != 0 || target < -12 * 60 || target > 14 * 60) {
++    return {};
++  }
++  // The Etc/GMT identifiers follow POSIX's reversed sign convention.
++  return target > 0 ? "Etc/GMT-" + base::NumberToString(target / 60)
++                    : "Etc/GMT+" + base::NumberToString(-target / 60);
++}
++
+ class CefSelectClientCertificateCallbackImpl
+     : public CefSelectClientCertificateCallback {
+@@ -293,6 +352,26 @@
+         switches::kUncaughtExceptionStackSize,
+     };
+     command_line->CopySwitchesFrom(*browser_cmd, kSwitchNames);
++
++    // Chromium never shares a renderer across BrowserContexts. Pick the zone
++    // here so initial scripts, cross-site frames, and workers use it.
++    if (browser_cmd->HasSwitch("pilot-space-clock-offsets")) {
++      auto* host = content::RenderProcessHost::FromID(child_process_id);
++      if (host && !host->GetBrowserContext()->IsOffTheRecord()) {
++        const auto offsets = base::JSONReader::ReadDict(
++            browser_cmd->GetSwitchValueASCII("pilot-space-clock-offsets"),
++            base::JSON_PARSE_RFC);
++        if (offsets) {
++          const std::string profile =
++              host->GetBrowserContext()->GetPath().BaseName().MaybeAsASCII();
++          const auto zone = PilotTimeZoneForOffset(
++              offsets->FindInt(profile).value_or(0));
++          if (!zone.empty()) {
++            command_line->AppendSwitchASCII("pilot-site-time-zone", zone);
++          }
++        }
++      }
++    }
+   }
+
+   CefRefPtr<CefApp> app = CefAppManager::Get()->GetApplication();

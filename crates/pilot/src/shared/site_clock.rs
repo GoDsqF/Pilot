@@ -1,4 +1,4 @@
-//! Смещение часов в скриптах страниц до выполнения кода сайта.
+//! Page clock fallback for offsets without a native CEF time zone.
 
 use cef::*;
 use std::cell::RefCell;
@@ -21,7 +21,9 @@ pub fn browser_info(minutes: i32) -> Option<DictionaryValue> {
 
 pub fn renderer_app(line: &CommandLine) -> Option<App> {
     let kind = line.switch_value(Some(&CefString::from("type")));
-    (CefString::from(&kind).to_string() == "renderer")
+    // The native time zone already provides the requested local time.
+    (CefString::from(&kind).to_string() == "renderer"
+        && line.has_switch(Some(&CefString::from("pilot-site-time-zone"))) == 0)
         .then(|| SiteClockApp::new(SiteClockHandler::new(RefCell::default())))
 }
 

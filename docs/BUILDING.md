@@ -36,8 +36,9 @@ The engine version must match the `cef` crate version in `crates/pilot/Cargo.tom
 
 ### Option A: prebuilt engine (quick)
 
-The official CEF builds are fine for development. They only lack the H.264 and AAC codecs, so
+The official CEF builds are fine for development, but they lack the H.264 and AAC codecs, so
 some video won't play (YouTube live streams, Twitch).
+Testing native website time zones also requires Option B; stock CEF only shifts the page clock.
 
 ```bat
 scripts\cargo.cmd install export-cef-dir --version 158.0.0
@@ -51,6 +52,12 @@ Use the same `export-cef-dir` version as the `cef` crate.
 Pilot releases ship their own CEF build with H.264 and AAC enabled. Building Chromium takes a
 while: about 3–4 hours on a modern PC, and about 35 GB of disk for sources and output. The
 scripts run at below-normal priority, so the computer stays usable.
+
+The build also applies Pilot's per-Space time-zone patches. For example, with the system
+at UTC+03:00, a Space offset of `+05:00` makes Chromium use `Asia/Singapore` after Pilot
+restarts. Offsets without a supported IANA zone continue to shift the page clock.
+For a release that includes this feature, pin a CEF package built with both time-zone patches
+in GitLab CI.
 
 ```powershell
 # once, as administrator: MFC/ATL and the Windows SDK that Chromium pins

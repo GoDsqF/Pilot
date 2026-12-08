@@ -1,0 +1,52 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Site time zone</title>
+<script>
+    function readClock(realm) {
+        const date = new realm.Date();
+        return {
+            zone: new realm.Intl.DateTimeFormat().resolvedOptions().timeZone,
+            offset: date.getTimezoneOffset(),
+            epoch: date.getTime(),
+        };
+    }
+
+    // Capture the time zone in the first page script, like WebBrowserTools.
+    const firstClock = readClock(window);
+    if (location.search === "?child") {
+        parent.postMessage(firstClock, "*");
+    }
+</script>
+<body>
+<script>
+    function probeClocks() {
+        const sandbox = document.createElement("iframe");
+        sandbox.setAttribute("sandbox", "allow-same-origin");
+        document.body.append(sandbox);
+        const sandboxClock = readClock(sandbox.contentWindow);
+        sandbox.remove();
+
+        const script = URL.createObjectURL(new Blob(
+            [`postMessage((${readClock})(self));`], { type: "text/javascript" }
+        ));
+        const worker = new Worker(script);
+        URL.revokeObjectURL(script);
+        const workerClock = new Promise((resolve, reject) => {
+            worker.onmessage = ({ data }) => { worker.terminate(); resolve(data); };
+            worker.onerror = reject;
+        });
+        const frame = document.createElement("iframe");
+        frame.src = "http://localhost:" + location.port + location.pathname + "?child";
+        const crossSiteClock = new Promise(resolve => {
+            const receive = event => {
+                if (event.source !== frame.contentWindow) return;
+                window.removeEventListener("message", receive);
+                frame.remove();
+                resolve(event.data);
+            };
+            window.addEventListener("message", receive);
+        });
+        document.body.append(frame);
+        return Promise.all([firstClock, readClock(window), sandboxClock, workerClock, crossSiteClock]);
+    }
+</script>

@@ -123,8 +123,6 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
     let event_loop = builder.build().expect("failed to create event loop");
     let proxy = event_loop.create_proxy();
     let cef_root = profile.join("cef");
-    let engine = engine::Engine::new(proxy.clone(), cef_root.clone());
-    keyboard.attach(engine.clone());
 
     // Pilot с этим профилем уже открыт (ссылка из другой программы): этот запуск только отдаст
     // ему командную строку. Видеокарта для этого не нужна, а её выбор — две трети времени запуска.
@@ -160,6 +158,22 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
     // `<a ping>`: страница не шлёт отчёт о переходе по ссылке.
     switches.push(("no-pings".to_owned(), None));
 
+    let store = session::Store::<session::Session>::new(profile.join("session.json"));
+    let site_time_offsets: std::collections::HashMap<_, _> = {
+        let saved = store.read();
+        let (space_ids, _) = saved.space_ids();
+        space_ids.into_iter().zip(&saved.spaces)
+            .filter_map(|(id, space)| site_clock::offset(space.site_time_offset_minutes).map(|minutes| (id, minutes)))
+            .collect()
+    };
+    if !site_time_offsets.is_empty() {
+        let offsets: std::collections::BTreeMap<_, _> = site_time_offsets.iter()
+            .map(|(&id, &minutes)| (engine::Engine::space_profile_name(id), minutes)).collect();
+        switches.push(("pilot-space-clock-offsets".to_owned(), Some(serde_json::to_string(&offsets).unwrap())));
+    }
+    let engine = engine::Engine::new(proxy.clone(), cef_root.clone(), site_time_offsets);
+    keyboard.attach(engine.clone());
+
     let path = |path: &std::path::Path| CefString::from(path.to_string_lossy().as_ref());
 
     let settings_store = session::Store::<settings::Settings>::new(profile.join("settings.json"));
@@ -170,7 +184,7 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
         // Страницы рисуем сами (OSR): Chromium отдаёт кадры, окон страниц нет.
         windowless_rendering_enabled: 1,
         root_cache_path: path(&cef_root),
-        cache_path: path(&cef_root.join("Default")),
+        cache_path: path(&cef_root.join(engine::Engine::space_profile_name(0))),
         // Консоль страниц и ошибки Chromium — в наш журнал (INFO: с консолью).
         log_file: log_file.as_deref().map(path).unwrap_or_default(),
         log_severity: LogSeverity::INFO,
@@ -202,7 +216,6 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
     {
         shield::start(profile.join("Shield"));
         update::start(&profile, proxy.clone());
-        let store = session::Store::new(profile.join("session.json"));
         let archive = session::Store::new(profile.join("archive.json"));
         let downloads = session::Store::new(profile.join("downloads.json"));
         let favicons = favicons::Favicons::new(profile.join("Favicons"));

@@ -3218,8 +3218,8 @@ impl Sidebar {
                     commands.push(Command::SetSpaceClock(space.id, minutes));
                 }
                 note(ui, tr!(
-                    "Введите сдвиг в формате +03:00 или -05:30. +00:00 — системное время.\nДля уже открытых вкладок перезапустите Pilot.",
-                    "Enter an offset like +03:00 or -05:30. +00:00 uses system time.\nRestart Pilot to apply to already open tabs."
+                    "Введите сдвиг в формате +03:00 или -05:30. +00:00 — системное время.\nПерезапустите Pilot, чтобы применить изменения.",
+                    "Enter an offset like +03:00 or -05:30. +00:00 uses system time.\nRestart Pilot to apply changes."
                 ));
             });
     }

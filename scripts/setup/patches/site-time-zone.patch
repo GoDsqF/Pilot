@@ -1,0 +1,27 @@
+diff --git a/third_party/blink/renderer/core/timezone/timezone_controller.cc b/third_party/blink/renderer/core/timezone/timezone_controller.cc
+--- a/third_party/blink/renderer/core/timezone/timezone_controller.cc
++++ b/third_party/blink/renderer/core/timezone/timezone_controller.cc
+@@ -97,8 +97,22 @@
+ TimeZoneController::TimeZoneController() {
+   DCHECK(IsMainThread());
+-  if (!base::FeatureList::IsEnabled(kLazyBlinkTimezoneInit)) {
++  const std::string timezone_id =
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++          "pilot-site-time-zone");
++  if (!timezone_id.empty() ||
++      !base::FeatureList::IsEnabled(kLazyBlinkTimezoneInit)) {
+     host_timezone_id_ = GetCurrentTimezoneId();
+   }
++  if (!timezone_id.empty()) {
++    std::unique_ptr<icu::TimeZone> timezone(icu::TimeZone::createTimeZone(
++        icu::UnicodeString(timezone_id.c_str(), -1, US_INV)));
++    if (*timezone != icu::TimeZone::getUnknown()) {
++      // Install the zone before the first script. Keep it for the renderer's
++      // lifetime, including when the host time zone monitor sends updates.
++      override_timezone_id_ = String(timezone_id);
++      icu::TimeZone::adoptDefault(timezone.release());
++    }
++  }
+ }
+
+ TimeZoneController::~TimeZoneController() = default;

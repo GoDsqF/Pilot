@@ -10,6 +10,8 @@ function Apply-Patch([string]$Checkout, [string]$Patch) {
 }
 
 Apply-Patch $Source "$PSScriptRoot\patches\parallel-downloads.patch"
+Apply-Patch $Source "$PSScriptRoot\patches\site-time-zone.patch"
+Apply-Patch "$Source\cef" "$PSScriptRoot\cef\site-time-zone.patch"
 $tabsPatch = "$PSScriptRoot\patches\extension-tabs.patch"
 $downloadsPatch = "$PSScriptRoot\cef\extension-downloads.patch"
 $permissionsPatch = "$PSScriptRoot\patches\extension-permissions.patch"

@@ -1,7 +1,7 @@
 //! Сессия: вкладки между запусками, файл `session.json` в папке профиля.
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::marker::PhantomData;
 use std::path::PathBuf;
@@ -102,6 +102,22 @@ pub struct Session {
 }
 
 impl Session {
+    /// Older sessions used positions as IDs; repair duplicates before using profile paths.
+    pub fn space_ids(&self) -> (Vec<u32>, u32) {
+        let mut used = HashSet::new();
+        let ids: Vec<_> = self.spaces.iter().enumerate().map(|(index, space)| {
+            let id = space.id.unwrap_or(index as u32);
+            used.insert(id).then_some(id)
+        }).collect();
+        let mut next = self.next_space.unwrap_or(1).max(used.iter().max().copied().unwrap_or(0) + 1);
+        let ids = ids.into_iter().map(|id| id.unwrap_or_else(|| {
+            let id = next;
+            next += 1;
+            id
+        })).collect();
+        (ids, next)
+    }
+
     pub fn new(tabs: Vec<SavedTab>, active: Option<usize>) -> Self {
         Self {
             version: VERSION,
