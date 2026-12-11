@@ -1185,6 +1185,40 @@ impl Shell {
         host.drag_source_system_drag_ended();
     }
 
+    #[cfg(target_os = "windows")]
+    fn drag_download(&mut self, path: &std::path::Path) {
+        if !path.is_file() {
+            self.window.sidebar.toast(tr!("Файл не найден", "File not found"));
+            self.request_redraw();
+            return;
+        }
+        let Some(dnd) = self.window.dnd.clone() else {
+            return;
+        };
+        self.window.tooltip = None;
+        let this: *mut Shell = self;
+        // SAFETY: Only the timer callback accesses Shell until the modal drag returns.
+        dnd.drag_file(path, &mut || unsafe {
+            (*this).pump();
+            (*this).redraw();
+        });
+        self.window.pointer.buttons = 0;
+        self.window.pointer.captured = None;
+        // OLE consumes the release, so end the gesture in egui too.
+        if let Some(gfx) = &mut self.window.gfx {
+            let release = gfx.ctx().input(|input| {
+                input.pointer.interact_pos().filter(|_| input.pointer.primary_down()).map(|pos| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: input.modifiers,
+                })
+            });
+            gfx.input_mut().events.extend(release);
+        }
+        self.request_redraw();
+    }
+
     /// Набор через IME (иероглифы, корейский, японский) — в поле страницы.
     fn page_ime(&mut self, ime: &Ime) {
         let Some(host) = self.engine.active_browser().and_then(|browser| browser.host()) else {
@@ -2269,6 +2303,10 @@ impl Shell {
             Command::CancelDownload(id) => engine::cancel_download(self.engine.is_private().then_some(self.window.serial), id),
             Command::OpenFile(path) => platform::open_path(&path),
             Command::ShowFile(path) => platform::show_in_folder(&path),
+            #[cfg(target_os = "windows")]
+            Command::DragFile(path) => self.drag_download(&path),
+            #[cfg(not(target_os = "windows"))]
+            Command::DragFile(path) => drop(path),
             Command::ClearDownloads => {
                 if self.engine.is_private() {
                     self.window.private_downloads.clear_finished();
@@ -3576,7 +3614,10 @@ impl Shell {
                 }
                 let downloads = if download.private { &mut self.window.private_downloads } else { &mut self.downloads };
                 // Подсказка — на смене состояния: началась, закончилась.
-                let note = match (downloads.state_of(download.id), download.state) {
+                let known = downloads.state_of(download.id);
+                let note = match (known, download.state) {
+                    // Ended before it got a path: the list ignores it, so no note either.
+                    (None, _) if download.path.as_os_str().is_empty() => None,
                     (None, downloads::State::Active) => Some(tr!("Загружается", "Downloading")),
                     (None | Some(downloads::State::Active), downloads::State::Done) => Some(tr!("Загружено", "Downloaded")),
                     (None | Some(downloads::State::Active), downloads::State::Failed) => Some(tr!("Не загрузилось", "Download failed")),

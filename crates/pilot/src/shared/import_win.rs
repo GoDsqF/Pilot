@@ -6,10 +6,11 @@
 use cef::AcceleratedPaintInfo;
 use cef::sys::cef_color_type_t;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use wgpu::hal::api::Dx12;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, CompareObjectHandles, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, D3D12_RESOURCE_DIMENSION_TEXTURE2D, ID3D12Fence, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM};
 use windows::Win32::System::Threading::GetCurrentProcess;
 
@@ -18,6 +19,12 @@ pub type Lease = Arc<()>;
 
 /// Сколько свободных текстур держать: одна — под следующий кадр.
 const SPARE: usize = 1;
+
+/// How long a page frame handler waits for its copy on the GPU (see `copy`).
+const COPY_WAIT: Duration = Duration::from_millis(2);
+
+/// The journal notes the first copy that outlasted `COPY_WAIT`.
+static LATE_COPY: AtomicBool = AtomicBool::new(false);
 
 /// Сколько открытых общих текстур помнить и как долго без кадров: дольше — Chromium её, скорее
 /// всего, уже бросил (другой размер страницы), а открытая она занимает видеопамять.
@@ -58,16 +65,80 @@ struct Shared {
     used: Instant,
 }
 
+/// Waits for a frame copy with a precise deadline. A plain wait timeout ends on the system timer
+/// tick (15.6 ms by default), so the wait signals its own fence after the copy and races it
+/// against a high-resolution timer.
+struct CopyWait {
+    fence: ID3D12Fence,
+    value: u64,
+    /// Auto-reset event for `fence`.
+    done: OwnedHandle,
+    timer: OwnedHandle,
+}
+
+// SAFETY: D3D12 fences are free-threaded; the handles are kernel objects. `Pool` is used under a mutex.
+unsafe impl Send for CopyWait {}
+
+impl CopyWait {
+    fn new(hal: &<Dx12 as wgpu::hal::Api>::Device) -> Option<Self> {
+        use windows::Win32::System::Threading::{CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, TIMER_ALL_ACCESS};
+        let fence: ID3D12Fence = unsafe { hal.raw_device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        let done = unsafe { CreateEventW(None, false, false, None) }.ok()?;
+        let done = OwnedHandle(done);
+        let timer = unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }.ok()?;
+        Some(Self { fence, value: 0, done, timer: OwnedHandle(timer) })
+    }
+
+    /// Signals the fence after everything submitted to `queue` so far.
+    fn signal(&mut self, queue: &wgpu::Queue) -> Option<u64> {
+        let queue = unsafe { queue.as_hal::<Dx12>() }?;
+        let value = self.value + 1;
+        unsafe { queue.as_raw().Signal(&self.fence, value) }.ok()?;
+        self.value = value;
+        Some(value)
+    }
+
+    /// `true` if the GPU reached `value` within `budget`.
+    fn wait(&self, value: u64, budget: Duration) -> bool {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::{INFINITE, SetWaitableTimer, WaitForMultipleObjects};
+        if unsafe { self.fence.GetCompletedValue() } >= value {
+            return true;
+        }
+        if unsafe { self.fence.SetEventOnCompletion(value, self.done.0) }.is_err() {
+            return false;
+        }
+        // Relative due time in 100 ns units.
+        let due = -((budget.as_nanos() / 100).max(1) as i64);
+        if unsafe { SetWaitableTimer(self.timer.0, &due, 0, None, None, false) }.is_err() {
+            return false;
+        }
+        loop {
+            let woke = unsafe { WaitForMultipleObjects(&[self.done.0, self.timer.0], false, INFINITE) };
+            // The event may come from an earlier late copy: check the fence itself.
+            if unsafe { self.fence.GetCompletedValue() } >= value {
+                return true;
+            }
+            if woke != WAIT_OBJECT_0 {
+                return false;
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Pool {
     textures: Vec<(wgpu::Texture, Lease)>,
     shared: Vec<Shared>,
+    /// `None` until the first frame, or when it could not be set up (then copies are waited for in full).
+    wait: Option<Option<CopyWait>>,
 }
 
 impl Pool {
     pub fn clear(&mut self) {
         self.textures.clear();
         self.shared.clear();
+        self.wait = None;
     }
 
     /// Уже открытая общая текстура этого кадра.
@@ -189,7 +260,24 @@ unsafe fn copy(
         std::iter::once(wgpu::TextureTransition { texture: &source, selector: None, state: wgpu::TextureUses::PRESENT }),
     );
     let submission = queue.submit([encoder.finish()]);
-    // После выхода из обработчика Chromium рисует в эту текстуру следующий кадр: ждём конца копии.
+    // Once the handler returns, Chromium may draw a later frame into this texture, so wait for the
+    // copy, but only briefly: an idle GPU finishes it in well under a millisecond. When a game keeps
+    // the GPU busy the copy waits in the GPU queue for many milliseconds, and blocking CEF's UI
+    // thread that long cut video to a few frames per second (`run-video-load.ps1`: 17 → 51–62 frames/s).
+    // Chromium's frame pool hands out freed textures in FIFO order, so a released texture is usually
+    // rewritten two captures later, but as soon as the next capture when the pool runs dry: a late copy
+    // can show a torn or newer frame. Memory stays valid either way (we hold the opened resource).
+    let wait = pool.wait.get_or_insert_with(|| CopyWait::new(hal));
+    if let Some(wait) = wait {
+        if let Some(value) = wait.signal(queue) {
+            if !wait.wait(value, COPY_WAIT) && !LATE_COPY.swap(true, Ordering::Relaxed) {
+                crate::log!("page frame copy outlasted {COPY_WAIT:?}: GPU busy, frames may be returned before their copy finishes");
+            }
+            // wgpu frees finished work only when polled.
+            let _ = device.poll(wgpu::PollType::Poll);
+            return Ok((target, lease));
+        }
+    }
     loop {
         match device.poll(wgpu::PollType::Wait { submission_index: Some(submission.clone()), timeout: None }) {
             Ok(_) => return Ok((target, lease)),

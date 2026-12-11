@@ -87,9 +87,14 @@ pub struct List {
 
 impl List {
     /// Новость от Chromium: новая загрузка встаёт первой, известная — обновляется.
+    /// A canceled download arrives without a path (Chromium deleted the file): keep the earlier path and size.
     pub fn update(&mut self, download: Download) {
         match self.items.iter_mut().find(|item| item.id == download.id && download.id != 0) {
+            Some(item) if download.path.as_os_str().is_empty() => {
+                *item = Download { at: item.at, path: std::mem::take(&mut item.path), received: item.received, total: item.total, ..download }
+            }
             Some(item) => *item = Download { at: item.at, ..download },
+            None if download.path.as_os_str().is_empty() => {}
             None => {
                 self.items.insert(0, download);
                 self.items.truncate(KEEP);
@@ -224,6 +229,14 @@ mod tests {
         assert_eq!(list.items.len(), 2);
         assert_eq!(list.items[1].state, State::Done);
         assert_eq!(list.items[1].at, 7, "start time kept");
+        list.update(item(2, State::Active, 40));
+        list.update(Download { path: PathBuf::new(), total: -1, ..item(2, State::Canceled, 0) });
+        assert_eq!(list.items[0].state, State::Canceled, "canceled without a path still updates");
+        assert_eq!(list.items[0].path, PathBuf::from("f.zip"));
+        assert_eq!((list.items[0].received, list.items[0].total), (40, 100), "size kept");
+        list.update(Download { path: PathBuf::new(), ..item(3, State::Canceled, 0) });
+        assert_eq!(list.items.len(), 2, "unknown download without a path is ignored");
+        list.update(item(2, State::Active, 0));
         list.after_restart();
         assert_eq!(list.items[0].state, State::Failed);
         list.clear_finished();

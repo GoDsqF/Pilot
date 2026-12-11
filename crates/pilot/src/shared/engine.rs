@@ -102,6 +102,7 @@ pub enum Command {
     CancelDownload(u32),
     OpenFile(std::path::PathBuf),
     ShowFile(std::path::PathBuf),
+    DragFile(std::path::PathBuf),
     ClearDownloads,
     ChooseDownloadFolder,
     /// Сохранить cookies в `cookies.txt`: все или сайта этого адреса.
@@ -2956,8 +2957,10 @@ wrap_download_handler! {
                     self.engine.notify(AppEvent::Command(Command::Close(Some(tab))));
                 }
             }
-            // До `on_before_download` пути ещё нет: такую новость пропускаем.
-            if path.is_empty() {
+            // Before `on_before_download` there is no path yet: skip such updates. On cancel Chromium
+            // clears the path (the file is deleted), but the update still matters: `List::update`
+            // keeps the earlier path.
+            if path.is_empty() && state == downloads::State::Active {
                 return;
             }
             self.engine.notify(AppEvent::Download(self.tab, downloads::Download {

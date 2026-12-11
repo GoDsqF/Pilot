@@ -4025,15 +4025,32 @@ fn login_badge(ui: &egui::Ui, center: Pos2, key: &PasswordKey) {
 fn download_row(ui: &mut egui::Ui, item: &downloads::Download, commands: &mut Vec<Command>) {
     ui.horizontal(|ui| {
         ui.set_min_height(44.0);
-        let (icon, _) = ui.allocate_exact_size(Vec2::splat(ICON_SIZE + 8.0), Sense::hover());
-        let color = if item.state == DownloadState::Done { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
+        let done = item.state == DownloadState::Done;
+        let draggable = done && cfg!(target_os = "windows");
+        let icon_sense = if draggable { Sense::click_and_drag() } else { Sense::hover() };
+        let (icon, icon_response) = ui.allocate_exact_size(Vec2::splat(ICON_SIZE + 8.0), icon_sense);
+        let color = if done { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
         paint_icon(ui, icon.center(), Icon::Download, color);
         let actions = 190.0;
         ui.vertical(|ui| {
             ui.set_width(ui.available_width() - actions);
-            let name = ui.add(egui::Label::new(RichText::new(item.name()).color(color)).truncate().sense(Sense::click()));
-            if item.state == DownloadState::Done && name.on_hover_text(item.path.display().to_string()).clicked() {
-                commands.push(Command::OpenFile(item.path.clone()));
+            let name_sense = if draggable { Sense::click_and_drag() } else { Sense::click() };
+            let name = ui.add(egui::Label::new(RichText::new(item.name()).color(color)).truncate().sense(name_sense));
+            if done {
+                let path = item.path.display();
+                let file = if draggable {
+                    (name | icon_response).on_hover_cursor(egui::CursorIcon::Grab).on_hover_text(format!(
+                        "{path}\n{}",
+                        tr!("Перетащите файл или нажмите, чтобы открыть", "Drag the file or click to open"),
+                    ))
+                } else {
+                    name.on_hover_text(path.to_string())
+                };
+                if file.drag_started_by(egui::PointerButton::Primary) {
+                    commands.push(Command::DragFile(item.path.clone()));
+                } else if file.clicked() {
+                    commands.push(Command::OpenFile(item.path.clone()));
+                }
             }
             ui.label(RichText::new(item.status()).size(12.0).weak());
             if item.state == DownloadState::Active {
