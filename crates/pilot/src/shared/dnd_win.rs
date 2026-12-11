@@ -6,6 +6,7 @@ use super::engine::{Command, Engine, MAX_PANES, TabId, is_web_url};
 use super::osr::{self, Osr};
 use cef::*;
 use std::cell::{Cell, RefCell};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use windows::Win32::Foundation::{
@@ -21,8 +22,11 @@ use windows::Win32::System::Ole::{
     RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
 };
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS};
-use windows::Win32::UI::Shell::{DragQueryFileW, HDROP, SHCreateDataObject};
-use windows::core::{BOOL, HRESULT, Ref, Result, implement, w};
+use windows::Win32::UI::Shell::{
+    BHID_DataObject, DragQueryFileW, HDROP, IShellItem, SHCreateDataObject, SHCreateItemFromParsingName,
+    SHDoDragDrop,
+};
+use windows::core::{BOOL, HRESULT, HSTRING, Ref, Result, implement, w};
 use winit::window::Window;
 
 const DRAG_OPERATION_COPY: i32 = 1;
@@ -130,6 +134,30 @@ impl Dnd {
 
     pub fn set_zone(&self, zone: Zone) {
         self.shared.zone.set(Some(zone));
+    }
+
+    pub fn drag_file(&self, path: &Path, tick: &mut dyn FnMut()) {
+        let path = HSTRING::from(path.as_os_str());
+        let item: IShellItem = match unsafe { SHCreateItemFromParsingName(&path, None) } {
+            Ok(item) => item,
+            Err(error) => {
+                crate::log!("file drag: SHCreateItemFromParsingName failed: {error}");
+                return;
+            }
+        };
+        let object: IDataObject = match unsafe { item.BindToHandler(None, &BHID_DataObject) } {
+            Ok(object) => object,
+            Err(error) => {
+                crate::log!("file drag: BindToHandler failed: {error}");
+                return;
+            }
+        };
+        let result = Ticker::run(tick, || unsafe {
+            SHDoDragDrop(Some(self.shared.hwnd), &object, None, DROPEFFECT_COPY | DROPEFFECT_LINK)
+        });
+        if let Err(error) = result {
+            crate::log!("file drag: SHDoDragDrop failed: {error}");
+        }
     }
 
     /// Перетаскивание со страницы: системный модальный цикл, пока кнопка мыши не отпущена.

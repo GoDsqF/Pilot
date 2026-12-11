@@ -235,17 +235,51 @@ impl ExtensionWindows {
     }
 }
 
-/// Значок окна для Alt+Tab и панели задач — из ресурсов pilot.exe (группа 1, её пишет
-/// `stamp-exe.ps1`). winit ищет ресурсы в своём модуле, а это pilot.dll, где значка нет; без
-/// WM_SETICON Windows рисует пустой значок программы. Значки живут, пока живёт процесс.
+/// Window icon for Alt+Tab and the taskbar, from pilot.exe resources. winit looks in its own
+/// module, which is pilot.dll and has no icon; without WM_SETICON Windows draws a blank program
+/// icon. Icons live as long as the process.
 pub fn set_app_icon(window: &Window) {
     set_window_icon(hwnd(window));
+}
+
+/// Name of the exe's first icon group. Its ID varies: `stamp-exe.ps1` writes 1, while `rcedit` in
+/// CI replaces bootstrap.exe's icon in place, which is 32512 in CEF 158.
+enum IconName {
+    Id(usize),
+    Text(Vec<u16>),
+}
+
+fn app_icon_name(exe: windows_sys::Win32::Foundation::HMODULE) -> Option<IconName> {
+    use windows_sys::Win32::System::LibraryLoader::EnumResourceNamesW;
+    unsafe extern "system" fn first(
+        _module: windows_sys::Win32::Foundation::HMODULE,
+        _kind: windows_sys::core::PCWSTR,
+        name: windows_sys::core::PCWSTR,
+        found: isize,
+    ) -> windows_sys::core::BOOL {
+        let found = unsafe { &mut *(found as *mut Option<IconName>) };
+        *found = Some(if (name as usize) >> 16 == 0 {
+            IconName::Id(name as usize)
+        } else {
+            // SAFETY: the name string is valid until the callback returns, so copy it.
+            let len = (0..).take_while(|&i| unsafe { *name.add(i) } != 0).count();
+            let mut text = unsafe { std::slice::from_raw_parts(name, len) }.to_vec();
+            text.push(0);
+            IconName::Text(text)
+        });
+        0
+    }
+    let mut found: Option<IconName> = None;
+    // RT_GROUP_ICON. Enumeration stops at the first group (the callback returns 0).
+    unsafe { EnumResourceNamesW(exe, 14 as _, Some(first), &mut found as *mut _ as isize) };
+    found
 }
 
 fn set_window_icon(hwnd: HWND) {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     thread_local! {
         static APP_ICONS: std::cell::RefCell<std::collections::HashMap<i32, HICON>> = Default::default();
+        static ICON_NAME: Option<IconName> = app_icon_name(unsafe { GetModuleHandleW(std::ptr::null()) });
     }
     unsafe {
         let exe = GetModuleHandleW(std::ptr::null());
@@ -254,7 +288,11 @@ fn set_window_icon(hwnd: HWND) {
             let side = GetSystemMetricsForDpi(metric, dpi);
             let icon = APP_ICONS.with(|icons| {
                 *icons.borrow_mut().entry(side).or_insert_with(|| {
-                    LoadImageW(exe, 1 as _, IMAGE_ICON, side, side, LR_DEFAULTCOLOR)
+                    ICON_NAME.with(|name| match name {
+                        Some(IconName::Id(id)) => LoadImageW(exe, *id as _, IMAGE_ICON, side, side, LR_DEFAULTCOLOR),
+                        Some(IconName::Text(text)) => LoadImageW(exe, text.as_ptr(), IMAGE_ICON, side, side, LR_DEFAULTCOLOR),
+                        None => std::ptr::null_mut(),
+                    })
                 })
             });
             if icon.is_null() {
