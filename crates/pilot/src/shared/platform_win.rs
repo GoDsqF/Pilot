@@ -700,12 +700,20 @@ pub fn key_message(msg: *const core::ffi::c_void) -> Option<KeyMessage> {
             type_,
             modifiers,
             windows_key_code: i32::from(code),
-            native_key_code: msg.lParam as i32,
+            native_key_code: native_key_code(msg.lParam),
             is_system_key: i32::from(system),
             ..Default::default()
         },
         system_command,
     })
+}
+
+/// Chromium derives `KeyboardEvent.code` from `native_key_code` as a Windows scan code
+/// (bits 16-23 of `lParam`, extended keys with the 0xE0 prefix). The raw `lParam` matches
+/// no key, so pages got an empty `code` and shortcuts keyed on it (Foundry VTT) did nothing.
+fn native_key_code(lparam: isize) -> i32 {
+    let scan = ((lparam >> 16) & 0xFF) as i32;
+    if lparam & KF_EXTENDED_BIT != 0 { scan | 0xE000 } else { scan }
 }
 
 pub fn translate_message(msg: *const core::ffi::c_void) {
@@ -1123,5 +1131,20 @@ fn token_sid(token: Option<windows_sys::Win32::Foundation::HANDLE>) -> Option<Ve
             CloseHandle(handle);
         }
         sid
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::native_key_code;
+
+    #[test]
+    fn native_key_code_is_scan_code() {
+        // WM_KEYDOWN lParam: repeat count 1, scan code in bits 16-23, bit 24 = extended key.
+        assert_eq!(native_key_code(0x0039_0001), 0x39); // Space
+        assert_eq!(native_key_code(0x001E_0001), 0x1E); // A
+        assert_eq!(native_key_code(0x0148_0001), 0xE048); // Arrow Up (extended)
+        // WM_KEYUP sets bits 30-31; they must not leak into the code.
+        assert_eq!(native_key_code(0xC039_0001_u32 as i32 as isize), 0x39);
     }
 }

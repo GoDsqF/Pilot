@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>keys: </title>
+<style>body { font: 16px sans-serif; margin: 40px; }</style>
+<p>Key check: every keydown writes its <code>event.code</code> to the title (run-keys.ps1).</p>
+<script>
+  const codes = [];
+  window.addEventListener('keydown', e => {
+    codes.push(e.code || '(empty)');
+    document.title = 'keys: ' + codes.join(' ');
+  });
+</script>
