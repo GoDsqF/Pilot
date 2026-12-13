@@ -2566,6 +2566,10 @@ pub const OFF_FEATURES: &[&str] = &[
     // В CEF OSR встроенный платёжный диалог не открывается. Без PaymentRequest
     // Google Pay использует веб-попап: https://github.com/chromiumembedded/cef/issues/4165
     "WebPayments",
+    // FedCM (browser-mediated sign-in, used by Google One Tap): Chromium's account chooser needs a
+    // Chrome tab, so with Alloy-style OSR pages the browser process crashed (musescore.com). Without
+    // it, sites fall back to their own sign-in iframe or popup. Test: scripts/tests/run-fedcm.ps1.
+    "FedCm",
     // «Режим ИИ» поиска Google: при запуске спрашивает www.google.com, положен ли он (страна, язык).
     "AimEnabled",
     // Предварительное соединение с поисковиком при старте и смене фокуса.

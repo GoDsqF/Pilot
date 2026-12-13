@@ -205,6 +205,21 @@ impl Osr {
         self.shared_textures.swap(shared_textures, Ordering::Relaxed) && !shared_textures
     }
 
+    /// On exit, before the window's GPU device goes away: drops page frames, the texture pool and
+    /// its fence. Released after `cef::shutdown`, the fence crashed in `D3D12Core.dll` on every exit.
+    pub fn release_gpu(&self) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.frames.clear();
+            for popup in state.popups.values_mut() {
+                popup.frame = None;
+            }
+        }
+        #[cfg(target_os = "windows")]
+        self.pool.lock().unwrap().clear();
+        *self.device.lock().unwrap() = None;
+    }
+
     /// Место каждой вкладки в окне (`panes`) и вся область страниц (`area`).
     pub fn set_views(&self, area: View, panes: &[(TabId, View)], tabs: impl Iterator<Item = TabId>, scale: f32, screen: Option<(Bounds, Bounds)>) -> ViewChange {
         let mut state = self.state.lock().unwrap();

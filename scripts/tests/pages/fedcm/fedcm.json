@@ -1,0 +1,16 @@
+{
+  "accounts_endpoint": "/fedcm/accounts.json",
+  "client_metadata_endpoint": "/fedcm/client.json",
+  "id_assertion_endpoint": "/fedcm/token.json",
+  "login_url": "/fedcm/login.html",
+  "branding": {
+    "background_color": "#147E9E",
+    "color": "#ffffff",
+    "icons": [
+      {
+        "url": "http://localhost:8765/image-test.png",
+        "size": 32
+      }
+    ]
+  }
+}

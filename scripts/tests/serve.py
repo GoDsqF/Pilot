@@ -18,6 +18,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return
         super().do_GET()
 
+    def guess_type(self, path):
+        # FedCM reads /.well-known/web-identity (no extension) as JSON.
+        if str(path).endswith("web-identity"):
+            return "application/json"
+        return super().guess_type(path)
+
     def log_message(self, *args):
         pass
 
