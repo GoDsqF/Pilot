@@ -1,0 +1,18 @@
+<!doctype html>
+<!-- FedCM (sign-in through the browser, as Google One Tap does it) against a local fake identity
+     provider on localhost:8765 (pages/fedcm, pages/.well-known). The browser fetches the accounts
+     and their pictures, then shows its account chooser. The result goes to the title. -->
+<meta charset="utf-8">
+<title>fedcm: waiting</title>
+<p id="out">waiting</p>
+<script>
+function done(text) { document.title = "fedcm: " + text; document.getElementById("out").textContent = text; }
+if (!("IdentityCredential" in window)) {
+  done("unavailable");
+} else {
+  done("asked");
+  navigator.credentials.get({
+    identity: { providers: [{ configURL: "http://localhost:8765/fedcm/fedcm.json", clientId: "pilot-test" }] },
+  }).then(() => done("resolved"), (e) => done("rejected " + e.name));
+}
+</script>

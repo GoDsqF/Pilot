@@ -1,0 +1,11 @@
+{
+  "accounts": [
+    {
+      "id": "1",
+      "given_name": "Test",
+      "name": "Test User",
+      "email": "test@example.invalid",
+      "picture": "http://localhost:8765/image-test.png"
+    }
+  ]
+}
