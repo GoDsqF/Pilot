@@ -224,6 +224,10 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
         memstat::mark("stores loaded");
         let mut shell = shell::Shell::new(engine.clone(), proxy, store, archive, settings_store, downloads, favicons, history, passwords, gpu, dev, keyboard);
         event_loop.run_app(&mut shell).expect("event loop failed");
+        // Page GPU resources go before the device (dropped with `shell`) and before `shutdown`.
+        if let Some(osr) = engine.osr() {
+            osr.release_gpu();
+        }
     }
 
     engine.release_contexts();
