@@ -613,10 +613,10 @@ mod tests {
     #[test]
     fn published_release_verifies() {
         let manifest: Manifest = serde_json::from_str(
-            r#"{"file": "Pilot-2.0.1-beta.1-setup.exe",
-                "sha256": "eea2cb5247bc2b33cd3bac7eda62c87e20aa85fc92dbb8292192874b523af617",
-                "signature": "7c2af185e3c8cb6b883a68e36069be9e540de3af8e5a0876662ba2f3ccf1409046b1b61f1a25358bf1ea602363f98927bfb89e1522d8ed423df571700ef8050a",
-                "size": 156314215, "version": "2.0.1-beta.1"}"#,
+            r#"{"file": "Pilot-2.0.1-beta.3-setup.exe",
+                "sha256": "cbb30ab433fcc17cab84dc0f89cad44dfb9fd5c894b73c8a08091d29986d4778",
+                "signature": "f4dcc8d0c6adf996102c967293e36d146fc66c5d7339a4163ab23ff910427863b455225beda050efa9e88a2c8a1851b5c4fe44d4f77180e3954e74d8033acb0e",
+                "size": 156322943, "version": "2.0.1-beta.3"}"#,
         )
         .unwrap();
         assert!(verify_with(&manifest, PUBLIC_KEY));
