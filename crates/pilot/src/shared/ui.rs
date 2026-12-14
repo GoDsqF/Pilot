@@ -1127,6 +1127,11 @@ impl Sidebar {
         self.visible
     }
 
+    /// The collapsed sidebar is out on hover (it hides on its own timer).
+    pub fn is_peeking(&self) -> bool {
+        self.peek_hover
+    }
+
     pub fn is_collapsed(&self) -> bool {
         self.collapsed
     }
@@ -1786,8 +1791,9 @@ impl Sidebar {
                     .desired_width(text.width())
                     .show(&mut row)
                     .response;
-                // Поле держит клавиатуру всё время, пока панель открыта.
-                if !response.has_focus() {
+                // The field keeps the keyboard while the launcher is open. A window without Windows
+                // focus can't hold egui focus: asking for it there redraws on every frame.
+                if !response.has_focus() && ui.input(|input| input.focused) {
                     response.request_focus();
                     ui.ctx().request_repaint();
                 }
@@ -2894,7 +2900,18 @@ impl Sidebar {
     /// Строка списка: вкладка или всё её разделение одной строкой (у первой его вкладки; у
     /// остальных — `None`).
     fn list_row(&mut self, ui: &mut egui::Ui, tab: &TabInfo, view: &TabsView, commands: &mut Vec<Command>) -> Option<Rect> {
-        match view.split_of(tab.id) {
+        let split = view.split_of(tab.id);
+        if split.is_some_and(|split| split[0] != tab.id) {
+            return None;
+        }
+        // A long list (thousands of tabs) costs every redraw of every window: a row far outside
+        // the visible part only takes its place (same auto id as a real row), unless it is dragged.
+        let rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), TAB_HEIGHT));
+        let dragged = self.drag.is_some_and(|id| split.map_or(id == tab.id, |split| split.contains(&id)));
+        if !dragged && !ui.is_rect_visible(rect.expand2(vec2(0.0, TAB_HEIGHT * 2.0))) {
+            return Some(ui.allocate_space(rect.size()).1);
+        }
+        match split {
             Some(split) if split[0] != tab.id => None,
             Some(split) => {
                 let tabs: Vec<&TabInfo> = split.iter().filter_map(|id| view.tabs.iter().find(|tab| tab.id == *id)).collect();
@@ -3083,8 +3100,14 @@ impl Sidebar {
             return;
         }
         let color = ui.visuals().weak_text_color();
-        let galley = ui.painter().layout_job(single_line(&space.name, rect.right() - 10.0 - text_left, color));
+        let galley = ui.painter().layout_job(single_line(&space.name, rect.right() - 30.0 - text_left, color));
         ui.painter().galley(pos2(text_left, rect.center().y - galley.size().y / 2.0), galley, color);
+        // Three dots on the right show that the header opens the space menu.
+        let dots = if response.hovered() { ui.visuals().text_color() } else { color.gamma_multiply(0.6) };
+        for step in -1..=1 {
+            ui.painter().circle_filled(pos2(rect.right() - 16.0 + step as f32 * 5.0, rect.center().y), 1.6, dots);
+        }
+        let response = response.on_hover_text(tr!("Меню пространства: имя, цвет, удаление", "Space menu: name, color, delete"));
         // Закрывается щелчком мимо: удаление ждёт второго нажатия, цвет виден сразу.
         Popup::menu(&response)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -3124,7 +3147,11 @@ impl Sidebar {
                     _ if index + 1 == spaces.len() => " · Alt+9".to_owned(),
                     _ => String::new(),
                 };
-                let response = response.on_hover_text(format!("{}{key}", space.name));
+                let response = response.on_hover_text(format!(
+                    "{}{key}\n{}",
+                    space.name,
+                    tr!("Правый щелчок — меню (переименовать, удалить)", "Right-click for the menu (rename, delete)"),
+                ));
                 if response.clicked() {
                     commands.push(Command::SelectSpace(space.id));
                 }
@@ -3178,7 +3205,14 @@ impl Sidebar {
         let now = ui.input(|input| input.time);
         let armed = self.space_delete.is_some_and(|(id, since)| id == space.id && now - since < CONFIRM_SECONDS);
         let label = if armed { tr!("Точно удалить? Вкладки — в архив", "Really delete? Tabs go to the archive") } else { tr!("Удалить пространство", "Delete space") };
-        let button = ui.add_enabled(self.spaces.len() > 1, egui::Button::new(RichText::new(label).color(if armed { WARNING } else { ui.visuals().text_color() })));
+        // Plain button text: a custom text color made the item look disabled.
+        let label = if armed { RichText::new(label).color(WARNING) } else { RichText::new(label) };
+        let button = ui.add_enabled(self.spaces.len() > 1, egui::Button::new(label));
+        let button = if self.spaces.len() > 1 {
+            button
+        } else {
+            button.on_disabled_hover_text(tr!("Единственное пространство удалить нельзя", "The only space can't be deleted"))
+        };
         if button.clicked() {
             if armed && self.space_delete.is_some_and(|(_, since)| now - since > CONFIRM_DELAY) {
                 self.space_delete = None;

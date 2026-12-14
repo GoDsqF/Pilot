@@ -18,7 +18,7 @@ function tick(now) {
   const t = (now - start) / 1000;
   strip.style.transform = 'translateY(' + (-((t * 400) % 2200)).toFixed(2) + 'px)';
   bar.style.width = ((t * 50) % 100) + '%';
-  if (frames % 240 === 0) document.title = 'Animation test ' + (frames / t).toFixed(1) + ' fps';
+  if (frames % 240 === 0 && !location.search.includes('quiet')) document.title = 'Animation test ' + (frames / t).toFixed(1) + ' fps';
   requestAnimationFrame(tick);
 }
 requestAnimationFrame(tick);

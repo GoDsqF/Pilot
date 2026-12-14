@@ -2181,6 +2181,7 @@ impl Engine {
         permissions::clear_session(window);
         download_callbacks().lock().unwrap().retain(|(scope, _), _| *scope != Some(window));
         download_tabs().lock().unwrap().retain(|(scope, _), _| *scope != Some(window));
+        download_renames().lock().unwrap().retain(|(scope, _), _| *scope != Some(window));
     }
 
     /// Хранилище инкогнито: создаётся с первой приватной страницей.
@@ -2912,8 +2913,17 @@ wrap_download_handler! {
             };
             let dir = downloads::current_folder();
             let _ = std::fs::create_dir_all(&dir);
-            let path = downloads::target(&dir, &suggested_name.map(CefString::to_string).unwrap_or_default());
+            let suggested = suggested_name.map(CefString::to_string).unwrap_or_default();
+            let text = |value: CefStringUserfree| CefString::from(&value).to_string();
+            let guess = item.as_deref().and_then(|item| {
+                downloads::guessed_text(&text(item.url()), &text(item.mime_type()), &text(item.suggested_file_name()), &suggested)
+            });
+            let path = downloads::target(&dir, guess.as_deref().unwrap_or(&suggested));
             callback.cont(Some(&CefString::from(path.to_string_lossy().as_ref())), 0);
+            if let Some(item) = item.as_deref().filter(|_| guess.is_some()) {
+                let id = if self.private { item.id() } else { self.engine.download_id(self.space, item.id()) };
+                download_renames().lock().unwrap().insert((self.engine.private_owner(self.tab), id), None);
+            }
             // Вкладка открыта только ради файла (ссылка в новой вкладке, адрес файла): пустую
             // закроем, как Chrome, — но когда файл загрузится: с вкладкой CEF отменяет и загрузку.
             if let Some(item) = item.filter(|_| self.close_blank_tab && self.engine.blank(self.tab, self.space)) {
@@ -2967,11 +2977,29 @@ wrap_download_handler! {
             if path.is_empty() && state == downloads::State::Active {
                 return;
             }
+            // The extension was Chromium's guess (`downloads::guessed_text`): by content once done.
+            // Later updates still carry the old path. A canceled or failed one is forgotten.
+            let path = {
+                let mut renames = download_renames().lock().unwrap();
+                if matches!(state, downloads::State::Canceled | downloads::State::Failed) {
+                    renames.remove(&key);
+                }
+                match renames.get_mut(&key) {
+                    Some(renamed @ None) if state == downloads::State::Done && !path.is_empty() => {
+                        let fixed = downloads::fix_extension(std::path::Path::new(&path));
+                        crate::log!("download: extension by content: {}", fixed.display());
+                        *renamed = Some(fixed.clone());
+                        fixed
+                    }
+                    Some(Some(renamed)) => renamed.clone(),
+                    _ => path.into(),
+                }
+            };
             self.engine.notify(AppEvent::Download(self.tab, downloads::Download {
                 id,
                 private: self.private,
                 url: text(item.url()),
-                path: path.into(),
+                path,
                 received: item.received_bytes(),
                 total: item.total_bytes(),
                 speed: item.current_speed(),
@@ -2988,6 +3016,13 @@ type DownloadKey = (Option<u64>, u32);
 fn download_callbacks() -> &'static Mutex<HashMap<DownloadKey, DownloadItemCallback>> {
     static CALLBACKS: OnceLock<Mutex<HashMap<DownloadKey, DownloadItemCallback>>> = OnceLock::new();
     CALLBACKS.get_or_init(Default::default)
+}
+
+/// Downloads named by Chromium's text guess: number → the path after the content check
+/// (`None` until the file is done).
+fn download_renames() -> &'static Mutex<HashMap<DownloadKey, Option<std::path::PathBuf>>> {
+    static RENAMES: OnceLock<Mutex<HashMap<DownloadKey, Option<std::path::PathBuf>>>> = OnceLock::new();
+    RENAMES.get_or_init(Default::default)
 }
 
 /// Загрузки из пустых вкладок: номер → вкладка, закрыть по окончании.
