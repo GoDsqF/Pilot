@@ -37,6 +37,8 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::monitor::MonitorHandle;
 use winit::window::{Fullscreen, Window, WindowId};
 
+/// Points from the window's left edge where moves still redraw: the collapsed sidebar's hover zone.
+const PAGE_EDGE_HOVER: f32 = 24.0;
 /// CEF просит вызывать насос и без запроса: так делает эталонный cefclient.
 const MAX_PUMP_INTERVAL: Duration = Duration::from_millis(33);
 const SESSION_SAVE_DELAY: Duration = Duration::from_secs(2);
@@ -945,11 +947,16 @@ impl Shell {
         self.request_redraw();
     }
 
+    /// Chromium sends the tooltip on mouse moves, mostly the same (empty): redraw on a change.
     fn set_tooltip(&mut self, tab: TabId, text: String) {
         if text.trim().is_empty() {
-            self.window.tooltip = None;
+            if self.window.tooltip.take().is_none() {
+                return;
+            }
         } else if self.window.tooltip.as_ref().is_none_or(|tooltip| tooltip.tab != tab || tooltip.text != text) {
             self.window.tooltip = Some(Tooltip { tab, text, since: Instant::now() });
+        } else {
+            return;
         }
         self.request_redraw();
     }
@@ -2956,7 +2963,9 @@ impl Shell {
         };
         self.ask_layout();
         let page_ime = self.page_ime_area();
+        let view_start = Instant::now();
         let mut view = self.engine.view();
+        let view_us = view_start.elapsed().as_micros();
         let site_view = self.site_view(&view);
         self.window.sidebar.set_site(site_view);
         let Some(gfx) = &mut self.window.gfx else {
@@ -2984,12 +2993,14 @@ impl Shell {
         let empty_hint = self.started;
         let mut commands = Vec::new();
         let mut geometry = None;
+        let ui_start = Instant::now();
         gfx.run(
             |ui| {
                 geometry = Some(sidebar.show(ui, &view, history, archive, settings, downloads, empty_hint, &layers, &mut commands));
             },
             page_ime,
         );
+        let ui_us = ui_start.elapsed().as_micros();
         let Some(geometry) = geometry else {
             return;
         };
@@ -3090,10 +3101,11 @@ impl Shell {
             let (import, imports) = self.engine.osr().map_or((0, 0), |osr| osr.take_import_stats());
             let _ = writeln!(
                 log,
-                "{micros} anim={anim} x={x} w={w} lw={layout} work={work}us page={serial} win={}x{} present={present}us import={import}us/{imports}{}",
+                "{micros} anim={anim} x={x} w={w} lw={layout} work={work}us page={serial} win={}x{} present={present}us import={import}us/{imports}{} wnd={} view={view_us}us ui={ui_us}us",
                 size.width,
                 size.height,
-                zoom.unwrap_or_default()
+                zoom.unwrap_or_default(),
+                self.window.serial
             );
         }
         if self.context_ready && !self.started {
@@ -3482,9 +3494,24 @@ impl Shell {
             _ => {}
         }
 
+        let over_before = self.window.pointer.over;
         self.page_mouse(&event);
+        // The pointer moves across the same page, away from the interface: the page draws itself,
+        // egui has nothing new to show, so the move doesn't redraw the window by itself. egui still
+        // gets every event: it stamps clicks with the last position it saw. Near the left edge the
+        // collapsed sidebar slides out on hover, and a held button may be a drag: those still redraw.
+        let held = self.window.gfx.as_ref().is_some_and(|gfx| gfx.ctx().input(|input| input.pointer.any_down()));
+        let quiet = matches!(event, WindowEvent::CursorMoved { .. })
+            && over_before.is_some()
+            && over_before == self.window.pointer.over
+            && self.window.pointer.buttons == 0
+            && !held
+            && self.window.pointer.pos.is_some_and(|pos| pos.x > PAGE_EDGE_HOVER)
+            && !self.window.sidebar.is_peeking()
+            // A shown page tooltip follows the pointer.
+            && self.window.tooltip.is_none();
         if let Some(gfx) = &mut self.window.gfx {
-            if gfx.on_window_event(&event) {
+            if gfx.on_window_event(&event) && !quiet {
                 gfx.window().request_redraw();
             }
         }
@@ -3747,8 +3774,8 @@ impl Shell {
             }
             AppEvent::StartDrag(_) => self.drag_from_page(),
             AppEvent::Cursor(tab, icon) => {
-                if self.placed.contains_key(&tab) {
-                    self.cursors.insert(tab, icon);
+                // Chromium reports the cursor on every mouse move, mostly unchanged: redraw on a change.
+                if self.placed.contains_key(&tab) && self.cursors.insert(tab, icon) != Some(icon) {
                     self.request_redraw();
                 }
             }

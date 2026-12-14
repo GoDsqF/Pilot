@@ -1127,6 +1127,11 @@ impl Sidebar {
         self.visible
     }
 
+    /// The collapsed sidebar is out on hover (it hides on its own timer).
+    pub fn is_peeking(&self) -> bool {
+        self.peek_hover
+    }
+
     pub fn is_collapsed(&self) -> bool {
         self.collapsed
     }
@@ -1786,8 +1791,9 @@ impl Sidebar {
                     .desired_width(text.width())
                     .show(&mut row)
                     .response;
-                // Поле держит клавиатуру всё время, пока панель открыта.
-                if !response.has_focus() {
+                // The field keeps the keyboard while the launcher is open. A window without Windows
+                // focus can't hold egui focus: asking for it there redraws on every frame.
+                if !response.has_focus() && ui.input(|input| input.focused) {
                     response.request_focus();
                     ui.ctx().request_repaint();
                 }
@@ -2894,7 +2900,18 @@ impl Sidebar {
     /// Строка списка: вкладка или всё её разделение одной строкой (у первой его вкладки; у
     /// остальных — `None`).
     fn list_row(&mut self, ui: &mut egui::Ui, tab: &TabInfo, view: &TabsView, commands: &mut Vec<Command>) -> Option<Rect> {
-        match view.split_of(tab.id) {
+        let split = view.split_of(tab.id);
+        if split.is_some_and(|split| split[0] != tab.id) {
+            return None;
+        }
+        // A long list (thousands of tabs) costs every redraw of every window: a row far outside
+        // the visible part only takes its place (same auto id as a real row), unless it is dragged.
+        let rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), TAB_HEIGHT));
+        let dragged = self.drag.is_some_and(|id| split.map_or(id == tab.id, |split| split.contains(&id)));
+        if !dragged && !ui.is_rect_visible(rect.expand2(vec2(0.0, TAB_HEIGHT * 2.0))) {
+            return Some(ui.allocate_space(rect.size()).1);
+        }
+        match split {
             Some(split) if split[0] != tab.id => None,
             Some(split) => {
                 let tabs: Vec<&TabInfo> = split.iter().filter_map(|id| view.tabs.iter().find(|tab| tab.id == *id)).collect();
