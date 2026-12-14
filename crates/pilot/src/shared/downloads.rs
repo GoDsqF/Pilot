@@ -180,9 +180,138 @@ pub fn target(dir: &Path, suggested: &str) -> PathBuf {
         .unwrap_or(path)
 }
 
+/// Chromium serves a blob without a type as `text/plain` (`blob_url_loader.cc`), and a name without
+/// an extension then gets `.txt`. Sites that assemble a file in the page (nexusmods.com "resumable
+/// download": the origin private file system, then `<a download>` without an extension) got an
+/// archive saved as `.txt`. Such a guess: the name to save under, without the guessed `.txt`;
+/// the extension comes from the content when the file is done (`fix_extension`).
+pub fn guessed_text(url: &str, mime: &str, page_name: &str, suggested: &str) -> Option<String> {
+    let url = url.trim_start().to_ascii_lowercase();
+    let local = ["blob:", "data:", "filesystem:"].iter().any(|scheme| url.starts_with(scheme));
+    let txt = |name: &str| name.len() > 4 && name.is_char_boundary(name.len() - 4) && name[name.len() - 4..].eq_ignore_ascii_case(".txt");
+    (local && mime.eq_ignore_ascii_case("text/plain") && txt(suggested) && !txt(page_name))
+        .then(|| suggested[..suggested.len() - 4].to_owned())
+}
+
+/// Extension by the file's first bytes; `None` — unknown.
+pub fn sniff_extension(head: &[u8]) -> Option<&'static str> {
+    let at = |offset: usize, magic: &[u8]| head.get(offset..offset + magic.len()) == Some(magic);
+    let known: &[(usize, &[u8], &str)] = &[
+        (0, b"PK\x03\x04", "zip"),
+        (0, b"PK\x05\x06", "zip"),
+        (0, b"7z\xBC\xAF\x27\x1C", "7z"),
+        (0, b"Rar!\x1A\x07", "rar"),
+        (0, b"\x1F\x8B", "gz"),
+        (0, b"BZh", "bz2"),
+        (0, b"\xFD7zXZ\x00", "xz"),
+        (0, b"\x28\xB5\x2F\xFD", "zst"),
+        (257, b"ustar", "tar"),
+        (0, b"MZ", "exe"),
+        (0, b"%PDF-", "pdf"),
+        (0, b"\x89PNG\r\n\x1A\n", "png"),
+        (0, b"\xFF\xD8\xFF", "jpg"),
+        (0, b"GIF8", "gif"),
+        (0, b"OggS", "ogg"),
+        (0, b"fLaC", "flac"),
+        (0, b"ID3", "mp3"),
+    ];
+    if let Some((_, _, extension)) = known.iter().find(|(offset, magic, _)| at(*offset, magic)) {
+        return Some(extension);
+    }
+    if at(0, b"RIFF") && at(8, b"WEBP") {
+        return Some("webp");
+    }
+    if at(0, b"RIFF") && at(8, b"WAVE") {
+        return Some("wav");
+    }
+    if at(4, b"ftyp") {
+        return Some("mp4");
+    }
+    if at(0, b"\x1A\x45\xDF\xA3") {
+        let webm = head.get(..64).unwrap_or(head).windows(4).any(|window| window == b"webm");
+        return Some(if webm { "webm" } else { "mkv" });
+    }
+    None
+}
+
+/// Text: no NUL and no other control bytes but tab and line ends (UTF-8 passes).
+fn looks_like_text(head: &[u8]) -> bool {
+    !head.iter().any(|&byte| byte < 0x20 && !b"\t\n\r\x0C".contains(&byte))
+}
+
+/// A finished download whose extension was a guess (`guessed_text`): the extension by its content
+/// (text stays `.txt`), under a free name next to it. The path after it; the same on failure.
+pub fn fix_extension(path: &Path) -> PathBuf {
+    use std::io::Read as _;
+    let mut head = Vec::with_capacity(512);
+    let read = std::fs::File::open(path).and_then(|file| file.take(512).read_to_end(&mut head));
+    if read.is_err() {
+        return path.to_owned();
+    }
+    // Unknown content keeps Chromium's choice, `.txt`.
+    let extension = sniff_extension(&head).filter(|_| !looks_like_text(&head) || head.starts_with(b"%PDF-")).or(Some("txt"));
+    let (Some(extension), Some(dir), Some(name)) = (extension, path.parent(), path.file_name()) else {
+        return path.to_owned();
+    };
+    let target = target(dir, &format!("{}.{extension}", name.to_string_lossy()));
+    match std::fs::rename(path, &target) {
+        Ok(()) => target,
+        Err(_) => path.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_guess_only_for_local_untyped_names() {
+        let uuid = "a211fa4d-eb1a-4f5c-b14c-b95d7584a834";
+        let guessed = format!("{uuid}.txt");
+        assert_eq!(guessed_text("blob:https://www.nexusmods.com/2e27", "text/plain", uuid, &guessed).as_deref(), Some(uuid));
+        assert_eq!(guessed_text("blob:https://a.io/x", "text/plain", "", "x.txt").as_deref(), Some("x"));
+        assert_eq!(guessed_text("data:text/plain,hi", "text/plain", "notes", "notes.txt").as_deref(), Some("notes"));
+        assert_eq!(guessed_text("blob:https://a.io/x", "text/plain", "notes.txt", "notes.txt"), None, "the page named it .txt");
+        assert_eq!(guessed_text("https://a.io/notes", "text/plain", "", "notes.txt"), None, "a server said text/plain");
+        assert_eq!(guessed_text("blob:https://a.io/x", "application/zip", "mod", "mod.zip"), None);
+        assert_eq!(guessed_text("blob:https://a.io/x", "text/plain", "Mod 1.0.zip", "Mod 1.0.zip"), None);
+    }
+
+    #[test]
+    fn sniffs_common_downloads() {
+        assert_eq!(sniff_extension(b"PK\x03\x04\x14\x00"), Some("zip"));
+        assert_eq!(sniff_extension(b"7z\xBC\xAF\x27\x1C\x00\x04"), Some("7z"));
+        assert_eq!(sniff_extension(b"Rar!\x1A\x07\x01\x00"), Some("rar"));
+        assert_eq!(sniff_extension(b"MZ\x90\x00"), Some("exe"));
+        assert_eq!(sniff_extension(b"\x00\x00\x00\x20ftypisom"), Some("mp4"));
+        assert_eq!(sniff_extension(b"RIFF\x00\x00\x00\x00WEBPVP8 "), Some("webp"));
+        assert_eq!(sniff_extension(b"\x1A\x45\xDF\xA3\x9F\x42\x86\x81\x01\x42\x82\x84webm"), Some("webm"));
+        assert_eq!(sniff_extension(b"hello"), None);
+        assert!(looks_like_text("привет, world\r\n\t".as_bytes()));
+        assert!(!looks_like_text(b"\x00\x01binary"));
+    }
+
+    #[test]
+    fn fixes_guessed_extension_by_content() {
+        let dir = std::env::temp_dir().join(format!("pilot-test-sniff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("a211fa4d");
+        std::fs::write(&archive, b"PK\x03\x04\x14\x00\x00\x00\x08\x00rest").unwrap();
+        assert_eq!(fix_extension(&archive), dir.join("a211fa4d.zip"));
+        assert!(dir.join("a211fa4d.zip").exists() && !archive.exists());
+        let notes = dir.join("notes");
+        std::fs::write(&notes, "just text\n").unwrap();
+        assert_eq!(fix_extension(&notes), dir.join("notes.txt"));
+        let unknown = dir.join("blob");
+        std::fs::write(&unknown, b"\x00\x01\x02\x03").unwrap();
+        assert_eq!(fix_extension(&unknown), dir.join("blob.txt"), "unknown content keeps Chromium's .txt");
+        std::fs::write(dir.join("again.zip"), b"").unwrap();
+        let again = dir.join("again");
+        std::fs::write(&again, b"PK\x03\x04").unwrap();
+        assert_eq!(fix_extension(&again), dir.join("again (1).zip"), "a free name");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn sizes() {

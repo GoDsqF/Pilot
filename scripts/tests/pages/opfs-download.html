@@ -1,0 +1,40 @@
+<!doctype html><meta charset="utf-8"><title>opfs download</title>
+<script>
+// Mimics a site downloader that streams a file into the origin private file system (OPFS)
+// as "<id>.part" and hands it over with <a download="<name>">, as nexusmods.com does.
+function zipBytes(size) {
+  const bytes = new Uint8Array(size);
+  for (let i = 0; i < size; i++) bytes[i] = (i * 2654435761 >>> 24) & 255;
+  bytes.set([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00, 0x08, 0x00]);
+  return bytes;
+}
+async function viaOpfs(id, name) {
+  const root = await navigator.storage.getDirectory();
+  const handle = await root.getFileHandle(id + ".part", { create: true });
+  const writable = await handle.createWritable();
+  await writable.write(zipBytes(4096));
+  await writable.close();
+  const file = await handle.getFile();
+  deliver(file, name);
+  return file.type;
+}
+function viaBlob(name, type) {
+  const blob = new Blob([zipBytes(4096)], type ? { type } : {});
+  deliver(blob, name);
+  return blob.type;
+}
+function viaText(name) {
+  deliver(new Blob(["plain notes\nsecond line\n"]), name);
+  return "";
+}
+function deliver(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+</script>
